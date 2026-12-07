@@ -47,7 +47,10 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <mutex>
 #include <sstream>
+#include <thread>
+#include <unordered_set>
 #include <vector>
 #include "strata/platform/cpu_relax.hpp"
 
@@ -208,15 +211,60 @@ bool file_size_bytes(const std::string& path, uint64_t& out_bytes) {
     return true;
 }
 
+constexpr uint64_t kLowVram6GiB = (6ull << 30) + (512ull << 20);
+
+std::mutex g_host_experts_mu;
+std::unordered_set<const MtpDrafter*> g_host_experts_set;
+
+bool is_host_experts(const MtpDrafter* self) {
+    std::lock_guard<std::mutex> lk(g_host_experts_mu);
+    return g_host_experts_set.count(self) != 0;
+}
+
+void set_host_experts(const MtpDrafter* self, bool on) {
+    std::lock_guard<std::mutex> lk(g_host_experts_mu);
+    if (on) g_host_experts_set.insert(self);
+    else g_host_experts_set.erase(self);
+}
+
+bool mtp_low_vram_6g_active() {
+    if (const char* v = std::getenv("STRATA_LOW_VRAM_6G"); v != nullptr && v[0] != '\0')
+        return v[0] != '0';
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    size_t fb = 0, tb = 0;
+    if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && tb > 0 && tb <= kLowVram6GiB) return true;
+    (void) cudaGetLastError();
+#endif
+    return false;
+}
+
+bool mtp_experts_host_enabled() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    return false;
+#else
+    if (const char* v = std::getenv("STRATA_MTP_EXPERTS_HOST"); v != nullptr && v[0] != '\0')
+        return v[0] != '0';
+    return mtp_low_vram_6g_active();
+#endif
+}
+
+bool mtp_experts_q4_enabled(bool host_mode) {
+    if (const char* v = std::getenv("STRATA_MTP_EXPERTS_Q4"); v != nullptr && v[0] != '\0')
+        return v[0] != '0';
+    return host_mode;
+}
+
 }  // namespace
 
 // kDrafterMib (base_mib) is calibrated for Flash-Next (512 S2 Q2_0 experts = 675 MiB + ~325 MiB dense/KV).
 constexpr uint64_t kFlashNextS2Bytes = 512ull * 3ull * (2560ull * 640ull * 18ull / 64ull);
 
 int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
+    if (mtp_experts_host_enabled()) return std::min<int64_t>(base_mib, 224);
     if (rt_dir.empty()) return base_mib;
     uint64_t exp_bytes = 0;
     if (!file_size_bytes(rt_dir + "/experts.bin", exp_bytes)) return base_mib;
+    if (mtp_experts_q4_enabled(false)) exp_bytes = (exp_bytes * 18ull) / 34ull;
     if (exp_bytes <= kFlashNextS2Bytes) return base_mib;
     const uint64_t extra_mib = ((exp_bytes - kFlashNextS2Bytes) + (1ull << 20) - 1ull) >> 20;
     return base_mib + (int64_t) extra_mib;
@@ -255,8 +303,10 @@ MtpDrafter::~MtpDrafter() {
             if (t.kind == "q8_0") strata::kernels::native_q8_0_sm60_release(dense_ + t.off);
         cudaFree(dense_);
     }
-    if (owns_weights_ && experts_) cudaFree(experts_);
-    if (experts_host_) cudaFreeHost(experts_host_);   // the prompt room's host snapshot (the device copy never left)
+    const bool host_exp = is_host_experts(this);
+    set_host_experts(this, false);
+    if (owns_weights_ && experts_ && !host_exp) cudaFree(experts_);
+    if (experts_host_) cudaFreeHost(experts_host_);   // host-mapped experts or the prompt room's host snapshot
     if (state_arena_) cudaFree(state_arena_);
     if (arena_) cudaFree(arena_);
     if (head_logits_) cudaFree(head_logits_);
@@ -505,18 +555,120 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             FILE* f;
             ~Closer() { if (f != nullptr) std::fclose(f); }
         } closer{f};
-        if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
 #if !defined(_WIN32)
         strata::platform::advise_willneed(fileno(f), 0, bytes);
 #endif
-        std::vector<uint8_t> chunk(64u << 20);
-        for (uint64_t off = 0; off < bytes;) {
-            const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
-            if (std::fread(chunk.data(), 1, (size_t) n, f) != (size_t) n) { err = "mtp: experts.bin is truncated"; return false; }
-            cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);
-            off += n;
+        const bool want_host_exp = mtp_experts_host_enabled();
+#ifdef STRATA_MTP_Q4
+        const bool want_q4_exp = native_experts_ &&
+                                 expert_layout_.gu_type == GGML_Q8_0 && expert_layout_.d_type == GGML_Q8_0 &&
+                                 mtp_experts_q4_enabled(want_host_exp) &&
+                                 strata::kernels::native_expert_supported(GGML_Q4_0, GGML_Q4_0, g.n_embd, g.n_ff) &&
+                                 (g.n_embd % 32 == 0) && (g.n_ff % 32 == 0);
+#else
+        const bool want_q4_exp = false;
+#endif
+        uint64_t dst_bytes = bytes;
+        strata::kernels::NativeExpertLayout src_layout = expert_layout_;
+        if (want_q4_exp) {
+            expert_layout_ = strata::kernels::native_expert_layout(GGML_Q4_0, GGML_Q4_0, g.n_embd, g.n_ff);
+            expert_blob_bytes_ = expert_layout_.bytes;
+            dst_bytes = (uint64_t) g.n_expert * expert_blob_bytes_;
         }
-        vram_ += bytes;
+        bool placed_host = false;
+        if (want_host_exp) {
+            void* h_exp = nullptr;
+            void* d_exp = nullptr;
+            if (strata::core::host_alloc_guarded(&h_exp, (size_t) dst_bytes,
+                    cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) == cudaSuccess &&
+                cudaHostGetDevicePointer(&d_exp, h_exp, 0) == cudaSuccess) {
+                experts_host_ = h_exp;
+                experts_host_bytes_ = dst_bytes;
+                experts_ = static_cast<uint8_t*>(d_exp);
+                set_host_experts(this, true);
+                placed_host = true;
+            } else {
+                if (h_exp) cudaFreeHost(h_exp);
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "strata mtp: mapped pinned host allocation (%.0f MiB) failed; falling back to VRAM for MTP experts\n",
+                             (double) dst_bytes / 1048576.0);
+            }
+        }
+        if (!placed_host) {
+            if (cudaMalloc((void**) &experts_, (size_t) dst_bytes) != cudaSuccess) {
+                err = "mtp: the 512 experts do not fit in VRAM";
+                return false;
+            }
+        }
+        if (want_q4_exp) {
+#ifdef STRATA_MTP_Q4
+            std::vector<uint8_t> raw((size_t) bytes);
+            for (uint64_t off = 0; off < bytes;) {
+                const uint64_t n = std::min<uint64_t>(64u << 20, bytes - off);
+                if (std::fread(raw.data() + off, 1, (size_t) n, f) != (size_t) n) {
+                    err = "mtp: experts.bin is truncated";
+                    return false;
+                }
+                off += n;
+            }
+            std::vector<uint8_t> q4_staging;
+            uint8_t* dst_base = placed_host ? static_cast<uint8_t*>(experts_host_) : nullptr;
+            if (!placed_host) {
+                q4_staging.resize((size_t) dst_bytes);
+                dst_base = q4_staging.data();
+            }
+            const int64_t ne = g.n_expert;
+            const unsigned n_thr = std::max(1u, std::min<unsigned>(8u, std::thread::hardware_concurrency()));
+            std::atomic<bool> q4_ok{true};
+            auto worker = [&](unsigned tid) {
+                std::vector<float> row((size_t) std::max(g.n_embd, g.n_ff));
+                for (int64_t e = (int64_t) tid; e < ne && q4_ok.load(std::memory_order_relaxed); e += (int64_t) n_thr) {
+                    const uint8_t* s_blob = raw.data() + (uint64_t) e * src_layout.bytes;
+                    uint8_t* d_blob = dst_base + (uint64_t) e * expert_layout_.bytes;
+                    for (int64_t r = 0; r < g.n_ff; ++r) {
+                        if (!mtp_to_float(GGML_Q8_0, s_blob + (uint64_t) r * src_layout.gu_row, row.data(), g.n_embd)) { q4_ok.store(false); return; }
+                        mtp_quant_q4_0(row.data(), d_blob + (uint64_t) r * expert_layout_.gu_row, g.n_embd);
+                    }
+                    for (int64_t r = 0; r < g.n_ff; ++r) {
+                        if (!mtp_to_float(GGML_Q8_0, s_blob + src_layout.up_off + (uint64_t) r * src_layout.gu_row, row.data(), g.n_embd)) { q4_ok.store(false); return; }
+                        mtp_quant_q4_0(row.data(), d_blob + expert_layout_.up_off + (uint64_t) r * expert_layout_.gu_row, g.n_embd);
+                    }
+                    for (int64_t r = 0; r < g.n_embd; ++r) {
+                        if (!mtp_to_float(GGML_Q8_0, s_blob + src_layout.down_off + (uint64_t) r * src_layout.d_row, row.data(), g.n_ff)) { q4_ok.store(false); return; }
+                        mtp_quant_q4_0(row.data(), d_blob + expert_layout_.down_off + (uint64_t) r * expert_layout_.d_row, g.n_ff);
+                    }
+                }
+            };
+            std::vector<std::thread> threads;
+            threads.reserve(n_thr);
+            for (unsigned t = 0; t < n_thr; ++t) threads.emplace_back(worker, t);
+            for (auto& th : threads) th.join();
+            if (!q4_ok.load()) { err = "mtp: Q8_0 -> Q4_0 expert conversion failed"; return false; }
+            if (!placed_host) {
+                if (cudaMemcpy(experts_, dst_base, (size_t) dst_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "mtp: copying Q4_0 experts to VRAM failed";
+                    return false;
+                }
+                vram_ += dst_bytes;
+            }
+#endif
+        } else if (placed_host) {
+            uint8_t* dst = static_cast<uint8_t*>(experts_host_);
+            for (uint64_t off = 0; off < bytes;) {
+                const uint64_t n = std::min<uint64_t>(64u << 20, bytes - off);
+                if (std::fread(dst + off, 1, (size_t) n, f) != (size_t) n) { err = "mtp: experts.bin is truncated"; return false; }
+                off += n;
+            }
+        } else {
+            std::vector<uint8_t> chunk(64u << 20);
+            for (uint64_t off = 0; off < bytes;) {
+                const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
+                if (std::fread(chunk.data(), 1, (size_t) n, f) != (size_t) n) { err = "mtp: experts.bin is truncated"; return false; }
+                cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);
+                off += n;
+            }
+            vram_ += bytes;
+        }
     }
     const char* required[] = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
                               "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",
@@ -549,7 +701,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     // KV streaming: the drafter only reads its last `window` cells, so with streaming on its K/V is a ring of the
     // window (plus the cells a round writes ahead of its queries) over a host copy, refilled on a resume. The host copy
     // is pinned after the expert arena has pinned what it could: if it does not fit, the K/V stays whole in VRAM.
-    if (strata::core::halo_q4_fast() && window <= 0 && max_cells > 4096) window = 4096;
+    if ((strata::core::halo_q4_fast() || mtp_low_vram_6g_active()) && window <= 0 && max_cells > 4096) window = 4096;
     int64_t ring = (window > 0 && window < max_cells) ? window + 4 * (int64_t) max_t + 64 : 0;
     // K8V4 never applies to the drafter: its own attention paths (below, and verify.cpp) handle whole formats
     // only, whatever ring shape it takes (0, a window, or the -1 fully-resident fallback).
@@ -725,13 +877,20 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                      (double) vram_ / 1048576.0);
     } else {
         const double exp_bytes_d = (double) g.n_expert * (double) expert_blob_bytes_;
+        const bool host_exp = is_host_experts(this);
         const std::string fmt_desc = native_experts_
             ? std::string("native ") + mtp_ggml_type_name(expert_layout_.gu_type) + "/" + mtp_ggml_type_name(expert_layout_.d_type)
             : std::string("Q2_0 S2");
-        std::fprintf(stderr, "strata mtp: draft layer loaded (%s), %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)\n",
-                     fmt_desc.c_str(), (double) vram_ / 1048576.0, exp_bytes_d / 1048576.0,
-                     (double) tensors_.back().off / 1048576.0, files_s,
-                     files_s > 0 ? (exp_bytes_d + (double) tensors_.back().off) / 1048576.0 / files_s : 0.0);
+        if (host_exp) {
+            std::fprintf(stderr, "strata mtp: draft layer loaded (%s, experts in mapped host RAM: %.0f MiB host / 0 MiB VRAM), %.0f MiB of VRAM (dense %.0f), files read in %.2f s\n",
+                         fmt_desc.c_str(), exp_bytes_d / 1048576.0, (double) vram_ / 1048576.0,
+                         (double) tensors_.back().off / 1048576.0, files_s);
+        } else {
+            std::fprintf(stderr, "strata mtp: draft layer loaded (%s), %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)\n",
+                         fmt_desc.c_str(), (double) vram_ / 1048576.0, exp_bytes_d / 1048576.0,
+                         (double) tensors_.back().off / 1048576.0, files_s,
+                         files_s > 0 ? (exp_bytes_d + (double) tensors_.back().off) / 1048576.0 / files_s : 0.0);
+        }
     }
     return true;
 }
@@ -772,7 +931,7 @@ void MtpDrafter::record_top2(int j) {
 
 // ---- the prompt room (see the header): the 512 experts leave the device while a prompt is read, and come back
 uint64_t MtpDrafter::experts_bytes() const {
-    if (!owns_weights_ || g_ == nullptr || experts_ == nullptr) return 0;   // a shared drafter's experts are the owner's
+    if (!owns_weights_ || g_ == nullptr || experts_ == nullptr || is_host_experts(this)) return 0;   // shared or host-mapped experts are not lendable VRAM
     return (uint64_t) g_->n_expert * expert_blob_bytes_;
 }
 

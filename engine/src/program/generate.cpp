@@ -986,6 +986,10 @@ struct Options {
     /// and the KV state, minus this reserve for the graphs, the hit scratch and the head.
     int vram_reserve_mib = 700;
     bool vram_reserve_given = false;   ///< --vram-reserve-mib on the command line (#496: no smaller automatic reserve)
+    std::string vram_profile = "auto"; ///< --vram-profile auto|6g|off (6 GB laptop-aware VRAM budgeting)
+    bool max_context_given = false;
+    bool mtp_window_given = false;
+    bool lookup_max_t_given = false;
     /// #533 (opt-in): the expert cache in physical segments (CUDA virtual memory management), so the serve loop's
     /// `VRAM <reserve_mib>` command can give part of it back to other programs and take it again.  Off: one cudaMalloc.
     bool vram_elastic = false;
@@ -1362,6 +1366,9 @@ void usage() {
                  "  --vram-elastic       --serve (#533, opt-in, NVIDIA): the expert cache in segments (--vram-segment-mib,\n"
                  "                       default 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\n"
                  "                       give VRAM back to other programs between requests and take it back later\n"
+                 "  --vram-profile MODE  auto (default), 6g, or off: 6 GB laptop-aware VRAM budgeting (auto-triggers on\n"
+                 "                       <= 6.5 GiB GPUs or effective cap <= 6 GiB; keeps MTP experts in mapped host Q4_0\n"
+                 "                       RAM to unlock hot VRAM expert cache slots, defaults kv=k8v4, mtp_window=4096)\n"
                  "  --batch N / --slots N  --serve (opt-in): up to N requests decode together in batch slots (2..8\n"
                  "                       normally; --batch-mtp waves more through eight-row windows),\n"
                  "                       each slot with its own session (VRAM like the main one); docs/BATCHING.md\n"
@@ -4073,7 +4080,7 @@ int main(int argc, char** argv) {
             have_tokens = true;
         }
         else if (a == "--max-new") o.max_new = std::atoll(next("--max-new"));
-        else if (a == "--max-context") o.max_context = std::atoll(next("--max-context"));
+        else if (a == "--max-context") { o.max_context = std::atoll(next("--max-context")); o.max_context_given = true; }
         else if (a == "--rope-scaling") o.rope_scaling = next("--rope-scaling");
         else if (a == "--rope-scale") o.rope_scale = std::atof(next("--rope-scale"));
         else if (a == "--rope-freq-base") o.rope_freq_base = std::atof(next("--rope-freq-base"));
@@ -4200,6 +4207,13 @@ int main(int argc, char** argv) {
         else if (a == "--expert-cache-remote-placement")
             o.expert_cache_remote_placement = next("--expert-cache-remote-placement");
         else if (a == "--vram-reserve-mib") { o.vram_reserve_mib = std::atoi(next("--vram-reserve-mib")); o.vram_reserve_given = true; }
+        else if (a == "--vram-profile") {
+            o.vram_profile = next("--vram-profile");
+            if (o.vram_profile != "auto" && o.vram_profile != "6g" && o.vram_profile != "off") {
+                std::fprintf(stderr, "--vram-profile must be auto, 6g, or off\n");
+                return 2;
+            }
+        }
         else if (a == "--vram-reserve-later-mib")
             o.vram_reserve_later_mib = std::atoi(next("--vram-reserve-later-mib"));
         else if (a == "--prefill") {
@@ -4258,7 +4272,7 @@ int main(int argc, char** argv) {
         else if (a == "--spec-follow") o.spec_follow = next("--spec-follow");
         else if (a == "--window-hashes") o.window_hashes = next("--window-hashes");
         else if (a == "--mtp") o.mtp = next("--mtp");
-        else if (a == "--mtp-window") o.mtp_window = std::atoll(next("--mtp-window"));
+        else if (a == "--mtp-window") { o.mtp_window = std::atoll(next("--mtp-window")); o.mtp_window_given = true; }
         else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
         else if (a == "--deterministic") { /* read in main(): g_deterministic */ }
         else if (a == "--adapt-every") { o.adapt_every = std::atoi(next("--adapt-every")); o.adapt_every_given = true; }
@@ -4331,7 +4345,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-trim-stage-weights") { o.trim_stage_weights = false; o.trim_stage_flag = 0; }
         else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft")));
         else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(next("--mtp-max-t")));
-        else if (a == "--lookup-max-t") o.lookup_max_t = std::max(0, std::atoi(next("--lookup-max-t")));
+        else if (a == "--lookup-max-t") { o.lookup_max_t = std::max(0, std::atoi(next("--lookup-max-t"))); o.lookup_max_t_given = true; }
         else if (a == "--lookup-sizes") o.lookup_sizes = next("--lookup-sizes");
         else if (a == "--lookup-chain") o.lookup_chain = std::clamp(std::atoi(next("--lookup-chain")), 0, 7);
         else if (a == "--lookup-chain-min") o.lookup_chain_min = std::max(3, std::atoi(next("--lookup-chain-min")));
@@ -5426,6 +5440,55 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us\n");
         return 2;
     }
+    // 6 GB laptop-aware VRAM profile (<= 6.5 GiB discrete GPU, or effective budget <= 6.0 GiB via --vram-reserve-mib):
+    // reclaims MTP experts (~816 MiB) into mapped host Q4_0 RAM so hundreds of hot expert cache slots are unlocked in VRAM,
+    // keeps sensible defaults for KV/MTP window/lookup graphs, and enables cost-aware speculative depth (STRATA_SPEC_COST=1).
+    bool low_vram_6g = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (!multi_gpu && o.vram_profile != "off") {
+        const char* env_6g = std::getenv("STRATA_LOW_VRAM_6G");
+        const bool env_on = env_6g != nullptr && env_6g[0] != '\0' && env_6g[0] != '0';
+        const bool env_off = env_6g != nullptr && env_6g[0] == '0';
+        uint64_t eff_vram_b = 0;
+        if (!env_off) {
+            cudaDeviceProp p6{};
+            if (cudaGetDeviceProperties(&p6, primary_device) == cudaSuccess && p6.integrated == 0 && p6.totalGlobalMem > 0) {
+                const uint64_t tb = (uint64_t) p6.totalGlobalMem;
+                const uint64_t reserve_b = o.vram_reserve_given ? ((uint64_t) std::max(o.vram_reserve_mib, 0) << 20) : 0ull;
+                eff_vram_b = (o.vram_reserve_given && reserve_b < tb) ? (tb - reserve_b) : tb;
+                constexpr uint64_t kLowVram6GiB = (6ull << 30) + (512ull << 20);
+                const bool auto_6g = (tb <= kLowVram6GiB) || (o.vram_reserve_given && eff_vram_b <= (6ull << 30));
+                if (o.vram_profile == "6g" || env_on || (o.vram_profile == "auto" && auto_6g)) {
+                    low_vram_6g = true;
+                }
+            } else {
+                (void) cudaGetLastError();
+                if (o.vram_profile == "6g" || env_on) low_vram_6g = true;
+            }
+        }
+        if (low_vram_6g) {
+            auto set_if_unset = [](const char* k, const char* v) {
+                if (std::getenv(k) != nullptr) return;
+#if defined(_WIN32)
+                _putenv_s(k, v);
+#else
+                setenv(k, v, 0);
+#endif
+            };
+            set_if_unset("STRATA_LOW_VRAM_6G", "1");
+            set_if_unset("STRATA_SPEC_COST", "1");
+            if (!o.kv_given) o.kv = "k8v4";
+            if (!o.max_context_given && o.max_context == 4096) o.max_context = 8192;
+            if (!o.mtp_window_given && o.mtp_window > 4096) o.mtp_window = 4096;
+            if (!o.lookup_max_t_given && o.lookup_max_t < 0) o.lookup_max_t = 0;
+            std::fprintf(stderr, "strata generate: 6 GB VRAM profile active (effective %.2f GiB): MTP experts -> mapped host Q4_0 "
+                                 "(0 MiB VRAM), kv=%s, max_context=%lld, mtp_window=%lld, lookup_max_t=%d, SPEC_COST=1 "
+                                 "(--vram-profile off or STRATA_LOW_VRAM_6G=0 disables)\n",
+                         (double) eff_vram_b / 1073741824.0, o.kv.c_str(), (long long) o.max_context,
+                         (long long) o.mtp_window, o.lookup_max_t);
+        }
+    }
+#endif
     if (o.kv == "q4") o.kv = "q4_0";
 #if defined(STRATA_KV_FP8)
     // --kv fp8 (lane Q4-KV, kv_fp8.hpp): the INT8 pools' layout with E4M3 bytes; the same process-wide switch every kernel reads
@@ -8864,8 +8927,15 @@ int main(int argc, char** argv) {
         const bool split_walk_drafter = multi_gpu && !stages.empty() && std::getenv("STRATA_SPILL_OFF") == nullptr;
         if (!o.mtp.empty() && !use_df2 && (split_walk_drafter || (!multi_gpu && stages.empty())) && std::getenv("STRATA_MTP_KEEP") == nullptr && spill_discrete_gpu()) {
             std::error_code fec1, fec2;
-            const uint64_t layer_b = (uint64_t) std::filesystem::file_size(std::filesystem::path(o.mtp) / "dense.bin", fec1) +
-                                     (uint64_t) std::filesystem::file_size(std::filesystem::path(o.mtp) / "experts.bin", fec2);
+            const char* mtp_host_env = std::getenv("STRATA_MTP_EXPERTS_HOST");
+            const bool mtp_exp_on_host = (mtp_host_env != nullptr && mtp_host_env[0] != '\0')
+                ? (mtp_host_env[0] != '0')
+                : low_vram_6g;
+            const uint64_t dense_b = (uint64_t) std::filesystem::file_size(std::filesystem::path(o.mtp) / "dense.bin", fec1);
+            const uint64_t exp_b = mtp_exp_on_host
+                ? 0ull
+                : (uint64_t) std::filesystem::file_size(std::filesystem::path(o.mtp) / "experts.bin", fec2);
+            const uint64_t layer_b = dense_b + exp_b;
             const strata::core::WeightRef* wo_mtp = wt.find("output.weight");
             const uint64_t head_b = (!o.native_head_gguf.empty() && wo_mtp != nullptr)
                                         ? (uint64_t) wo_mtp->ne1 * (uint64_t) (g.n_embd / 256) * 176ull : 0;   // Q5_K: 176 bytes per 256 values

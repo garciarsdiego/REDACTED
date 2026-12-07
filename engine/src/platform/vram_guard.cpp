@@ -263,15 +263,30 @@ bool VramGuard::init(const VramGuardConfig& in) {
     Impl& m = *p_;
     m.cfg = in;
     VramGuardConfig& c = m.cfg;
+    bool env_moved = false;
     if (c.read_env) {
         const char* on = std::getenv("STRATA_INK_VRAM_GUARD");
         if (on && on[0] == '0') { m.status = "off (STRATA_INK_VRAM_GUARD=0)"; return false; }
         uint64_t v = 0;
-        bool moved = false;
-        if (env_u64("STRATA_INK_VRAM_LOW_MIB", 64, 4096, &v)) { c.low_mib = v; moved = true; }
-        if (env_u64("STRATA_INK_VRAM_HIGH_MIB", 128, 8192, &v)) { c.high_mib = v; moved = true; }
-        if (moved && (c.target_mib <= c.low_mib || c.target_mib >= c.high_mib)) c.target_mib = 0;   // the policy takes the middle
+        if (env_u64("STRATA_INK_VRAM_LOW_MIB", 64, 4096, &v)) { c.low_mib = v; env_moved = true; }
+        if (env_u64("STRATA_INK_VRAM_HIGH_MIB", 128, 8192, &v)) { c.high_mib = v; env_moved = true; }
+        if (env_moved && (c.target_mib <= c.low_mib || c.target_mib >= c.high_mib)) c.target_mib = 0;   // the policy takes the middle
     }
+    m.status = c.driver_mem ? "driver only (not Windows or no DXGI)" : "no source";
+#if defined(_WIN32)
+    bool uma = false;
+    m.open_dxgi(&uma);
+    if (uma) { m.release(); m.status = "off (integrated GPU on shared memory: no VRAM to shed)"; return false; }
+    // 6 GB WDDM discrete cards (<= 6.5 GiB, e.g. RTX 3060 Laptop 6 GB): keep a safer WDDM headroom band
+    // (384 / 512 / 640 MiB) when the caller left the generic defaults and no env override was supplied,
+    // preventing Windows WDDM from silently paging GPU allocations to Shared GPU Memory.
+    if (!env_moved && m.adapter_total > 0 && m.adapter_total <= ((6ull << 30) + (512ull << 20)) &&
+        c.low_mib == 192 && c.high_mib == 512) {
+        c.low_mib = 384;
+        c.target_mib = 512;
+        c.high_mib = 640;
+    }
+#endif
     VramPolicyConfig pc;
     pc.low = c.low_mib << 20;
     pc.high = c.high_mib << 20;
@@ -282,12 +297,6 @@ bool VramGuard::init(const VramGuardConfig& in) {
     pc.reclaim_step_gap_ms = c.reclaim_step_gap_ms;
     pc.quiet_after_pressure_ms = c.quiet_after_pressure_ms;
     m.policy.configure(pc);
-    m.status = c.driver_mem ? "driver only (not Windows or no DXGI)" : "no source";
-#if defined(_WIN32)
-    bool uma = false;
-    m.open_dxgi(&uma);
-    if (uma) { m.release(); m.status = "off (integrated GPU on shared memory: no VRAM to shed)"; return false; }
-#endif
     const VramSnapshot first = m.read();
     if (first.source == VramSnapshot::None) {
         m.release();

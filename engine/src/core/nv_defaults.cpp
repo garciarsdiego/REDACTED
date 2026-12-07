@@ -96,6 +96,11 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
 #endif
         if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
+        // 6 GB sm_86 laptop/consumer cards (<= 6.5 GiB, e.g. RTX 3060 Laptop 6 GB): enable cost-aware MTP draft depth
+        // so speculative windows adapt to the hybrid VRAM/RAM decode & draft latency profile.
+        if (!defaults026 && main_vram_bytes > 0 && main_vram_bytes <= ((6ull << 30) + (512ull << 20))) {
+            t.push_back({"STRATA_SPEC_COST", "1"});
+        }
     } else if (mj == 8 && mn == 9) {
         // RTX 40 / Ada Lovelace (compute capability 8.9: RTX 4090 / 4080 / 4070 / RTX 6000 Ada).
         // #6462 measured the sm_86 bit-exact set (+6%, KL 0.00000) and CPU share 32/6144 (-26% 3K follow-up TTFT) on RTX 4090.
