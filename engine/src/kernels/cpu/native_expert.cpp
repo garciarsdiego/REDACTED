@@ -567,7 +567,7 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
     }
     if (act_dump().on) act_dump_record(f.layer, 0, x, f.n_embd);
 #if defined(STRATA_OWN_CPU_QUANT)
-    if (f.gu_act == (int) kTQ8_K && strata::core::rdna23_cpu_active()) {
+    if (f.gu_act == (int) kTQ8_K) {
         if (const auto* k = q8k_avx512_kernel()) { k->fn(x, dst, f.n_embd); return; }
     }
 #endif
@@ -585,7 +585,7 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     }
     if (act_dump().on) act_dump_record(f.layer, 1, h, f.n_ff);
 #if defined(STRATA_OWN_CPU_QUANT)
-    if (f.d_act == (int) kTQ8_K && strata::core::rdna23_cpu_active()) {
+    if (f.d_act == (int) kTQ8_K) {
         if (const auto* k = q8k_avx512_kernel()) { k->fn(h, dst, f.n_ff); return; }
     }
 #endif
@@ -714,19 +714,24 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     // size, no #152 rule).  Opt-in, STRATA_KQ256=1: measured no faster in the engine (a window's expert groups hold
     // ~1.4 tokens and the weights stay in L1 across ggml's per-token calls; 1.01-1.13x in native_expert_parity).
     static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return cpu_avx2_ok() && v != nullptr && std::atoi(v) != 0; }();
-    // BW-4 (0.2.17): on an AVX-512 VNNI CPU the same rows in 512-bit lanes (kq_avx512.cpp): the integer part of a Q4_K block on vpdpbusd / vpdpwssd, the weights decoded once per row
-    // for every token of the group.  Bit-exact against the per-token dot (kq512_ok checks that on first use, per build); STRATA_NO_KQ512=1 never takes them, STRATA_KQ512_MIN=N: from N tokens on (default 8 = the prompt share's jobs; 1 under STRATA_RDNA23=1 on Zen 5 full-width AVX-512 VNNI).
+    // BW-4 (0.2.17): on an AVX-512 VNNI CPU (Tiger Lake, Ice Lake, Zen 4+), use the 512-bit VNNI direct multi-token
+    // rows for Q4_K / Q5_K / Q6_K / Q8_0 (kq_avx512.cpp): weights are decoded once per row for all tokens in the group,
+    // bit-exact against Arith::Avx2 (verified once per type by kq512_ok). STRATA_NO_KQ512=1 disables; STRATA_KQ512_MIN=N
+    // overrides the minimum token count (default 2: multi-token verify windows and prefill; 1 under STRATA_RDNA23=1).
     const bool rdna23_cpu = strata::core::rdna23_cpu_active();
     static const bool kq512 = cpu_avx512_ok() && std::getenv("STRATA_NO_KQ512") == nullptr;
     static const char* kq512_min_env = std::getenv("STRATA_KQ512_MIN");
-    const int kq512_min = kq512_min_env ? std::atoi(kq512_min_env) : (rdna23_cpu ? 1 : 8);
-    static const bool kq512_gu_ok = kq512 && kq512_ok(12, false);   // (checked once: the check takes a mutex, and this runs on every pool thread for every row range)
-    const bool kq512_rdna_gu_ok = rdna23_cpu && kq512 && f.tail_off == 0 &&
-        ((f.gu_type == 12 && kq512_ok(12, true)) || (f.gu_type == 13 && kq512_ok(13, true)) || (f.gu_type == 14 && kq512_ok(14, true)) ||
-         (f.gu_type == 8 && (int) f.n_embd <= 4096 && kq512_ok(8, true)));
-    if (((!rdna23_cpu && kq512_gu_ok && f.gu_type == 12) || kq512_rdna_gu_ok) &&
+    const int kq512_min = kq512_min_env ? std::atoi(kq512_min_env) : (rdna23_cpu ? 1 : 2);
+    static const bool kq512_d12_ok = kq512 && kq512_ok(12, true);
+    static const bool kq512_d13_ok = kq512 && kq512_ok(13, true);
+    static const bool kq512_d14_ok = kq512 && kq512_ok(14, true);
+    static const bool kq512_d8_ok  = kq512 && kq512_ok(8, true);
+    const bool kq512_direct_gu_ok = kq512 && f.tail_off == 0 &&
+        ((f.gu_type == 12 && kq512_d12_ok) || (f.gu_type == 13 && kq512_d13_ok) || (f.gu_type == 14 && kq512_d14_ok) ||
+         (f.gu_type == 8 && (int) f.n_embd <= 4096 && kq512_d8_ok));
+    if (kq512_direct_gu_ok &&
         nt >= kq512_min && (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
-        kq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1, rdna23_cpu);
+        kq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1, true);
         return;
     }
     // KQ matches the ggml AVX2/FMA dot; other builds keep their own singleton arithmetic.
@@ -816,6 +821,10 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         for (; r + 4 <= r1; r += 4) {
             const uint8_t* gr = blob + (size_t) r * f.gu_row;
             const uint8_t* ur = blob + f.up_off + (size_t) r * f.gu_row;
+            if (pf_rows > 0 && r + pf_rows + 4 <= r1) {
+                row_prefetch_range(gr + (size_t) pf_rows * f.gu_row, 4 * f.gu_row, pf_hint);
+                row_prefetch_range(ur + (size_t) pf_rows * f.gu_row, 4 * f.gu_row, pf_hint);
+            }
             for (int t = 0; t < nt; ++t) {
                 float g4[4], u4[4];
                 x4->fn(n, g4, gr, f.gu_row, act[t]);
@@ -867,19 +876,23 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         tq_rows(tq_isa(), f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
-    // BW-4: Q5_1 / Q8_0 (and under STRATA_RDNA23=1: Q4_K / Q5_K / Q6_K) down rows in AVX-512 VNNI lanes (kq_avx512.cpp), bit-exact (kq512_ok)
+    // BW-4: Q5_1 / Q8_0 / Q4_K / Q5_K / Q6_K down rows in AVX-512 VNNI lanes (kq_avx512.cpp), bit-exact (kq512_ok)
     const bool rdna23_cpu = strata::core::rdna23_cpu_active();
     static const bool kq512 = cpu_avx512_ok() && std::getenv("STRATA_NO_KQ512") == nullptr;
     static const char* kq512_min_env = std::getenv("STRATA_KQ512_MIN");
-    const int kq512_min = kq512_min_env ? std::atoi(kq512_min_env) : (rdna23_cpu ? 1 : 8);
-    static const bool kq512_q51_ok = kq512 && kq512_ok(7, false), kq512_q80_ok = kq512 && kq512_ok(8, false);   // (checked once, see native_gu_rows)
-    const bool kq512_rdna_d_ok = rdna23_cpu && kq512 && f.tail_off == 0 &&
-        ((f.d_type == 7 && kq512_ok(7, true)) || (f.d_type == 8 && kq512_ok(8, true)) ||
-         (f.d_type == 12 && (int) f.n_ff <= 4096 && kq512_ok(12, true)) ||
-         (f.d_type == 13 && kq512_ok(13, true)) || (f.d_type == 14 && kq512_ok(14, true)));
-    if (((!rdna23_cpu && ((f.d_type == 7 && kq512_q51_ok) || (f.d_type == 8 && kq512_q80_ok))) || kq512_rdna_d_ok) &&
+    const int kq512_min = kq512_min_env ? std::atoi(kq512_min_env) : (rdna23_cpu ? 1 : 2);
+    static const bool kq512_d7_ok  = kq512 && kq512_ok(7, true);
+    static const bool kq512_d8_ok  = kq512 && kq512_ok(8, true);
+    static const bool kq512_d12_ok = kq512 && kq512_ok(12, true);
+    static const bool kq512_d13_ok = kq512 && kq512_ok(13, true);
+    static const bool kq512_d14_ok = kq512 && kq512_ok(14, true);
+    const bool kq512_direct_d_ok = kq512 && f.tail_off == 0 &&
+        ((f.d_type == 7 && kq512_d7_ok) || (f.d_type == 8 && kq512_d8_ok) ||
+         (f.d_type == 12 && (int) f.n_ff <= 4096 && kq512_d12_ok) ||
+         (f.d_type == 13 && kq512_d13_ok) || (f.d_type == 14 && kq512_d14_ok));
+    if (kq512_direct_d_ok &&
         nt >= kq512_min && (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
-        kq512_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1, rdna23_cpu);
+        kq512_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1, true);
         return;
     }
     if (cpu_avx2_ok() && kq && nt >= 2 && (f.d_type == 7 || f.d_type == 8) &&
@@ -944,6 +957,9 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     if (x4 != nullptr) {
         for (; r + 4 <= r1; r += 4) {
             const uint8_t* dr = blob + f.down_off + (size_t) r * f.d_row;
+            if (pf_rows > 0 && r + pf_rows + 4 <= r1) {
+                row_prefetch_range(dr + (size_t) pf_rows * f.d_row, 4 * f.d_row, pf_hint);
+            }
             for (int t = 0; t < nt; ++t) {
                 float s4[4];
                 x4->fn(n, s4, dr, f.d_row, hq[t]);
