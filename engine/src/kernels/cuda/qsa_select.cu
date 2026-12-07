@@ -2015,6 +2015,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
 // qsa_block_scores takes it for every call without an active-block count and at most MQ queries: the captured decode
 // window, the uncaptured decode, and prefill's pooled16 call.
 constexpr int MQ = 8;
+template <bool USE_SROW = true>
 __device__ __forceinline__ void block_scores_multi_body(const float* __restrict__ pooled,
                                                         const float* __restrict__ dead,
                                                         const float* __restrict__ q_idx,
@@ -2044,15 +2045,20 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
     const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
     for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
         // srow.n > 0: each query reads its own sequence's keys; else one set of keys for every query
-        const bool own = srow.n > 0;
+        const bool own = USE_SROW && (srow.n > 0);
         const float4 kp = own ? float4{} : *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
         const float4 kd = own ? float4{} : *reinterpret_cast<const float4*>(dead + lane * 4);
         for (int qi = 0; qi < nq; ++qi) {
             const int64_t n_bid = s_nbid[qi];
             if (b > n_bid) continue;
-            const float4 k4 = !own ? ((b == n_bid) ? kd : kp)
-                            : (b == n_bid) ? *reinterpret_cast<const float4*>(srow.dead[qi] + lane * 4)
-                                           : *reinterpret_cast<const float4*>(srow.pooled[qi] + b * IDX_DIM + lane * 4);
+            float4 k4;
+            if constexpr (USE_SROW) {
+                k4 = !own ? ((b == n_bid) ? kd : kp)
+                          : (b == n_bid) ? *reinterpret_cast<const float4*>(srow.dead[qi] + lane * 4)
+                                         : *reinterpret_cast<const float4*>(srow.pooled[qi] + b * IDX_DIM + lane * 4);
+            } else {
+                k4 = (b == n_bid) ? kd : kp;
+            }
             const float* q = qs + qi * IDX_HEADS * IDX_DIM + lane * 4;
             float score = 0.0f;
 #pragma unroll
@@ -2089,9 +2095,9 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_tiled_ker
     const int q0 = (int) blockIdx.y * MQ;
     const int nq = nq_total - q0 < MQ ? (nq_total - q0) : MQ;
     if (nq <= 0) return;
-    block_scores_multi_body(pooled, dead, q_idx + (size_t) q0 * IDX_HEADS * IDX_DIM,
-                            steps + (size_t) q0 * kStepCount, nq, max_blocks,
-                            out + (size_t) q0 * (size_t) max_blocks, early_exit, {});
+    block_scores_multi_body<false>(pooled, dead, q_idx + (size_t) q0 * IDX_HEADS * IDX_DIM,
+                                   steps + (size_t) q0 * kStepCount, nq, max_blocks,
+                                   out + (size_t) q0 * (size_t) max_blocks, early_exit, {});
 }
 
 // Queries of different slots, each with its own indexer keys: blockIdx.y is the query, and its CTAs run exactly the
@@ -2112,9 +2118,9 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slots_kernel(Sc
 #pragma unroll
     for (unsigned i = 1; i < MQ; ++i)
         if (z == i) { pooled = keys.pooled[i]; dead = keys.dead[i]; }
-    block_scores_multi_body(pooled, dead, q_idx + (size_t) z * IDX_HEADS * IDX_DIM,
-                            steps + (size_t) z * kStepCount, 1, max_blocks, out + (size_t) z * max_blocks, early_exit,
-                            QsaScoreRows{});
+    block_scores_multi_body<false>(pooled, dead, q_idx + (size_t) z * IDX_HEADS * IDX_DIM,
+                                   steps + (size_t) z * kStepCount, 1, max_blocks, out + (size_t) z * max_blocks, early_exit,
+                                   QsaScoreRows{});
 }
 
 // QSAROWS (docs/QSAROWS.md, STRATA_QSA_ROWS=1): block_scores_multi_kernel's work for NQ <= 4 queries with less issue
@@ -2209,10 +2215,18 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slot_groups_row
     QsaScoreGroups groups, const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int64_t max_blocks,
     float* __restrict__ out) {
     const unsigned g = blockIdx.y;
-    const float* pooled = groups.pooled[g];
-    const float* dead = groups.dead[g];
-    const int first = groups.first[g];
-    const int ntok = groups.ntok[g];
+    const float* pooled = nullptr;
+    const float* dead = nullptr;
+    int first = 0, ntok = 0;
+#pragma unroll
+    for (int i = 0; i < kScoreMaxGroups; ++i) {
+        if (g == (unsigned) i) {
+            pooled = groups.pooled[i];
+            dead = groups.dead[i];
+            first = groups.first[i];
+            ntok = groups.ntok[i];
+        }
+    }
     block_scores_rows_body<MAX_NQ>(pooled, dead, q_idx + (size_t) first * IDX_HEADS * IDX_DIM,
                                    steps + (size_t) first * kStepCount, ntok, max_blocks,
                                    out + (size_t) first * max_blocks);
@@ -2223,13 +2237,21 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slot_groups_mul
     QsaScoreGroups groups, const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int64_t max_blocks,
     float* __restrict__ out, bool early_exit) {
     const unsigned g = blockIdx.y;
-    const float* pooled = groups.pooled[g];
-    const float* dead = groups.dead[g];
-    const int first = groups.first[g];
-    const int ntok = groups.ntok[g];
-    block_scores_multi_body(pooled, dead, q_idx + (size_t) first * IDX_HEADS * IDX_DIM,
-                            steps + (size_t) first * kStepCount, ntok, max_blocks, out + (size_t) first * max_blocks,
-                            early_exit, QsaScoreRows{});
+    const float* pooled = nullptr;
+    const float* dead = nullptr;
+    int first = 0, ntok = 0;
+#pragma unroll
+    for (int i = 0; i < kScoreMaxGroups; ++i) {
+        if (g == (unsigned) i) {
+            pooled = groups.pooled[i];
+            dead = groups.dead[i];
+            first = groups.first[i];
+            ntok = groups.ntok[i];
+        }
+    }
+    block_scores_multi_body<false>(pooled, dead, q_idx + (size_t) first * IDX_HEADS * IDX_DIM,
+                                   steps + (size_t) first * kStepCount, ntok, max_blocks, out + (size_t) first * max_blocks,
+                                   early_exit, QsaScoreRows{});
 }
 
 #if defined(__HIPCC__)

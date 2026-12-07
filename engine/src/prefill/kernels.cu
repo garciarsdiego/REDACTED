@@ -230,16 +230,14 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
             // (thread t adds x*x over d = t + 256 k, k ascending), or rs differs in the last bit and the BF16 rows
             // flip near-ties.  The written row goes through shared memory so each thread can read its own
             // d = t + 256 k elements; x*x + ss is the same expression as gr_norm_rs_kernel's loop.
-            float4 v[GRW_PER4];
-            int k = 0;
+            // Reload xv from xs[N] (already in SMEM for exact scalar ss order) after block_sum to keep STACK:0.
 #pragma unroll
-            for (int d4 = threadIdx.x; d4 < N4; d4 += 256, ++k) {
+            for (int d4 = threadIdx.x; d4 < N4; d4 += 256) {
                 const float4 rv = r4[d4];
                 const float4 bv = bo4[d4];
                 const float4 xv = make_float4(fmaf(bv.x, sc, rv.x), fmaf(bv.y, sc, rv.y),
                                               fmaf(bv.z, sc, rv.z), fmaf(bv.w, sc, rv.w));
                 r4[d4] = xv;
-                v[k] = xv;
                 reinterpret_cast<float4*>(xs)[d4] = xv;
             }
             __syncthreads();
@@ -248,12 +246,12 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
             for (int d = threadIdx.x; d < N; d += 256) ss += xs[d] * xs[d];
             const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
             if (threadIdx.x == 0) rs_out[row] = rs;
-            k = 0;
 #pragma unroll
-            for (int d4 = threadIdx.x; d4 < N4; d4 += 256, ++k) {
+            for (int d4 = threadIdx.x; d4 < N4; d4 += 256) {
+                const float4 xv = reinterpret_cast<const float4*>(xs)[d4];
                 const float4 wv = w4[d4];
-                const float y0 = v[k].x * rs * wv.x, y1 = v[k].y * rs * wv.y;
-                const float y2 = v[k].z * rs * wv.z, y3 = v[k].w * rs * wv.w;
+                const float y0 = xv.x * rs * wv.x, y1 = xv.y * rs * wv.y;
+                const float y2 = xv.z * rs * wv.z, y3 = xv.w * rs * wv.w;
                 const uint16_t h0 = act16(y0), h1 = act16(y1), h2 = act16(y2), h3 = act16(y3);
                 const uint16_t o0 = f16img ? bf_to_hf_conv(h0) : h0;
                 const uint16_t o1 = f16img ? bf_to_hf_conv(h1) : h1;
@@ -268,22 +266,19 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
             return;
         }
     }
-    float v[GRW_PER];
     float ss = 0.0f;
-    int k = 0;
 #pragma unroll
-    for (int d = threadIdx.x; d < N; d += 256, ++k) {
+    for (int d = threadIdx.x; d < N; d += 256) {
         const float x = fmaf(bo[t * N + d], sc, r[d]);
         r[d] = x;
-        v[k] = x;
+        xs[d] = x;
         ss += x * x;
     }
     const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
     if (threadIdx.x == 0) rs_out[row] = rs;
-    k = 0;
 #pragma unroll
-    for (int d = threadIdx.x; d < N; d += 256, ++k) {
-        const float x = v[k] * rs * w[c * N + d];
+    for (int d = threadIdx.x; d < N; d += 256) {
+        const float x = xs[d] * rs * w[c * N + d];
         const uint16_t h = act16(x);
         xn16[xo + d] = f16img ? bf_to_hf_conv(h) : h;
         if (xn16_lo) xn16_lo[xo + d] = bf_lo(x, h);

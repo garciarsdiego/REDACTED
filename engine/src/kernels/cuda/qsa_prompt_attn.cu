@@ -1177,7 +1177,7 @@ struct Smem3 {
     float mrow[16];
 };
 
-__global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const float* __restrict__ q, QsaAttnPools p,
+__global__ void __launch_bounds__(THREADS, 2) prompt_attn_i8v3_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                       const int32_t* __restrict__ ids,
                                                                       const int32_t* __restrict__ steps, int n_kv_heads,
                                                                       int page_size, float scale_log2,
@@ -1196,14 +1196,19 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
     if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; S.alpha[t] = 0.0f; }
 
     // q: rows gid / gid + 8 (heads; 12..15 are pad), this warp's 64 dims as the A fragments of two k-steps of 32,
-    // three 8-bit parts with a scale per (row, 64-dim group)
-    uint32_t qa[3][2][4];
-    float qinv[2];
+    // three 8-bit parts with a scale per (row, 64-dim group).
+    // When G <= 8 (e.g. q4_lite G=8), the second row half (gid + 8) is always pad (0), so we avoid holding its
+    // 16 acc registers and 12 qa registers live — eliminating register spills on sm_86 and sm_120.
+    constexpr bool HAS_RH1 = (G > 8);
+    constexpr int RH_N = HAS_RH1 ? 2 : 1;
+    uint32_t qa[3][2][2 * RH_N];
+    float qinv[RH_N];
     {
-        float x[2][2][2][4];   // [row half][k-step][k half][4 dims]
-        float mx[2] = {0.0f, 0.0f};
+        float x[RH_N][2][2][4];   // [row half][k-step][k half][4 dims]
+        float mx[RH_N];
 #pragma unroll
-        for (int rh = 0; rh < 2; ++rh) {
+        for (int rh = 0; rh < RH_N; ++rh) {
+            mx[rh] = 0.0f;
             const int row = gid + rh * 8;
 #pragma unroll
             for (int ks = 0; ks < 2; ++ks)
@@ -1217,17 +1222,18 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
 #pragma unroll
             for (int o = 1; o < 4; o <<= 1) mx[rh] = fmaxf(mx[rh], __shfl_xor_sync(0xffffffffu, mx[rh], o));
         }
-        float up[2];
+        float up[RH_N];
 #pragma unroll
-        for (int rh = 0; rh < 2; ++rh) {
+        for (int rh = 0; rh < RH_N; ++rh) {
             up[rh] = mx[rh] > 0.0f ? 127.0f / mx[rh] : 0.0f;
             qinv[rh] = mx[rh] * (1.0f / 127.0f);
         }
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks)
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {   // a0: row gid, k 0..15 half; a1: row gid + 8; a2: row gid, k 16..31; a3
-                const int rh = r & 1, kh = r >> 1;
+            for (int r = 0; r < 2 * RH_N; ++r) {
+                const int rh = HAS_RH1 ? (r & 1) : 0;
+                const int kh = HAS_RH1 ? (r >> 1) : r;
                 int hh[4], ll[4], mm[4];
 #pragma unroll
                 for (int e = 0; e < 4; ++e) split3(x[rh][ks][kh][e] * up[rh], hh[e], ll[e], mm[e]);
@@ -1267,9 +1273,12 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
     int cell_nn = cell_of(2 * CH2 + lane);     // chunk 2
     __syncthreads();
 
-    float acc[8][4];
+    float acc[8][2 * RH_N];
 #pragma unroll
-    for (int j = 0; j < 8; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
+    for (int j = 0; j < 8; ++j) {
+        acc[j][0] = acc[j][1] = 0.0f;
+        if constexpr (HAS_RH1) { acc[j][2] = acc[j][3] = 0.0f; }
+    }
     const int8_t* K = &S.kv[warp][0][0][0];
     const int8_t* V = &S.kv[warp][1][0][0];
 
@@ -1288,17 +1297,28 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
                 uint32_t b[2];
                 b[0] = *reinterpret_cast<const uint32_t*>(K + swz(cell, ks * 32 + tig * 4));
                 b[1] = *reinterpret_cast<const uint32_t*>(K + swz(cell, ks * 32 + 16 + tig * 4));
-                imma16832(ch, qa[0][ks], b);
-                imma16832(cl, qa[1][ks], b);
-                imma16832_us(cm, qa[2][ks], b);
+                if constexpr (HAS_RH1) {
+                    imma16832(ch, qa[0][ks], b);
+                    imma16832(cl, qa[1][ks], b);
+                    imma16832_us(cm, qa[2][ks], b);
+                } else {
+                    const uint32_t a0[4] = {qa[0][ks][0], 0u, qa[0][ks][1], 0u};
+                    imma16832(ch, a0, b);
+                    const uint32_t a1[4] = {qa[1][ks][0], 0u, qa[1][ks][1], 0u};
+                    imma16832(cl, a1, b);
+                    const uint32_t a2[4] = {qa[2][ks][0], 0u, qa[2][ks][1], 0u};
+                    imma16832_us(cm, a2, b);
+                }
             }
             const int c = nt * 8 + 2 * tig;
             const float s0 = S.sc[warp][0][c], s1 = S.sc[warp][0][c + 1];
             S.part[warp][gid][c] = join3(ch[0], cl[0], cm[0]) * qinv[0] * s0;
             S.part[warp][gid][c + 1] = join3(ch[1], cl[1], cm[1]) * qinv[0] * s1;
-            if (gid + 8 < G) {
-                S.part[warp][gid + 8][c] = join3(ch[2], cl[2], cm[2]) * qinv[1] * s0;
-                S.part[warp][gid + 8][c + 1] = join3(ch[3], cl[3], cm[3]) * qinv[1] * s1;
+            if constexpr (HAS_RH1) {
+                if (gid + 8 < G) {
+                    S.part[warp][gid + 8][c] = join3(ch[2], cl[2], cm[2]) * qinv[1] * s0;
+                    S.part[warp][gid + 8][c + 1] = join3(ch[3], cl[3], cm[3]) * qinv[1] * s1;
+                }
             }
         }
         __syncwarp();   // every lane has read K(ci) and its scales
@@ -1344,35 +1364,51 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
         // scaled per row; B = V (k = cells, n-tile j column n = dim n * 8 + j)
         {
             uint32_t pa[3][4];
-            float pinv[2];
+            float pinv[RH_N];
             {   // a scale per row: a chunk whose p are all small still gets its 24 bits (one per warp and chunk lost
                 // ~3x of the accuracy against FP64)
-                float a[4][4], mx[2] = {0.0f, 0.0f};
+                float a[2 * RH_N][4], mx[RH_N];
 #pragma unroll
-                for (int r = 0; r < 4; ++r) {   // a0: row gid, cells tig * 4 ..; a1: row gid + 8; a2 / a3: cells 16 + ...
-                    const int row = gid + (r & 1) * 8, cb = (r >> 1) * 16 + tig * 4;
+                for (int rh = 0; rh < RH_N; ++rh) mx[rh] = 0.0f;
+#pragma unroll
+                for (int r = 0; r < 2 * RH_N; ++r) {
+                    const int rh = HAS_RH1 ? (r & 1) : 0;
+                    const int kh = HAS_RH1 ? (r >> 1) : r;
+                    const int row = gid + rh * 8, cb = kh * 16 + tig * 4;
 #pragma unroll
                     for (int e = 0; e < 4; ++e) {
                         a[r][e] = row < G ? S.p[row][cb + e] * S.sc[warp][1][cb + e] : 0.0f;
-                        mx[r & 1] = fmaxf(mx[r & 1], a[r][e]);
+                        mx[rh] = fmaxf(mx[rh], a[r][e]);
                     }
                 }
-                float up[2];
+                float up[RH_N];
 #pragma unroll
-                for (int rh = 0; rh < 2; ++rh) {
+                for (int rh = 0; rh < RH_N; ++rh) {
 #pragma unroll
                     for (int o = 1; o < 4; o <<= 1) mx[rh] = fmaxf(mx[rh], __shfl_xor_sync(0xffffffffu, mx[rh], o));
                     up[rh] = mx[rh] > 0.0f ? 127.0f / mx[rh] : 0.0f;
                     pinv[rh] = mx[rh] * (1.0f / 127.0f);
                 }
+                if constexpr (HAS_RH1) {
 #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    int hh[4], ll[4], mm[4];
+                    for (int r = 0; r < 4; ++r) {
+                        int hh[4], ll[4], mm[4];
 #pragma unroll
-                    for (int e = 0; e < 4; ++e) split3(a[r][e] * up[r & 1], hh[e], ll[e], mm[e]);
-                    pa[0][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
-                    pa[1][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
-                    pa[2][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
+                        for (int e = 0; e < 4; ++e) split3(a[r][e] * up[r & 1], hh[e], ll[e], mm[e]);
+                        pa[0][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
+                        pa[1][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
+                        pa[2][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
+                    }
+                } else {
+#pragma unroll
+                    for (int kh = 0; kh < 2; ++kh) {
+                        int hh[4], ll[4], mm[4];
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) split3(a[kh][e] * up[0], hh[e], ll[e], mm[e]);
+                        pa[0][2 * kh] = pack4(hh[0], hh[1], hh[2], hh[3]); pa[0][2 * kh + 1] = 0u;
+                        pa[1][2 * kh] = pack4(ll[0], ll[1], ll[2], ll[3]); pa[1][2 * kh + 1] = 0u;
+                        pa[2][2 * kh] = pack4(mm[0], mm[1], mm[2], mm[3]); pa[2][2 * kh + 1] = 0u;
+                    }
                 }
             }
             // B: this thread's 8 dims (gid * 8 .. + 7) of cells tig * 4 .. + 3 (b0) and 16 + tig * 4 .. + 3 (b1)
@@ -1392,7 +1428,8 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
             __syncwarp();   // every lane has read V(ci) and its scales
             if (more) issue(r_nxt, 1);
             cp_async_commit();
-            const float a0 = S.alpha[gid], a1 = S.alpha[gid + 8];
+            const float a0 = S.alpha[gid];
+            const float a1 = HAS_RH1 ? S.alpha[gid + 8] : 0.0f;
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 int ch[4] = {0, 0, 0, 0}, cl[4] = {0, 0, 0, 0}, cm[4] = {0, 0, 0, 0};
@@ -1402,24 +1439,30 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
                 imma16832_us(cm, pa[2], b);
                 acc[j][0] = fmaf(acc[j][0], a0, join3(ch[0], cl[0], cm[0]) * pinv[0]);
                 acc[j][1] = fmaf(acc[j][1], a0, join3(ch[1], cl[1], cm[1]) * pinv[0]);
-                acc[j][2] = fmaf(acc[j][2], a1, join3(ch[2], cl[2], cm[2]) * pinv[1]);
-                acc[j][3] = fmaf(acc[j][3], a1, join3(ch[3], cl[3], cm[3]) * pinv[1]);
+                if constexpr (HAS_RH1) {
+                    acc[j][2] = fmaf(acc[j][2], a1, join3(ch[2], cl[2], cm[2]) * pinv[1]);
+                    acc[j][3] = fmaf(acc[j][3], a1, join3(ch[3], cl[3], cm[3]) * pinv[1]);
+                }
             }
         }
         r_nxt = row_of(cell_nn);
         cell_nn = cell_of((ci + 3) * CH2 + lane);
     }
     __syncthreads();
-    const float l0 = S.lsum[gid], l1 = gid + 8 < G ? S.lsum[gid + 8] : 0.0f;
-    const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+    const float l0 = S.lsum[gid];
+    const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f;
+    const float l1 = (HAS_RH1 && gid + 8 < G) ? S.lsum[gid + 8] : 0.0f;
+    const float i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {   // column 2 * tig is dim 16 * tig + j, column 2 * tig + 1 dim 16 * tig + 8 + j
         const int d0 = dim0 + 16 * tig + j, d1 = d0 + 8;
         attn[(size_t) gid * HD + d0] = acc[j][0] * i0;
         attn[(size_t) gid * HD + d1] = acc[j][1] * i0;
-        if (gid + 8 < G) {
-            attn[(size_t) (gid + 8) * HD + d0] = acc[j][2] * i1;
-            attn[(size_t) (gid + 8) * HD + d1] = acc[j][3] * i1;
+        if constexpr (HAS_RH1) {
+            if (gid + 8 < G) {
+                attn[(size_t) (gid + 8) * HD + d0] = acc[j][2] * i1;
+                attn[(size_t) (gid + 8) * HD + d1] = acc[j][3] * i1;
+            }
         }
     }
 }

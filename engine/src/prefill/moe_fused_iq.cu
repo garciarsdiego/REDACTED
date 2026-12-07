@@ -1517,23 +1517,6 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                 const uint8_t* W = wt + (s & 1) * WT_BYTES;
                 const float* S = ws + (s & 1) * WS_FLOATS;
                 const uint8_t* sa = stages + (s % AST) * ACT_STAGE;
-                // the stage's scales: per weight row 4 (per 16 values), per routed row 2 (per 32)
-                float2 dx[2][2];                                  // [n8 tile][column 2 tig + cc]
-#pragma unroll
-                for (int n = 0; n < 2; ++n)
-#pragma unroll
-                    for (int cc = 0; cc < 2; ++cc) dx[n][cc] = F16 ? float2{} : *(const float2*) (sa + (nb0 + 8 * n + 2 * tig + cc) * AB + 64);
-                // (the formats with a minimum, CUDA K-quant opt-in) the activation codes' sums per 32 values, bytes 72-79
-                float2 sx[2][2];
-                if constexpr (has_min(WT)) {
-#pragma unroll
-                    for (int n = 0; n < 2; ++n)
-#pragma unroll
-                        for (int cc = 0; cc < 2; ++cc) {   // (A1b) d_x times the sum, once a stage: the minimum term is then one FMA
-                            const float2 sm = *(const float2*) (sa + (nb0 + 8 * n + 2 * tig + cc) * AB + 72);
-                            sx[n][cc] = make_float2(dx[n][cc].x * sm.x, dx[n][cc].y * sm.y);
-                        }
-                }
                 if constexpr (F16) {
 #pragma unroll
                     for (int h = 0; h < 2; ++h) {
@@ -1560,6 +1543,11 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                 if constexpr (WT == T_Q2_0 && T75_DEV) {
                     // Turing, Q2_0: one d per 64 values, so the stage's two halves share their weight scale - each row's dot
                     // is d (dx_0 dot_0 + dx_1 dot_1): the activation scales per half, then d once
+                    float2 dx[2][2];
+#pragma unroll
+                    for (int n = 0; n < 2; ++n)
+#pragma unroll
+                        for (int cc = 0; cc < 2; ++cc) dx[n][cc] = *(const float2*) (sa + (nb0 + 8 * n + 2 * tig + cc) * AB + 64);
                     uint32_t bq0[4], bq1[4];                      // the two halves' {n0 0-15, n0 16-31, n1 0-15, n1 16-31}
                     ldsm4(bq0, sa + b_off);
                     ldsm4(bq1, sa + b_off + 32);
@@ -1583,8 +1571,20 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                         }
                     }
                 } else
-#pragma unroll
+#pragma unroll 1
                 for (int h = 0; h < 2; ++h) {                     // the stage's two 32-value halves
+                    // Load only this half's activation scales (and code sums for has_min formats), halving live scale regs on sm_86
+                    float dxh[2][2];
+                    float sxh[2][2];
+#pragma unroll
+                    for (int n = 0; n < 2; ++n)
+#pragma unroll
+                        for (int cc = 0; cc < 2; ++cc) {
+                            const float d = *(const float*) (sa + (nb0 + 8 * n + 2 * tig + cc) * AB + 64 + 4 * h);
+                            dxh[n][cc] = d;
+                            if constexpr (has_min(WT))
+                                sxh[n][cc] = d * (*(const float*) (sa + (nb0 + 8 * n + 2 * tig + cc) * AB + 72 + 4 * h));
+                        }
                     uint32_t bq[4];                               // {n0 bytes 0-15, n0 16-31, n1 0-15, n1 16-31}
                     ldsm4(bq, sa + b_off + 32 * h);
 #pragma unroll
@@ -1605,17 +1605,17 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
 #pragma unroll
                                 for (int q = 0; q < 4; ++q) {
                                     const float v = fmaf(q < 2 ? wa1 : wb1, dotf(d1[q]), (q < 2 ? wa0 : wb0) * dotf(d0[q]));
-                                    acc[i][n][q] = fmaf(h ? dx[n][q & 1].y : dx[n][q & 1].x, v, acc[i][n][q]);
+                                    acc[i][n][q] = fmaf(dxh[n][q & 1], v, acc[i][n][q]);
                                 }
                             } else {
                                 int d[4];
                                 mma32(d, a, bq[2 * n], bq[2 * n + 1]);
 #pragma unroll
                                 for (int q = 0; q < 4; ++q) {
-                                    const float p = (q < 2 ? wa0 : wb0) * (h ? dx[n][q & 1].y : dx[n][q & 1].x);
+                                    const float p = (q < 2 ? wa0 : wb0) * dxh[n][q & 1];
                                     acc[i][n][q] = fmaf(p, dotf(d[q]), acc[i][n][q]);
                                     if constexpr (has_min(WT))   // w = s0 q + s1: + s1 d_x (sum of the codes), as native_w11_kernel
-                                        acc[i][n][q] = fmaf(q < 2 ? wa1 : wb1, h ? sx[n][q & 1].y : sx[n][q & 1].x, acc[i][n][q]);
+                                        acc[i][n][q] = fmaf(q < 2 ? wa1 : wb1, sxh[n][q & 1], acc[i][n][q]);
                                 }
                             }
                         }

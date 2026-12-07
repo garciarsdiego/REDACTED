@@ -207,14 +207,30 @@ __global__ void copy_groups_kernel(KvCopyGroups cg) {
     if (need <= 0) return;
     const int32_t* miss_block = cg.miss_block[g];
     const int32_t* miss_slot = cg.miss_slot[g];
-    const Runs r = cg.runs[g];
+    const int rn = cg.runs[g].n;
+    const uint8_t* rsrc0 = cg.runs[g].src[0];
+    const uint8_t* rsrc1 = cg.runs[g].src[1];
+    const uint8_t* rsrc2 = cg.runs[g].src[2];
+    const uint8_t* rsrc3 = cg.runs[g].src[3];
+    uint8_t* rdst0 = cg.runs[g].dst[0];
+    uint8_t* rdst1 = cg.runs[g].dst[1];
+    uint8_t* rdst2 = cg.runs[g].dst[2];
+    uint8_t* rdst3 = cg.runs[g].dst[3];
+    const int rlen0 = cg.runs[g].len[0];
+    const int rlen1 = cg.runs[g].len[1];
+    const int rlen2 = cg.runs[g].len[2];
+    const int rlen3 = cg.runs[g].len[3];
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
         const long long b = miss_block[k], sl = miss_slot[k];
-        for (int a = 0; a < r.n; ++a) {
-            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
-            uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
-            for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
-        }
+        auto copy_one = [&](const uint8_t* sp, uint8_t* dp, int len) {
+            const uint4* src = reinterpret_cast<const uint4*>(sp + b * len);
+            uint4* dst = reinterpret_cast<uint4*>(dp + sl * len);
+            for (int i = threadIdx.x; i < len / 16; i += blockDim.x) dst[i] = src[i];
+        };
+        if (rn > 0) copy_one(rsrc0, rdst0, rlen0);
+        if (rn > 1) copy_one(rsrc1, rdst1, rlen1);
+        if (rn > 2) copy_one(rsrc2, rdst2, rlen2);
+        if (rn > 3) copy_one(rsrc3, rdst3, rlen3);
     }
 }
 
