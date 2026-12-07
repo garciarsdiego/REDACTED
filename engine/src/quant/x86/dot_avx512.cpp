@@ -115,7 +115,10 @@ void dot_q4_K_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
 
     for (int i = 0; i < nb; ++i) {
         if (i + 2 < nb) {
-            _mm_prefetch((const char*) &x[i + 2], _MM_HINT_T0);
+            const char* px = (const char*) &x[i + 2];
+            _mm_prefetch(px +   0, _MM_HINT_T0);
+            _mm_prefetch(px +  64, _MM_HINT_T0);
+            _mm_prefetch(px + 128, _MM_HINT_T0);
             _mm_prefetch((const char*) &y[i + 2], _MM_HINT_T0);
         }
         const float d = y[i].d * h2f(x[i].d);
@@ -195,7 +198,10 @@ void dot_q5_K_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
 
     for (int i = 0; i < nb; ++i) {
         if (i + 2 < nb) {
-            _mm_prefetch((const char*) &x[i + 2], _MM_HINT_T0);
+            const char* px = (const char*) &x[i + 2];
+            _mm_prefetch(px +   0, _MM_HINT_T0);
+            _mm_prefetch(px +  64, _MM_HINT_T0);
+            _mm_prefetch(px + 128, _MM_HINT_T0);
             _mm_prefetch((const char*) &y[i + 2], _MM_HINT_T0);
         }
         const uint8_t* STRATA_RESTRICT q5 = x[i].qs;
@@ -265,7 +271,11 @@ void dot_q6_K_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
     __m256 acc = _mm256_setzero_ps();
     for (int i = 0; i < nb; ++i) {
         if (i + 2 < nb) {
-            _mm_prefetch((const char*) &x[i + 2], _MM_HINT_T0);
+            const char* px = (const char*) &x[i + 2];
+            _mm_prefetch(px +   0, _MM_HINT_T0);
+            _mm_prefetch(px +  64, _MM_HINT_T0);
+            _mm_prefetch(px + 128, _MM_HINT_T0);
+            _mm_prefetch(px + 192, _MM_HINT_T0);
             _mm_prefetch((const char*) &y[i + 2], _MM_HINT_T0);
         }
         const float d = y[i].d * h2f(x[i].d);
@@ -341,7 +351,10 @@ void dot_iq4_xs_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RES
     __m256 accum = _mm256_setzero_ps();
     for (int ibl = 0; ibl < nb; ++ibl) {
         if (ibl + 2 < nb) {
-            _mm_prefetch((const char*) &x[ibl + 2], _MM_HINT_T0);
+            const char* px = (const char*) &x[ibl + 2];
+            _mm_prefetch(px +   0, _MM_HINT_T0);
+            _mm_prefetch(px +  64, _MM_HINT_T0);
+            _mm_prefetch(px + 128, _MM_HINT_T0);
             _mm_prefetch((const char*) &y[ibl + 2], _MM_HINT_T0);
         }
         const uint8_t* STRATA_RESTRICT qs = x[ibl].qs;
@@ -694,7 +707,12 @@ void dot_q4_K_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, s
 
     for (int i = 0; i < nb; ++i) {
         if (i + 2 < nb) {
-            for (int r = 0; r < 4; ++r) _mm_prefetch((const char*) &rows[r][i + 2], _MM_HINT_T0);
+            for (int r = 0; r < 4; ++r) {
+                const char* px = (const char*) &rows[r][i + 2];
+                _mm_prefetch(px +   0, _MM_HINT_T0);
+                _mm_prefetch(px +  64, _MM_HINT_T0);
+                _mm_prefetch(px + 128, _MM_HINT_T0);
+            }
         }
         const float yd = y[i].d;
         const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y[i].bsums);
@@ -777,7 +795,12 @@ void dot_q5_K_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, s
 
     for (int i = 0; i < nb; ++i) {
         if (i + 2 < nb) {
-            for (int r = 0; r < 4; ++r) _mm_prefetch((const char*) &rows[r][i + 2], _MM_HINT_T0);
+            for (int r = 0; r < 4; ++r) {
+                const char* px = (const char*) &rows[r][i + 2];
+                _mm_prefetch(px +   0, _MM_HINT_T0);
+                _mm_prefetch(px +  64, _MM_HINT_T0);
+                _mm_prefetch(px + 128, _MM_HINT_T0);
+            }
         }
         const float yd = y[i].d;
         const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y[i].bsums);
@@ -852,7 +875,13 @@ void dot_q6_K_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, s
     __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
     for (int i = 0; i < nb; ++i) {
         if (i + 2 < nb) {
-            for (int r = 0; r < 4; ++r) _mm_prefetch((const char*) &rows[r][i + 2], _MM_HINT_T0);
+            for (int r = 0; r < 4; ++r) {
+                const char* px = (const char*) &rows[r][i + 2];
+                _mm_prefetch(px +   0, _MM_HINT_T0);
+                _mm_prefetch(px +  64, _MM_HINT_T0);
+                _mm_prefetch(px + 128, _MM_HINT_T0);
+                _mm_prefetch(px + 192, _MM_HINT_T0);
+            }
         }
         const float yd = y[i].d;
         const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y[i].bsums);
