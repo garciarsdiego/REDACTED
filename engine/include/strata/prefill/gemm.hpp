@@ -80,6 +80,8 @@ public:
     uint16_t* scratch() const { return scratch_; }
     int64_t scratch_elems() const { return scratch_elems_; }
     void* stream() const { return stream_; }
+    /// true when this Gemm instance runs native Ampere Tensor Core WMMA/MMA kernels without creating a cuBLAS handle.
+    bool native_wmma() const { return native_wmma_; }
 
 private:
     void* handle_ = nullptr;
@@ -147,6 +149,7 @@ private:
     /// Y = X . W^T with FP16 out, written into Y's own rows and widened there (no buffer): prompt_f16() only.
     void f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy);
     bool mxfp8_nocache_ = false;
+    bool native_wmma_ = false;
 };
 
 /// Pascal, opt-in: Gemm::f16's large dense shapes as cublasSgemm on FP32 copies (gemm.cu; bitwise the FP16 call's

@@ -743,6 +743,582 @@ bool gemm_dequant_side() {
 #endif
 }
 
+#if !defined(__HIPCC__)
+namespace {
+
+// The current device's compute capability as 10 * major + minor, per device (a layer split can mix cards); 0: not
+// known, read as "not an old card" so a failed query keeps the cuBLAS BF16 call.
+int current_cc() {
+    static std::atomic<int> cc[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
+    int v = cc[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            cudaGetLastError();
+            return 0;
+        }
+        v = strata::cc_of(major, minor);
+        cc[dev].store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+
+// STRATA_NATIVE_WMMA_GEMM: native Ampere Tensor Core (mma.sync.aligned.m16n8k16 + cp.async) BF16/FP16 GEMM,
+// eliminating cublasCreate() (~148 MiB VRAM saved on sm_86).
+//   unset: auto-enabled on cc == 86 or when built with STRATA_CUDA_SM86_ONLY; disabled on sm_120+ (keeps MXFP8/cuBLAS)
+//   =1:    force-enabled on any CUDA GPU >= sm_80
+//   =0:    force cuBLAS fallback everywhere
+bool native_wmma_gemm_enabled() {
+    const char* v = std::getenv("STRATA_NATIVE_WMMA_GEMM");
+    int env = -1;
+    if (v != nullptr && v[0] != '\0') env = std::atoi(v) != 0 ? 1 : 0;
+    if (env == 0) return false;
+    const int cc = current_cc();
+    if (cc < 80) return false;
+    if (env == 1) return true;
+#if defined(STRATA_CUDA_SM86_ONLY)
+    return true;
+#else
+    return cc == 86;
+#endif
+}
+
+template <int BK>
+__device__ __forceinline__ int swizzle_u4_idx(int r, int c) {
+    if constexpr (BK == 32) {
+        // 4 x 16B chunks per row (64 B = 16 banks): XOR with (r >> 1) & 3 makes every 8-row group cover all 32 banks.
+        return (r << 2) | (c ^ ((r >> 1) & 3));
+    } else {
+        static_assert(BK == 64, "BK must be 32 or 64");
+        // 8 x 16B chunks per row (128 B = 32 banks): XOR with (r & 7) makes every 8-row group cover all 32 banks.
+        return (r << 3) | (c ^ (r & 7));
+    }
+}
+
+__device__ __forceinline__ void cp_async_cg_16_zfill(void* smem_dst, const void* gmem_src, bool pred) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+    const int src_bytes = pred ? 16 : 0;
+    asm volatile(
+        "cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+        :: "r"(smem_addr), "l"(gmem_src), "r"(src_bytes)
+        : "memory");
+#else
+    (void) smem_dst; (void) gmem_src; (void) pred;
+#endif
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+#endif
+}
+
+__device__ __forceinline__ void ldmatrix_x4(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_src)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_src));
+    asm volatile(
+        "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+        : "r"(smem_addr));
+#else
+    (void) smem_src;
+    r0 = r1 = r2 = r3 = 0;
+#endif
+}
+
+template <bool IsBf16>
+__device__ __forceinline__ void mma_m16n8k16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    if constexpr (IsBf16) {
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0, %1, %2, %3}, "
+            "{%4, %5, %6, %7}, "
+            "{%8, %9}, "
+            "{%0, %1, %2, %3};\n"
+            : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    } else {
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+            "{%0, %1, %2, %3}, "
+            "{%4, %5, %6, %7}, "
+            "{%8, %9}, "
+            "{%0, %1, %2, %3};\n"
+            : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    }
+#else
+    (void) d0; (void) d1; (void) d2; (void) d3;
+    (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
+#endif
+}
+
+// Native Ampere Tensor Core GEMM: Y[T, N] = beta * Y[T, N] + X[T, K] * W[N, K]^T
+//   X: row-major [T, K] with leading dimension ldx (16-byte aligned, ldx % 8 == 0)
+//   W: row-major [N, K] with leading dimension K   (16-byte aligned, K % 8 == 0)
+//   Y: row-major [T, N] with leading dimension ldy (FP32)
+// Uses multi-stage cp.async.cg pipelining, bank-conflict-free XOR-swizzled SMEM, ldmatrix.x4,
+// L2-friendly CTA swizzling, and zero-SMEM direct register-to-global epilogue.
+template <bool IsBf16, int BM, int BN, int BK, int WarpsM, int WarpsN, int Stages, int MinBlocks>
+__global__ __launch_bounds__(WarpsM * WarpsN * 32, MinBlocks)
+void ampere_mma_gemm_kernel(
+    const uint16_t* __restrict__ X,
+    const uint16_t* __restrict__ W,
+    float* __restrict__ Y,
+    int T, int N, int K,
+    int64_t ldx, int64_t ldy,
+    float beta)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    constexpr int kThreads      = WarpsM * WarpsN * 32;
+    constexpr int kWM           = BM / WarpsM;
+    constexpr int kWN           = BN / WarpsN;
+    constexpr int kTilesM       = kWM / 16;
+    constexpr int kTilesN       = kWN / 8;
+    constexpr int kChunksPerRow = BK / 8;
+    constexpr int kRowsPerStep  = kThreads / kChunksPerRow;
+    constexpr int kAIters       = BM / kRowsPerStep;
+    constexpr int kBIters       = BN / kRowsPerStep;
+    constexpr int kAStageU4     = BM * kChunksPerRow;
+    constexpr int kBStageU4     = BN * kChunksPerRow;
+    constexpr int kStageU4      = kAStageU4 + kBStageU4;
+
+    static_assert(BM % (WarpsM * 16) == 0, "BM must be multiple of WarpsM * 16");
+    static_assert(BN % (WarpsN * 16) == 0, "BN must be multiple of WarpsN * 16");
+    static_assert(BM % kRowsPerStep == 0 && BN % kRowsPerStep == 0, "Tile rows must divide evenly");
+    static_assert(Stages >= 2, "Stages must be >= 2");
+
+    // L2-friendly grouped M-swizzle across grid (bijection over [0, gridDim.y * gridDim.x))
+    const int grid_n = static_cast<int>(gridDim.x);
+    const int grid_m = static_cast<int>(gridDim.y);
+    const int linear_id = static_cast<int>(blockIdx.y) * grid_n + static_cast<int>(blockIdx.x);
+    constexpr int kGroupM = 8;
+    const int tiles_per_group = kGroupM * grid_n;
+    const int group_id = linear_id / tiles_per_group;
+    const int first_m = group_id * kGroupM;
+    const int group_size_m = min(grid_m - first_m, kGroupM);
+    const int in_group = linear_id - group_id * tiles_per_group;
+    const int tile_m = first_m + (in_group % group_size_m);
+    const int tile_n = in_group / group_size_m;
+
+    const int m0 = tile_m * BM;
+    const int n0 = tile_n * BN;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int warp_m = warp_id / WarpsN;
+    const int warp_n = warp_id % WarpsN;
+
+    extern __shared__ uint8_t s_raw[];
+    uint4* s_u4 = reinterpret_cast<uint4*>(s_raw);
+
+    const int load_c  = tid & (kChunksPerRow - 1);
+    const int load_r0 = tid / kChunksPerRow;
+    const int lane_r  = lane & 15;
+    const int lane_c  = lane >> 4;
+    const int a_ld_r0 = warp_m * kWM + lane_r;
+    const int b_ld_r0 = warp_n * kWN + lane_r;
+
+    float c[kTilesM][kTilesN][4];
+    #pragma unroll
+    for (int tm = 0; tm < kTilesM; ++tm) {
+        #pragma unroll
+        for (int tn = 0; tn < kTilesN; ++tn) {
+            c[tm][tn][0] = 0.0f;
+            c[tm][tn][1] = 0.0f;
+            c[tm][tn][2] = 0.0f;
+            c[tm][tn][3] = 0.0f;
+        }
+    }
+
+    auto load_stage = [&](int stage, int k_base) {
+        uint4* sA_st = s_u4 + stage * kStageU4;
+        uint4* sB_st = sA_st + kAStageU4;
+        const int k_glb = k_base + (load_c << 3);
+        const bool k_ok = (k_glb < K);
+        #pragma unroll
+        for (int it = 0; it < kAIters; ++it) {
+            const int r = load_r0 + it * kRowsPerStep;
+            const int m_glb = m0 + r;
+            const bool ok = k_ok && (m_glb < T);
+            const void* src = ok ? static_cast<const void*>(X + static_cast<int64_t>(m_glb) * ldx + k_glb)
+                                 : static_cast<const void*>(X);
+            cp_async_cg_16_zfill(sA_st + swizzle_u4_idx<BK>(r, load_c), src, ok);
+        }
+        #pragma unroll
+        for (int it = 0; it < kBIters; ++it) {
+            const int r = load_r0 + it * kRowsPerStep;
+            const int n_glb = n0 + r;
+            const bool ok = k_ok && (n_glb < N);
+            const void* src = ok ? static_cast<const void*>(W + static_cast<int64_t>(n_glb) * K + k_glb)
+                                 : static_cast<const void*>(W);
+            cp_async_cg_16_zfill(sB_st + swizzle_u4_idx<BK>(r, load_c), src, ok);
+        }
+    };
+
+    auto compute_stage = [&](int stage) {
+        const uint4* sA_st = s_u4 + stage * kStageU4;
+        const uint4* sB_st = sA_st + kAStageU4;
+        #pragma unroll
+        for (int ks = 0; ks < BK / 16; ++ks) {
+            const int c_ld = (ks << 1) + lane_c;
+            uint32_t a[kTilesM][4];
+            #pragma unroll
+            for (int tm = 0; tm < kTilesM; ++tm) {
+                const int r = a_ld_r0 + (tm << 4);
+                ldmatrix_x4(a[tm][0], a[tm][1], a[tm][2], a[tm][3], sA_st + swizzle_u4_idx<BK>(r, c_ld));
+            }
+            uint32_t b[kTilesN][2];
+            #pragma unroll
+            for (int tn2 = 0; tn2 < kTilesN / 2; ++tn2) {
+                const int r = b_ld_r0 + (tn2 << 4);
+                uint32_t b00, b10, b01, b11;
+                ldmatrix_x4(b00, b10, b01, b11, sB_st + swizzle_u4_idx<BK>(r, c_ld));
+                b[tn2 * 2 + 0][0] = b00;
+                b[tn2 * 2 + 0][1] = b01;
+                b[tn2 * 2 + 1][0] = b10;
+                b[tn2 * 2 + 1][1] = b11;
+            }
+            #pragma unroll
+            for (int tm = 0; tm < kTilesM; ++tm) {
+                #pragma unroll
+                for (int tn = 0; tn < kTilesN; ++tn) {
+                    mma_m16n8k16<IsBf16>(
+                        c[tm][tn][0], c[tm][tn][1], c[tm][tn][2], c[tm][tn][3],
+                        a[tm][0], a[tm][1], a[tm][2], a[tm][3],
+                        b[tn][0], b[tn][1]);
+                }
+            }
+        }
+    };
+
+    const int num_k_tiles = (K + BK - 1) / BK;
+
+    // Prologue: fill (Stages - 1) pipeline stages asynchronously
+    #pragma unroll
+    for (int s = 0; s < Stages - 1; ++s) {
+        if (s < num_k_tiles) load_stage(s, s * BK);
+        cp_async_commit();
+    }
+
+    int read_stage = 0;
+    int write_stage = Stages - 1;
+    for (int kt = 0; kt < num_k_tiles; ++kt) {
+        cp_async_wait<Stages - 2>();
+        __syncthreads();
+
+        const int next_kt = kt + (Stages - 1);
+        if (next_kt < num_k_tiles) {
+            load_stage(write_stage, next_kt * BK);
+        }
+        cp_async_commit();
+
+        compute_stage(read_stage);
+
+        read_stage = (read_stage + 1 == Stages) ? 0 : (read_stage + 1);
+        write_stage = (write_stage + 1 == Stages) ? 0 : (write_stage + 1);
+    }
+    cp_async_wait<0>();
+
+    // Direct register-to-global epilogue (zero SMEM, coalesced float2 stores when 8B aligned)
+    const int grp = lane >> 2;
+    const int tid_in_grp = lane & 3;
+    const int warp_m0 = m0 + warp_m * kWM;
+    const int warp_n0 = n0 + warp_n * kWN;
+    const bool y_aligned8 = ((reinterpret_cast<uintptr_t>(Y) & 7u) == 0u) && ((ldy & 1) == 0);
+
+    auto store_pair = [&](int row, int col, float v0, float v1) {
+        if (row >= T || col >= N) return;
+        float* dst = Y + static_cast<int64_t>(row) * ldy + col;
+        if (col + 1 < N && y_aligned8) {
+            if (beta == 0.0f) {
+                *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
+            } else {
+                const float2 oldv = *reinterpret_cast<const float2*>(dst);
+                *reinterpret_cast<float2*>(dst) = make_float2(fmaf(beta, oldv.x, v0), fmaf(beta, oldv.y, v1));
+            }
+        } else {
+            if (beta == 0.0f) {
+                dst[0] = v0;
+                if (col + 1 < N) dst[1] = v1;
+            } else {
+                dst[0] = fmaf(beta, dst[0], v0);
+                if (col + 1 < N) dst[1] = fmaf(beta, dst[1], v1);
+            }
+        }
+    };
+
+    #pragma unroll
+    for (int tm = 0; tm < kTilesM; ++tm) {
+        const int r0 = warp_m0 + (tm << 4) + grp;
+        const int r1 = r0 + 8;
+        #pragma unroll
+        for (int tn = 0; tn < kTilesN; ++tn) {
+            const int col = warp_n0 + (tn << 3) + (tid_in_grp << 1);
+            store_pair(r0, col, c[tm][tn][0], c[tm][tn][1]);
+            store_pair(r1, col, c[tm][tn][2], c[tm][tn][3]);
+        }
+    }
+#else
+    (void) X; (void) W; (void) Y; (void) T; (void) N; (void) K; (void) ldx; (void) ldy; (void) beta;
+#endif
+}
+
+template <bool IsBf16>
+__device__ __forceinline__ float load16_to_f32(uint16_t bits) {
+    if constexpr (IsBf16) {
+        return __uint_as_float(static_cast<uint32_t>(bits) << 16);
+    } else {
+        return __half2float(__ushort_as_half(bits));
+    }
+}
+
+template <bool IsBf16>
+__device__ __forceinline__ float dot8_u4(uint4 xv, uint4 wv) {
+    auto pair_dot = [](uint32_t a, uint32_t b) -> float {
+        if constexpr (IsBf16) {
+            const float a0 = __uint_as_float((a & 0xFFFFu) << 16);
+            const float a1 = __uint_as_float(a & 0xFFFF0000u);
+            const float b0 = __uint_as_float((b & 0xFFFFu) << 16);
+            const float b1 = __uint_as_float(b & 0xFFFF0000u);
+            return fmaf(a0, b0, a1 * b1);
+        } else {
+            const float2 af = __half22float2(*reinterpret_cast<const __half2*>(&a));
+            const float2 bf = __half22float2(*reinterpret_cast<const __half2*>(&b));
+            return fmaf(af.x, bf.x, af.y * bf.y);
+        }
+    };
+    return pair_dot(xv.x, wv.x) + pair_dot(xv.y, wv.y) + pair_dot(xv.z, wv.z) + pair_dot(xv.w, wv.w);
+}
+
+__device__ __forceinline__ float warp_sum_f32(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+    }
+    return v;
+}
+
+// Fast multi-output warp kernel for skinny N <= 4 (e.g. hc_inject N=4, ffn_gate_inp_shexp N=1):
+// 1 warp per token t, loads X[t, :] ONCE and accumulates all N outputs in explicit registers (0 stack).
+template <bool IsBf16>
+__global__ __launch_bounds__(256)
+void ampere_skinny_n4_gemm_kernel(
+    const uint16_t* __restrict__ X,
+    const uint16_t* __restrict__ W,
+    float* __restrict__ Y,
+    int T, int N, int K,
+    int64_t ldx, int64_t ldy,
+    float beta)
+{
+    const int warp_id = static_cast<int>(threadIdx.x) >> 5;
+    const int lane    = static_cast<int>(threadIdx.x) & 31;
+    const int t       = static_cast<int>(blockIdx.x) * 8 + warp_id;
+    if (t >= T) return;
+
+    const uint16_t* x_row = X + static_cast<int64_t>(t) * ldx;
+    const uint16_t* w0 = W;
+    const uint16_t* w1 = (N > 1) ? (W + static_cast<int64_t>(K)) : W;
+    const uint16_t* w2 = (N > 2) ? (W + static_cast<int64_t>(2) * K) : W;
+    const uint16_t* w3 = (N > 3) ? (W + static_cast<int64_t>(3) * K) : W;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    const bool vec_ok =
+        ((reinterpret_cast<uintptr_t>(x_row) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(W) & 15u) == 0u) &&
+        ((K & 7) == 0);
+
+    if (vec_ok) {
+        const int n_u4 = K >> 3;
+        const uint4* x4 = reinterpret_cast<const uint4*>(x_row);
+        const uint4* w0_4 = reinterpret_cast<const uint4*>(w0);
+        const uint4* w1_4 = reinterpret_cast<const uint4*>(w1);
+        const uint4* w2_4 = reinterpret_cast<const uint4*>(w2);
+        const uint4* w3_4 = reinterpret_cast<const uint4*>(w3);
+        for (int i = lane; i < n_u4; i += 32) {
+            const uint4 xv = __ldg(x4 + i);
+            a0 += dot8_u4<IsBf16>(xv, __ldg(w0_4 + i));
+            if (N > 1) a1 += dot8_u4<IsBf16>(xv, __ldg(w1_4 + i));
+            if (N > 2) a2 += dot8_u4<IsBf16>(xv, __ldg(w2_4 + i));
+            if (N > 3) a3 += dot8_u4<IsBf16>(xv, __ldg(w3_4 + i));
+        }
+    } else {
+        for (int k = lane; k < K; k += 32) {
+            const float xv = load16_to_f32<IsBf16>(__ldg(x_row + k));
+            a0 = fmaf(xv, load16_to_f32<IsBf16>(__ldg(w0 + k)), a0);
+            if (N > 1) a1 = fmaf(xv, load16_to_f32<IsBf16>(__ldg(w1 + k)), a1);
+            if (N > 2) a2 = fmaf(xv, load16_to_f32<IsBf16>(__ldg(w2 + k)), a2);
+            if (N > 3) a3 = fmaf(xv, load16_to_f32<IsBf16>(__ldg(w3 + k)), a3);
+        }
+    }
+
+    a0 = warp_sum_f32(a0);
+    if (N > 1) a1 = warp_sum_f32(a1);
+    if (N > 2) a2 = warp_sum_f32(a2);
+    if (N > 3) a3 = warp_sum_f32(a3);
+
+    if (lane == 0) {
+        float* y_row = Y + static_cast<int64_t>(t) * ldy;
+        if (beta == 0.0f) {
+            y_row[0] = a0;
+            if (N > 1) y_row[1] = a1;
+            if (N > 2) y_row[2] = a2;
+            if (N > 3) y_row[3] = a3;
+        } else {
+            y_row[0] = fmaf(beta, y_row[0], a0);
+            if (N > 1) y_row[1] = fmaf(beta, y_row[1], a1);
+            if (N > 2) y_row[2] = fmaf(beta, y_row[2], a2);
+            if (N > 3) y_row[3] = fmaf(beta, y_row[3], a3);
+        }
+    }
+}
+
+// General warp-per-output GEMM / GEMV kernel: covers T == 1 (100% BW), N < 16, K < 16,
+// non-multiple-of-8 K or ldx, unaligned pointers, and K == 0.
+template <bool IsBf16>
+__global__ __launch_bounds__(256)
+void ampere_generic_warp_gemm_kernel(
+    const uint16_t* __restrict__ X,
+    const uint16_t* __restrict__ W,
+    float* __restrict__ Y,
+    int T, int N, int K,
+    int64_t ldx, int64_t ldy,
+    float beta)
+{
+    const int warp_id = static_cast<int>(threadIdx.x) >> 5;
+    const int lane    = static_cast<int>(threadIdx.x) & 31;
+    const int n       = static_cast<int>(blockIdx.x) * 8 + warp_id;
+    const int t       = static_cast<int>(blockIdx.y);
+    if (t >= T || n >= N) return;
+
+    const uint16_t* x_row = X + static_cast<int64_t>(t) * ldx;
+    const uint16_t* w_row = W + static_cast<int64_t>(n) * K;
+
+    float acc = 0.0f;
+    const bool vec_ok =
+        ((reinterpret_cast<uintptr_t>(x_row) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(w_row) & 15u) == 0u);
+    int k0 = 0;
+    if (vec_ok && K >= 8) {
+        const int n_u4 = K >> 3;
+        const uint4* x4 = reinterpret_cast<const uint4*>(x_row);
+        const uint4* w4 = reinterpret_cast<const uint4*>(w_row);
+        for (int i = lane; i < n_u4; i += 32) {
+            acc += dot8_u4<IsBf16>(__ldg(x4 + i), __ldg(w4 + i));
+        }
+        k0 = n_u4 << 3;
+    }
+    for (int k = k0 + lane; k < K; k += 32) {
+        acc = fmaf(load16_to_f32<IsBf16>(__ldg(x_row + k)), load16_to_f32<IsBf16>(__ldg(w_row + k)), acc);
+    }
+
+    acc = warp_sum_f32(acc);
+    if (lane == 0) {
+        float* dst = Y + static_cast<int64_t>(t) * ldy + n;
+        *dst = (beta == 0.0f) ? acc : fmaf(beta, *dst, acc);
+    }
+}
+
+template <bool IsBf16, int BM, int BN, int BK, int WarpsM, int WarpsN, int Stages, int MinBlocks>
+void launch_ampere_mma(
+    const uint16_t* X, const uint16_t* W, float* Y,
+    int64_t T, int64_t N, int64_t K, int64_t ldx, int64_t ldy, float beta, cudaStream_t st)
+{
+    constexpr size_t kSmem = static_cast<size_t>(Stages) * static_cast<size_t>(BM + BN) * static_cast<size_t>(BK) * 2u;
+    auto kernel = ampere_mma_gemm_kernel<IsBf16, BM, BN, BK, WarpsM, WarpsN, Stages, MinBlocks>;
+    // Per-instantiation device bitmask (every kernel specialization gets its own carveout/smem attribute).
+    static std::atomic<uint64_t> configured_mask{0};
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+        const uint64_t bit = 1ull << dev;
+        if ((configured_mask.load(std::memory_order_acquire) & bit) == 0) {
+            if constexpr (kSmem > 49152u) {
+                (void) cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem));
+            }
+            (void) cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            (void) cudaGetLastError();
+            configured_mask.fetch_or(bit, std::memory_order_release);
+        }
+    } else {
+        (void) cudaGetLastError();
+    }
+    const dim3 block(WarpsM * WarpsN * 32u);
+    const dim3 grid(static_cast<unsigned>((N + BN - 1) / BN), static_cast<unsigned>((T + BM - 1) / BM), 1u);
+    kernel<<<grid, block, kSmem, st>>>(X, W, Y, static_cast<int>(T), static_cast<int>(N), static_cast<int>(K), ldx, ldy, beta);
+}
+
+template <bool IsBf16>
+void run_native_wmma_gemm(
+    const uint16_t* X, const uint16_t* W, float* Y,
+    int64_t T, int64_t N, int64_t K, int64_t ldx, int64_t ldy, float beta, cudaStream_t st)
+{
+    if (T <= 0 || N <= 0) return;
+    if (ldx <= K) ldx = K;
+    if (ldy <= 0) ldy = N;
+
+    // Skinny N <= 4 (hc_inject N=4, ffn_gate_inp_shexp N=1): 1 warp per token reads X once
+    if (N <= 4 && T >= 16) {
+        const dim3 grid(static_cast<unsigned>((T + 7) / 8), 1u, 1u);
+        ampere_skinny_n4_gemm_kernel<IsBf16><<<grid, 256u, 0, st>>>(
+            X, W, Y, static_cast<int>(T), static_cast<int>(N), static_cast<int>(K), ldx, ldy, beta);
+        return;
+    }
+
+    const bool fast_aligned =
+        (K >= 16) && ((K & 7) == 0) && ((ldx & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(W) & 15u) == 0u);
+
+    if (!fast_aligned || T == 1 || N < 16) {
+        const dim3 grid(static_cast<unsigned>((N + 7) / 8), static_cast<unsigned>(T), 1u);
+        ampere_generic_warp_gemm_kernel<IsBf16><<<grid, 256u, 0, st>>>(
+            X, W, Y, static_cast<int>(T), static_cast<int>(N), static_cast<int>(K), ldx, ldy, beta);
+        return;
+    }
+
+    // Ampere Tensor Core tile dispatch:
+    //   XL (128x128x32, 3-stage, 8w, 48 KB): high arithmetic intensity for large prefill chunks (2 CTAs/SM)
+    //   LM ( 64x128x64, 2-stage, 8w, 48 KB): medium M with wide N, full 128B cache-line loads (2 CTAs/SM)
+    //   L  ( 64x64x64,  3-stage, 4w, 48 KB): TilesM=2 workhorse for T > 32 (single M-tile for T=33..64, 128B loads!)
+    //   M  ( 32x64x64,  3-stage, 4w, 36 KB): short prompts (17..32 tok), single M-tile, 128B loads
+    //   S  ( 16x64x64,  3-stage, 2w, 30 KB): tiny prompts (2..16 tok), single M-tile, 128B loads
+    const int64_t xl_ctas = ((T + 127) / 128) * ((N + 127) / 128);
+    const int64_t lm_ctas = ((T + 63) / 64) * ((N + 127) / 128);
+    if (T >= 128 && N >= 512 && xl_ctas >= 72) {
+        launch_ampere_mma<IsBf16, 128, 128, 32, 2, 4, 3, 2>(X, W, Y, T, N, K, ldx, ldy, beta, st);
+    } else if (T >= 64 && N >= 512 && lm_ctas >= 72) {
+        launch_ampere_mma<IsBf16, 64, 128, 64, 2, 4, 2, 2>(X, W, Y, T, N, K, ldx, ldy, beta, st);
+    } else if (T > 32) {
+        launch_ampere_mma<IsBf16, 64, 64, 64, 2, 2, 3, 2>(X, W, Y, T, N, K, ldx, ldy, beta, st);
+    } else if (T > 16) {
+        launch_ampere_mma<IsBf16, 32, 64, 64, 2, 2, 3, 2>(X, W, Y, T, N, K, ldx, ldy, beta, st);
+    } else {
+        launch_ampere_mma<IsBf16, 16, 64, 64, 1, 2, 3, 2>(X, W, Y, T, N, K, ldx, ldy, beta, st);
+    }
+}
+
+}  // namespace
+#endif
+
 Gemm::~Gemm() {
     for (W16Entry& e : w16_) if (e.d) (void) cudaFree(e.d);
     for (void* e : side_ready_)
@@ -775,21 +1351,30 @@ Gemm::~Gemm() {
 
 bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes,
                          std::string& err) {
-    cublasHandle_t h = nullptr;
-    if (const cublasStatus_t s = cublasCreate(&h); s != CUBLAS_STATUS_SUCCESS) {
-        err = "prefill gemm: cublasCreate: cuBLAS status " + std::to_string((int) s);
-        return false;
-    }
-    handle_ = h;
+#if !defined(__HIPCC__)
+    native_wmma_ = native_wmma_gemm_enabled();
+#else
+    native_wmma_ = false;
+#endif
     stream_ = stream;
     external_ = true;
-    note(cublasSetStream(h, (cudaStream_t) stream), "cublasSetStream");
     workspace_ = workspace;
     ws_bytes_ = ws_bytes;
-    note(cublasSetWorkspace(h, workspace_, ws_bytes), "cublasSetWorkspace");
-    note(cublasSetMathMode(h, CUBLAS_DEFAULT_MATH), "cublasSetMathMode");
     scratch_ = scratch;
     scratch_elems_ = scratch_elems;
+    if (!native_wmma_) {
+        cublasHandle_t h = nullptr;
+        if (const cublasStatus_t s = cublasCreate(&h); s != CUBLAS_STATUS_SUCCESS) {
+            err = "prefill gemm: cublasCreate: cuBLAS status " + std::to_string((int) s);
+            return false;
+        }
+        handle_ = h;
+        note(cublasSetStream(h, (cudaStream_t) stream), "cublasSetStream");
+        note(cublasSetWorkspace(h, workspace_, ws_bytes), "cublasSetWorkspace");
+        note(cublasSetMathMode(h, CUBLAS_DEFAULT_MATH), "cublasSetMathMode");
+    } else if (std::getenv("STRATA_NATIVE_WMMA_VERBOSE") != nullptr) {
+        std::fprintf(stderr, "prefill gemm: native Ampere WMMA/MMA active (cublasCreate skipped)\n");
+    }
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     hipblaslt_state_ = create_hipblaslt_state(workspace_, ws_bytes).release();
 #endif
@@ -804,7 +1389,7 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
     scratch_elems_ = scratch_elems;
     workspace_ = workspace;
     ws_bytes_ = ws_bytes;
-    cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes);
+    if (handle_) cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes);
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     if (hipblaslt_state_) {
         auto* state = static_cast<HipLtState*>(hipblaslt_state_);
@@ -852,30 +1437,39 @@ bool Gemm::set_dequant_side(uint16_t* scratch2, std::string& err) {
 }
 
 bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
-    // #240: every failure names the call and the real status, so "no VRAM" can be told from a broken install
-    cublasHandle_t h = nullptr;
-    if (const cublasStatus_t s = cublasCreate(&h); s != CUBLAS_STATUS_SUCCESS) {
-        err = "prefill gemm: cublasCreate: cuBLAS status " + std::to_string((int) s);
-        return false;
-    }
-    handle_ = h;
+#if !defined(__HIPCC__)
+    native_wmma_ = native_wmma_gemm_enabled();
+#else
+    native_wmma_ = false;
+#endif
     stream_ = stream;
-    note(cublasSetStream(h, (cudaStream_t) stream), "cublasSetStream");
-    // A fixed workspace so the handle never allocates on the way (and graphs could capture it later).
-    const size_t ws = 32u << 20;
-    if (const cudaError_t e = cudaMalloc(&workspace_, ws); e != cudaSuccess) {
-        err = std::string("prefill gemm: workspace of 32 MiB: ") + cudaGetErrorString(e);
-        return false;
-    }
-    ws_bytes_ = ws;
-    note(cublasSetWorkspace(h, workspace_, ws), "cublasSetWorkspace");
-    note(cublasSetMathMode(h, CUBLAS_DEFAULT_MATH), "cublasSetMathMode");
+    if (!native_wmma_) {
+        // #240: every failure names the call and the real status, so "no VRAM" can be told from a broken install
+        cublasHandle_t h = nullptr;
+        if (const cublasStatus_t s = cublasCreate(&h); s != CUBLAS_STATUS_SUCCESS) {
+            err = "prefill gemm: cublasCreate: cuBLAS status " + std::to_string((int) s);
+            return false;
+        }
+        handle_ = h;
+        note(cublasSetStream(h, (cudaStream_t) stream), "cublasSetStream");
+        // A fixed workspace so the handle never allocates on the way (and graphs could capture it later).
+        const size_t ws = 32u << 20;
+        if (const cudaError_t e = cudaMalloc(&workspace_, ws); e != cudaSuccess) {
+            err = std::string("prefill gemm: workspace of 32 MiB: ") + cudaGetErrorString(e);
+            return false;
+        }
+        ws_bytes_ = ws;
+        note(cublasSetWorkspace(h, workspace_, ws), "cublasSetWorkspace");
+        note(cublasSetMathMode(h, CUBLAS_DEFAULT_MATH), "cublasSetMathMode");
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
-    hipblaslt_state_ = create_hipblaslt_state(workspace_, ws).release();
+        hipblaslt_state_ = create_hipblaslt_state(workspace_, ws).release();
 #endif
 #if defined(__HIPCC__) && defined(STRATA_ROCBLAS_AVAILABLE)
-    rocblas_state_ = create_rocblas_state(stream).release();
+        rocblas_state_ = create_rocblas_state(stream).release();
 #endif
+    } else if (std::getenv("STRATA_NATIVE_WMMA_VERBOSE") != nullptr) {
+        std::fprintf(stderr, "prefill gemm: native Ampere WMMA/MMA active (cublasCreate skipped)\n");
+    }
     if (scratch_elems > 0) {
         if (const cudaError_t e = cudaMalloc((void**) &scratch_, (size_t) scratch_elems * 2); e != cudaSuccess) {
             err = "prefill gemm: dequant scratch of " + std::to_string(scratch_elems * 2 >> 20) + " MiB: " +
@@ -925,25 +1519,6 @@ void bf16_to_f32(const uint16_t* in, float* out, int64_t n, cudaStream_t st) {
     bf16_to_f32_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, out, n);
 }
 #endif
-// The current device's compute capability as 10 * major + minor, per device (a layer split can mix cards); 0: not
-// known, read as "not an old card" so a failed query keeps the cuBLAS BF16 call.
-int current_cc() {
-    static std::atomic<int> cc[64] = {};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
-    int v = cc[dev].load(std::memory_order_relaxed);
-    if (v == 0) {
-        int major = 0, minor = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
-            cudaGetLastError();
-            return 0;
-        }
-        v = strata::cc_of(major, minor);
-        cc[dev].store(v, std::memory_order_relaxed);
-    }
-    return v;
-}
 // 0: cuBLAS's BF16 GEMM, 1: through FP16 (tensor cores), 2: through FP32 (Pascal)
 int bf16_path() {
     static const int forced = [] {
@@ -1144,6 +1719,7 @@ bool Gemm::bf16_converts_x() const {
 #if defined(__HIPCC__) || defined(STRATA_EXPERIMENTAL_SM60)
     return false;
 #else
+    if (native_wmma_) return false;
     return bf16_path() == 1;
 #endif
 }
@@ -1193,6 +1769,24 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     if (ldx == 0 && rdna2_sgemm(X, W, Y, T, N, K, ldy, beta, true)) return;
 #endif
 #if !defined(__HIPCC__)
+    if (native_wmma_) {
+        if (x_f16) {
+            const int64_t x_rows = std::max<int64_t>(1, std::min<int64_t>(T, kXSliceElems / std::max<int64_t>(1, K)));
+            if (!grow(tc_x_, tc_x_elems_, x_rows * K)) {
+                std::fprintf(stderr, "prefill gemm: no GPU memory for converting an FP16 image back to BF16\n");
+                std::exit(1);
+            }
+            for (int64_t t0 = 0; t0 < T; t0 += x_rows) {
+                const int64_t n = std::min<int64_t>(x_rows, T - t0);
+                f16_to_bf16_kernel<<<(unsigned) ((n * K + 255) / 256), 256, 0, (cudaStream_t) stream_>>>(
+                    reinterpret_cast<const __half*>(X + t0 * (ldx ? ldx : K)), tc_x_, n * K);
+                run_native_wmma_gemm<true>(tc_x_, W, Y + t0 * ldy, n, N, K, K, ldy, beta, (cudaStream_t) stream_);
+            }
+            return;
+        }
+        run_native_wmma_gemm<true>(X, W, Y, T, N, K, ldx ? ldx : K, ldy, beta, (cudaStream_t) stream_);
+        return;
+    }
 #if defined(STRATA_EXPERIMENTAL_SM60)
     constexpr bool kPascalPath = true;
 #else
@@ -1360,6 +1954,10 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     if (rdna2_sgemm(X, W, Y, T, N, K, ldy, beta, false)) return;
 #endif
 #if !defined(__HIPCC__)
+    if (native_wmma_) {
+        run_native_wmma_gemm<false>(X, W, Y, T, N, K, K, ldy, beta, (cudaStream_t) stream_);
+        return;
+    }
     const auto f16_gemm = [&](cublasGemmAlgo_t algo) {
         return cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha,
                             W, CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &beta, Y, CUDA_R_32F, (int) ldy,
@@ -1544,7 +2142,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     }
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
-    if ((ldx == 0 || ldx == K) && T >= 128 && N >= 128 && K >= 128 && (N & 15) == 0 && (K & 31) == 0 &&
+    if (!native_wmma_ && (ldx == 0 || ldx == K) && T >= 128 && N >= 128 && K >= 128 && (N & 15) == 0 && (K & 31) == 0 &&
         N * K <= scratch_elems_ && strata::prefill::mxfp8::enabled()) {
         auto* ms = static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_);
         if (ms == nullptr) {
