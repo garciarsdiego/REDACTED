@@ -251,9 +251,10 @@ public:
     void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n,
                                 NativeArithmetic arithmetic = NativeArithmetic::Default);
     static constexpr int kMaxSplitMulti = 96;
-    /// STRATA_L3_PF / STRATA_POOL_STATIC (opt-in): the native row phases (modes 5/6) give worker j the rows
-    /// [per*j/n, per*(j+1)/n) of every expert of the phase and the host none, so the rows a worker computes are the
-    /// rows `prefetch_next` had that same worker read.  They take the two-phase batch, not STRATA_POOL_DEP's one batch.
+    /// STRATA_L3_PF / STRATA_POOL_STATIC (opt-in): the native row phases give each thread a static slice of rows
+    /// [per*j/W, per*(j+1)/W) of every expert so the rows each worker computes are the rows `prefetch_next` had that
+    /// same worker read.  With STRATA_POOL_DEP=1 (default) gate+up, parallel per-expert quantization, and down run in
+    /// one fused dispatch (mode 7, per-worker); STRATA_POOL_DEP=0 keeps the two-phase mode-5/6 fallback.
     /// Not with the NUMA split.
     void set_static_slices(bool on) { static_slices_ = on && numa_n_ == 0 && n_ > 1; }
     bool static_slices() const { return static_slices_; }
@@ -301,7 +302,7 @@ public:
     /// between requests: with most experts in VRAM (a 24 GB card) many layers have no CPU work, so the workers
     /// also sleep mid-request - which the claim protocol above must survive (issue #29).
     /// `STRATA_POOL_SPIN_US` overrides it (a test knob: a short spin makes the workers sleep constantly).
-    static constexpr std::chrono::milliseconds kSpinBeforeSleep{20};
+    static constexpr std::chrono::milliseconds kSpinBeforeSleep{50};
     /// A pool wait that sees no completion for this long is a bug; the engine stops with a message instead of
     /// spinning forever, and the server starts it again (issue #29).
     static constexpr std::chrono::seconds kStall{60};
@@ -314,6 +315,7 @@ private:
     /// per_worker: one task per worker, task j on worker j (the static slices), none on the host
     void run_phase(int mode, int n_tasks, bool per_worker = false);
     void prefetch_task(int j);
+    void native_rows_phase(bool is_gu, int e, int r0, int r1);
     void native_rows(int e, int r0, int r1);
     bool static_slices_ = false;
     bool per_worker_ = false;      // this batch's tasks are per worker (written before the publish, read after it)
@@ -455,8 +457,9 @@ private:
     };
     std::unique_ptr<DepExpert[]> dep_;   // kMaxSplitMulti
     bool dep_on_ = true;                 // STRATA_POOL_DEP, read once in the constructor
-    int dep_nb_ = 0, dep_k_gu_ = 1, dep_k_dn_ = 1;   // the current batch: experts, gate/up tasks per expert, down tasks per expert
+    int dep_nb_ = 0, dep_k_gu_ = 1, dep_k_dn_ = 1, dep_w_ = 1;   // the current batch: experts, tasks/expert, static participants
     void dep_task(int i);
+    void dep_static_task(int id);
     // Diagnostic (STRATA_DIAG_POOL=1, a measuring build only): where the time of run_split_multi_native goes.
     struct alignas(64) DiagW {
         std::atomic<int64_t> busy{0}, wake{0}, tasks{0};
