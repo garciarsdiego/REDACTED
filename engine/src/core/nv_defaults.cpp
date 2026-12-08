@@ -9,6 +9,9 @@
 
 #include <cstdio>
 #include <cstdlib>
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)
+#include <intrin.h>
+#endif
 
 namespace strata::core {
 
@@ -21,6 +24,22 @@ bool off(const char* name) {
 constexpr bool is_hip_build() {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     return true;
+#else
+    return false;
+#endif
+}
+
+bool cpu_has_waitpkg() {
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)
+    static const bool ok = [] {
+        int r0[4] = {0, 0, 0, 0};
+        __cpuidex(r0, 0, 0);
+        if (r0[0] < 7) return false;
+        int r7[4] = {0, 0, 0, 0};
+        __cpuidex(r7, 7, 0);
+        return ((r7[2] >> 5) & 1) != 0;   // CPUID.(EAX=7,ECX=0):ECX[5] WAITPKG
+    }();
+    return ok;
 #else
     return false;
 #endif
@@ -97,9 +116,11 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
         // 6 GB sm_86 laptop/consumer cards (<= 6.5 GiB, e.g. RTX 3060 Laptop 6 GB): enable cost-aware MTP draft depth
-        // so speculative windows adapt to the hybrid VRAM/RAM decode & draft latency profile.
+        // so speculative windows adapt to the hybrid VRAM/RAM decode & draft latency profile, and auto-enable C0.1
+        // WAITPKG UMWAIT on Intel WAITPKG laptops (CPUID-guarded; explicit STRATA_POOL_UMWAIT=0 always wins).
         if (!defaults026 && main_vram_bytes > 0 && main_vram_bytes <= ((6ull << 30) + (512ull << 20))) {
             t.push_back({"STRATA_SPEC_COST", "1"});
+            if (cpu_has_waitpkg()) t.push_back({"STRATA_POOL_UMWAIT", "1"});
         }
     } else if (mj == 8 && mn == 9) {
         // RTX 40 / Ada Lovelace (compute capability 8.9: RTX 4090 / 4080 / 4070 / RTX 6000 Ada).
