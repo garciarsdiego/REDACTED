@@ -3,8 +3,12 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
 
 namespace strata::core {
 
@@ -375,6 +379,258 @@ void* DeviceArena::alloc(uint64_t bytes, uint64_t align) {
     }
     used_ = start + bytes;
     return (char*) base_ + start;
+}
+
+// ================================ GA106 / Ampere+ L2 Persistence Pinning ================================
+//
+// STRATA_L2_PERSIST:
+//   - unset / empty: auto-enabled on sm_86 (cc == 86, e.g. RTX 3060 Laptop GA106, 3 MB L2) when supported
+//   - 0: disabled everywhere
+//   - 1 (non-zero): enabled on any CUDA GPU reporting cudaDevAttrMaxPersistingL2CacheSize > 0
+// STRATA_L2_PERSIST_MISS:
+//   - unset / streaming / 1: cudaAccessPropertyStreaming for accesses outside the pinned activation/residual window
+//   - normal / 0: cudaAccessPropertyNormal
+namespace {
+
+constexpr size_t kGa106PersistCapBytes = 2304u << 10;   // 2.25 MiB (75% of GA106 3 MiB L2 cache)
+
+int l2_persist_env_mode() {
+    const char* v = std::getenv("STRATA_L2_PERSIST");
+    if (v == nullptr || v[0] == '\0') return -1;        // auto (enabled on cc == 86)
+    return std::atoi(v) != 0 ? 1 : 0;
+}
+
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+bool l2_persist_miss_streaming() {
+    const char* v = std::getenv("STRATA_L2_PERSIST_MISS");
+    if (v == nullptr || v[0] == '\0') return true;
+    if (std::strcmp(v, "normal") == 0 || std::strcmp(v, "NORMAL") == 0 || v[0] == '0') return false;
+    return true;
+}
+
+struct L2DevState {
+    int state = 0;               // 0 = unprobed, 1 = disabled/unsupported, 2 = active
+    int env_mode = -2;
+    int cc_major = 0;
+    int cc_minor = 0;
+    size_t l2_bytes = 0;
+    size_t max_persist_bytes = 0;
+    size_t max_window_bytes = 0;
+    size_t set_aside_bytes = 0;
+    bool logged = false;
+};
+
+struct L2ArmedStream {
+    int device = -1;
+    void* base = nullptr;
+    size_t bytes = 0;
+    bool streaming_miss = true;
+};
+
+struct L2PersistRegistry {
+    std::mutex mu;
+    L2DevState dev[64];
+    std::unordered_map<void*, L2ArmedStream> armed;
+};
+
+L2PersistRegistry& l2_registry() {
+    static L2PersistRegistry r;
+    return r;
+}
+
+struct ScopedDevice {
+    int prev = -1;
+    bool switched = false;
+    explicit ScopedDevice(int target) {
+        if (target >= 0 && cudaGetDevice(&prev) == cudaSuccess && prev != target) {
+            if (cudaSetDevice(target) == cudaSuccess) switched = true;
+            else (void) cudaGetLastError();
+        }
+    }
+    ~ScopedDevice() {
+        if (switched && prev >= 0) {
+            if (cudaSetDevice(prev) != cudaSuccess) (void) cudaGetLastError();
+        }
+    }
+};
+
+int resolve_device(int device) {
+    if (device >= 0) return device;
+    int cur = -1;
+    if (cudaGetDevice(&cur) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return -1;
+    }
+    return cur;
+}
+
+L2DevState& ensure_device_locked(L2PersistRegistry& reg, int dev) {
+    static L2DevState kDummy{};
+    if (dev < 0 || dev >= 64) return kDummy;
+    const int mode = l2_persist_env_mode();
+    L2DevState& st = reg.dev[dev];
+    if (st.state != 0 && st.env_mode == mode) return st;
+
+    st.env_mode = mode;
+    if (mode == 0) {
+        if (st.state == 2) {
+            ScopedDevice guard(dev);
+            (void) cudaCtxResetPersistingL2Cache();
+            (void) cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0);
+            (void) cudaGetLastError();
+        }
+        st.state = 1;
+        st.set_aside_bytes = 0;
+        return st;
+    }
+
+    ScopedDevice guard(dev);
+    int major = 0, minor = 0, l2 = 0, max_persist = 0, max_window = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&max_window, cudaDevAttrMaxAccessPolicyWindowSize, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        st.state = 1;
+        st.set_aside_bytes = 0;
+        return st;
+    }
+    st.cc_major = major;
+    st.cc_minor = minor;
+    st.l2_bytes = l2 > 0 ? (size_t) l2 : 0;
+    st.max_persist_bytes = max_persist > 0 ? (size_t) max_persist : 0;
+    st.max_window_bytes = max_window > 0 ? (size_t) max_window : 0;
+
+    const bool auto_on = (major == 8 && minor == 6);
+    const bool want_on = (mode == 1) || (mode < 0 && auto_on);
+    if (!want_on || st.max_persist_bytes == 0 || st.max_window_bytes == 0) {
+        st.state = 1;
+        st.set_aside_bytes = 0;
+        return st;
+    }
+
+    const size_t want = std::min<size_t>(st.max_persist_bytes, kGa106PersistCapBytes);
+    if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, want) != cudaSuccess) {
+        (void) cudaGetLastError();
+        st.state = 1;
+        st.set_aside_bytes = 0;
+        return st;
+    }
+    size_t got = 0;
+    if (cudaDeviceGetLimit(&got, cudaLimitPersistingL2CacheSize) != cudaSuccess || got == 0) {
+        (void) cudaGetLastError();
+        st.state = 1;
+        st.set_aside_bytes = 0;
+        return st;
+    }
+    st.set_aside_bytes = got;
+    st.state = 2;
+    if (!st.logged) {
+        st.logged = true;
+        std::fprintf(stderr,
+                     "strata: L2 persistence active on GPU %d (sm_%d%d, L2 %.2f MiB, set-aside %.2f / max %.2f MiB, "
+                     "miss=%s, STRATA_L2_PERSIST=0: off)\n",
+                     dev, major, minor, (double) st.l2_bytes / (1024.0 * 1024.0),
+                     (double) got / (1024.0 * 1024.0), (double) st.max_persist_bytes / (1024.0 * 1024.0),
+                     l2_persist_miss_streaming() ? "streaming" : "normal");
+    }
+    return st;
+}
+#endif
+
+}  // namespace
+
+bool l2_persist_pin_stream(void* stream, void* base_ptr, size_t num_bytes, int device) {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    (void) stream; (void) base_ptr; (void) num_bytes; (void) device;
+    return false;
+#else
+    if (base_ptr == nullptr || num_bytes == 0) return false;
+    const int dev = resolve_device(device);
+    if (dev < 0 || dev >= 64) return false;
+    L2PersistRegistry& reg = l2_registry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    L2DevState& st = ensure_device_locked(reg, dev);
+    if (st.state != 2 || st.set_aside_bytes == 0) return false;
+
+    const size_t cap = std::min<size_t>(st.set_aside_bytes, st.max_window_bytes);
+    const size_t pin_bytes = std::min<size_t>(num_bytes, cap);
+    if (pin_bytes == 0) return false;
+    const bool streaming_miss = l2_persist_miss_streaming();
+
+    if (const auto it = reg.armed.find(stream);
+        it != reg.armed.end() && it->second.device == dev && it->second.base == base_ptr &&
+        it->second.bytes == pin_bytes && it->second.streaming_miss == streaming_miss) {
+        return true;   // already armed for this exact window: zero driver calls on consecutive decode tokens
+    }
+
+    ScopedDevice guard(dev);
+    cudaStreamAttrValue attr{};
+    attr.accessPolicyWindow.base_ptr = base_ptr;
+    attr.accessPolicyWindow.num_bytes = pin_bytes;
+    attr.accessPolicyWindow.hitRatio = 1.0f;
+    attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+    attr.accessPolicyWindow.missProp = streaming_miss ? cudaAccessPropertyStreaming : cudaAccessPropertyNormal;
+    if (cudaStreamSetAttribute((cudaStream_t) stream, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    reg.armed[stream] = L2ArmedStream{dev, base_ptr, pin_bytes, streaming_miss};
+    return true;
+#endif
+}
+
+void l2_persist_reset_stream(void* stream, int device, bool reset_ctx_cache) {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    (void) stream; (void) device; (void) reset_ctx_cache;
+#else
+    const int dev = resolve_device(device);
+    if (dev < 0 || dev >= 64) return;
+    L2PersistRegistry& reg = l2_registry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    const L2DevState& st = reg.dev[dev];
+    const auto it = reg.armed.find(stream);
+    if (st.state != 2 && it == reg.armed.end()) return;
+
+    ScopedDevice guard(dev);
+    if (it != reg.armed.end()) {
+        cudaStreamAttrValue attr{};
+        attr.accessPolicyWindow.base_ptr = nullptr;
+        attr.accessPolicyWindow.num_bytes = 0;
+        attr.accessPolicyWindow.hitRatio = 0.0f;
+        attr.accessPolicyWindow.hitProp = cudaAccessPropertyNormal;
+        attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+        if (cudaStreamSetAttribute((cudaStream_t) stream, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
+        reg.armed.erase(it);
+    }
+    if (reset_ctx_cache && st.state == 2) {
+        if (cudaCtxResetPersistingL2Cache() != cudaSuccess) (void) cudaGetLastError();
+    }
+#endif
+}
+
+void l2_persist_teardown_device(int device) {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    (void) device;
+#else
+    const int dev = resolve_device(device);
+    if (dev < 0 || dev >= 64) return;
+    L2PersistRegistry& reg = l2_registry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    L2DevState& st = reg.dev[dev];
+    if (st.state != 2) return;
+    for (const auto& kv : reg.armed) {
+        if (kv.second.device == dev) return;   // another live stream on this device still pins L2
+    }
+    ScopedDevice guard(dev);
+    if (cudaCtxResetPersistingL2Cache() != cudaSuccess) (void) cudaGetLastError();
+    if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0) != cudaSuccess) (void) cudaGetLastError();
+    st.state = 0;
+    st.set_aside_bytes = 0;
+#endif
 }
 
 }  // namespace strata::core

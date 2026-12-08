@@ -580,7 +580,11 @@ __global__ void __launch_bounds__(THREADS) gr_up_wide_kernel(GrMulti m) {
 // still sums its two dots in gr_up_multi_kernel's order.  Every row's lane sums, xor tree and epilogue are
 // gr_up_multi_kernel's: the same bits.  STRATA_GR_UP75=0 keeps gr_up_multi_kernel.
 template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+__global__ void __launch_bounds__(THREADS, 2) gr_up75_kernel(GrMulti m) {
+#else
 __global__ void __launch_bounds__(THREADS, 4) gr_up75_kernel(GrMulti m) {
+#endif
     constexpr int RPW = HC * UPM_COLS / WARPS;    // 8 rows per warp: row r = warp + WARPS i -> stream i / 2
     static_assert(RPW == 8 && UPM_COLS == 2 * WARPS && HC == 4, "geometry");   // the tail of 8 chunks (LR == 320) is checked where the kernel is launched (up75_on)
     __shared__ __align__(16) float lo[MAX_T][LR];
@@ -778,7 +782,7 @@ constexpr int TQ3 = N / 8 / 32;                    // uint4 weight chunks per la
 // the warp's R2V rows, so a token's 8 activations are read from shared memory once for all R2V rows (it was once per row).  Each (row, token) accumulator
 // adds the same chunk dots in the same ascending order, then the same warp reduction.
 template <int S, int MAX_T = kFusedGrMaxT, bool EXACT_T = false, int R2V = 1, int PF = 0, bool RB = false>
-__global__ void __launch_bounds__(THREADS) gr_down_v3_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
+__global__ void __launch_bounds__(THREADS, 2) gr_down_v3_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
     extern __shared__ __align__(16) float xs[];    // [T][N / S]
     constexpr int R2 = R2V;                        // down rows per warp (R2V > 1: fewer blocks, each stages its stream slice once for R2V x the rows; the same dots)
     __shared__ float red[WARPS][MAX_T];
@@ -1345,7 +1349,7 @@ __device__ __forceinline__ void stage_htile(const GrMulti& m, int T, int h, floa
 }
 
 template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false>
-__global__ void __launch_bounds__(THREADS) gr_down_staged_kernel(GrMulti m) {
+__global__ void __launch_bounds__(THREADS, 2) gr_down_staged_kernel(GrMulti m) {
     extern __shared__ __align__(16) float4 hbuf[];      // 2 buffers x [T][2][160] float4
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int T = EXACT_T ? MAX_T : m.T;
@@ -2069,7 +2073,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_fast_kernel(GrMulti m) {
     for (int p = 0; p < 2; ++p) {
         const int r = grp + 32 * p, c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
         float mine = 0.0f;
-#pragma unroll
+#pragma unroll 1
         for (int k = 0; k < kFusedGrMaxT; ++k) {
             if (k >= T) break;
             const float* l = lo[k];
@@ -2823,8 +2827,8 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_q8_sm70_kernel(GrMulti m, 
 }
 
 template <int T, bool PF = false>
-__global__ void __launch_bounds__(THREADS) gr_up_q8_fast_kernel(GrMulti m, const float* __restrict__ part,
-                                                                const float* __restrict__ ssg) {
+__global__ void __launch_bounds__(THREADS, 2) gr_up_q8_fast_kernel(GrMulti m, const float* __restrict__ part,
+                                                                   const float* __restrict__ ssg) {
     constexpr int P = pow2_ceil(T);
     constexpr int RPW8 = HC * UPM_COLS / WARPS;
     __shared__ __align__(16) float lo[T][LR];
@@ -7350,7 +7354,7 @@ __device__ __forceinline__ double dot8d(const uint4 w, const float* x) {
     return acc;
 }
 template <int T, bool DP = false>
-__global__ void __launch_bounds__(THREADS) persist_kernel(PArgs f) {
+__global__ void __launch_bounds__(THREADS, DP ? 1 : 2) persist_kernel(PArgs f) {
     using A = typename std::conditional<DP, double, float>::type;
     __shared__ __align__(16) float xs[T][SL];
     __shared__ __align__(16) float lo[T][LR];
