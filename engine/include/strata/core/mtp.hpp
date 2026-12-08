@@ -78,6 +78,36 @@ public:
     /// --mtp-draft-vocab FILE (opt-in; before bind): the draft head's token subset from FILE instead of
     /// rt/draft_vocab.bin (e.g. data/draft_vocab_en.bin, 40K tokens)
     void set_draft_vocab(const std::string& path) { dvocab_path_ = path; }
+    /// Zero-VRAM shared LM-head shortlist mode (`STRATA_MTP_SHORTLIST_SHARED`, before `bind_bytes()` / `bind()`):
+    /// slices the borrowed base `output.weight` directly over `[0, prefix_rows)` plus merged special control token
+    /// ranges `>= prefix_rows` (e.g. Qwen4's 33 control tokens 248044..248076: `<|endoftext|>`, `<|im_start|>`,
+    /// `<|im_end|>`, `<think>`, `</think>`, tool/FIM/vision/audio), avoiding the duplicate ~170.3 MiB `dhead_` copy.
+    /// - `mode`: -1 = auto (env `STRATA_MTP_SHORTLIST_SHARED`, defaulting to ON under `STRATA_LOW_VRAM_6G=1` when
+    ///            `--mtp-draft-vocab` and `--mtp-q4 head` are unset), 0 = off (legacy `dhead_`), 1 = force on.
+    /// - `prefix_rows`: leading vocabulary rows to score directly (0 = env `STRATA_MTP_SHORTLIST_SIZE` or 65536).
+    void set_shortlist_shared(int mode, int64_t prefix_rows = 0) {
+        shortlist_shared_mode_ = mode;
+        shortlist_prefix_cfg_ = prefix_rows;
+    }
+    /// Optional explicit borrowed base LM head (`output.weight`) for shared shortlist mode. If unset (default),
+    /// `bind()` automatically borrows `head->weights()`, `head->type()`, `head->row_bytes()` from `NativeHead*`.
+    void set_borrowed_lm_head(const void* weights, int ggml_type, size_t row_bytes, int64_t n_vocab) {
+        borrowed_head_weights_ = weights;
+        borrowed_head_type_ = ggml_type;
+        borrowed_head_row_bytes_ = row_bytes;
+        borrowed_head_n_vocab_ = n_vocab;
+    }
+    /// Optional explicit list of special/control token IDs to always include alongside `[0, prefix_rows)` (merged
+    /// into contiguous ranges with gap <= 16). If empty, `bind()` auto-discovers Qwen4's 33 control tokens
+    /// (248044..248076) or vocabulary tail control tokens.
+    void set_shortlist_special_tokens(std::vector<int32_t> ids) { shortlist_special_ids_ = std::move(ids); }
+    /// Rebind borrowed LM head device pointer (e.g. if `--prefill-head-alias` relocated `NativeHead` without VMM).
+    /// Synchronizes `cs_` and invalidates captured round/step/batch graphs only if the pointer changed.
+    bool rebind_native_head(const void* head_w, int* graphs_dropped = nullptr);
+    struct ShortlistRange { int32_t start_row = 0; int32_t count = 0; int32_t out_off = 0; };
+    bool shortlist_shared_active() const { return shortlist_shared_; }
+    int64_t shortlist_vocab_size() const { return shortlist_shared_ ? n_dvocab_ : 0; }
+    const std::vector<ShortlistRange>& shortlist_ranges() const { return shortlist_ranges_; }
     /// DFlash2 shares this drafter's gathered draft-head subset when it is the very same bytes (DF-05): the rows of the main head's vocabulary
     /// subset in the main head's own layout, on `dev`, gathered from `vocab_path`.  False (and the DFlash2 gathers its own) for a Q4_0 copy
     /// (--mtp-q4 head), a repacked Q6_K / Q8_0 subset, a head on another card, another vocabulary file or no subset at all.
@@ -328,6 +358,12 @@ private:
     std::string vocab_file() const { return dvocab_path_.empty() ? rt_dir_ + "/draft_vocab.bin" : dvocab_path_; }
     /// a projection's weights for the draft layer's own pass: the Q4_0 copy under --mtp-q4, else the Q8_0 original
     const void* wq(const char* name, int& type) const;
+    bool has_draft_subset() const { return dhead_ != nullptr || shortlist_shared_; }
+    bool shortlist_shared_wanted() const;
+    int64_t shortlist_prefix_rows(int64_t n_vocab) const;
+    bool build_shortlist_ranges(int64_t n_vocab, size_t row_bytes, std::vector<ShortlistRange>& out_ranges,
+                                int64_t& out_total, int64_t& out_prefix, int64_t& out_special) const;
+    void emit_head_mmvq(int T, int64_t N, int64_t nv, cudaStream_t cs) const;
     bool make_q4_dense(const std::vector<uint8_t>& blob, std::string& err);
     bool make_q4_head(std::string& err);
     void record_top2(int j);
@@ -381,10 +417,24 @@ private:
     int32_t *h_pos_ = nullptr, *m_pos_ = nullptr, *h_row_ = nullptr, *m_row_ = nullptr;
     int32_t *h_out_ = nullptr, *m_out_ = nullptr;
     float *h_prob_ = nullptr, *m_prob_ = nullptr;   // each draft's probability under the draft layer
-    // the draft head: the main head's rows for a token subset (rt/draft_vocab.bin), or the whole head
+    // the draft head: the main head's rows for a token subset (rt/draft_vocab.bin), shared zero-VRAM shortlist,
+    // or the whole head
     uint8_t* dhead_ = nullptr;
     int32_t* dvocab_ = nullptr;
     int64_t n_dvocab_ = 0;
+    int shortlist_shared_mode_ = -1;                 ///< -1 = auto, 0 = off, 1 = on
+    int64_t shortlist_prefix_cfg_ = 0;               ///< 0 = env STRATA_MTP_SHORTLIST_SIZE or 65536
+    std::vector<int32_t> shortlist_special_ids_;
+    const void* borrowed_head_weights_ = nullptr;    ///< optional explicit borrowed output.weight override
+    int borrowed_head_type_ = -1;
+    size_t borrowed_head_row_bytes_ = 0;
+    int64_t borrowed_head_n_vocab_ = 0;
+    bool shortlist_shared_ = false;                  ///< active: slices borrowed output.weight directly (0 MiB dhead_)
+    const uint8_t* shortlist_head_base_ = nullptr;   ///< borrowed output.weight device pointer
+    int shortlist_head_type_ = -1;
+    size_t shortlist_row_bytes_ = 0;
+    std::vector<ShortlistRange> shortlist_ranges_;
+    size_t head_logits_cap_ = 0;                     ///< allocated float capacity of head_logits_
     std::string rt_dir_;
     int64_t window_ = 0;        // attention over the last window_ cells (0 = every cell)
     int64_t cell_floor_ = 0;    // KVA: no draft cell below this one is read or built (set_cell_floor)
