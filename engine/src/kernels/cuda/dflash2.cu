@@ -123,15 +123,32 @@ __global__ void conv_kernel(const float* __restrict__ x, const float* __restrict
     out[i] = resid ? resid[i] + acc : acc;
 }
 
+// Stack-free FP64-reduced sincos to FP32 (<= 0.5 ULP vs IEEE sincosf on all RoPE positions, 0 B stack frame on sm_86/sm_120).
+__device__ __forceinline__ void df2_sincos_fp64(double ang, float& s_out, float& c_out) {
+    constexpr double kInvHalfPi = 0.63661977236758134307553505349006;
+    constexpr double kHalfPiHi  = 1.57079632679489655799898173427209;
+    constexpr double kHalfPiLo  = 6.12323399573676603586882014729198e-17;
+    const double qd = rint(ang * kInvHalfPi);
+    const int q = ((int) (long long) qd) & 3;
+    const double r = fma(-qd, kHalfPiLo, fma(-qd, kHalfPiHi, ang));
+    const double r2 = r * r;
+    const double sn = r * (1.0 + r2 * (-1.66666666666666657e-1 + r2 * (8.33333333333333322e-3 +
+                      r2 * (-1.98412698412698413e-4 + r2 * (2.75573192239858925e-6 - r2 * 2.50521083854417202e-8)))));
+    const double cs = 1.0 + r2 * (-0.5 + r2 * (4.16666666666666644e-2 + r2 * (-1.38888888888888894e-3 +
+                      r2 * (2.48015873015873016e-5 - r2 * 2.75573192239858925e-7))));
+    const double s = (q == 0) ? sn : (q == 1) ? cs : (q == 2) ? -sn : -cs;
+    const double c = (q == 0) ? cs : (q == 1) ? -sn : (q == 2) ? -cs : sn;
+    s_out = (float) s;
+    c_out = (float) c;
+}
+
 __global__ void rope_table_kernel(const int32_t* __restrict__ pos, int rows, float theta, float* __restrict__ table) {
     const int r = blockIdx.x, i = threadIdx.x;   // 64 threads
     if (r >= rows) return;
     const double inv = pow((double) theta, -(double) (2 * i) / (double) HD);
-    double ang = (double) pos[r] * inv;
-    const double two_pi = 6.283185307179586476925286766559;
-    ang -= two_pi * rint(ang / two_pi);   // [-pi, pi]
+    const double ang = (double) pos[r] * inv;
     float s, c;
-    sincosf((float) ang, &s, &c);
+    df2_sincos_fp64(ang, s, c);
     table[(r * 2 + 0) * 64 + i] = c;
     table[(r * 2 + 1) * 64 + i] = s;
 }
@@ -153,11 +170,9 @@ __global__ void rope_table_inv_kernel(const int32_t* pos_, int rows, const doubl
     if (r >= rows) return;
     const double inv = inv_tab[i];
     pdl_wait();
-    double ang = (double) pos[r] * inv;
-    const double two_pi = 6.283185307179586476925286766559;
-    ang -= two_pi * rint(ang / two_pi);   // [-pi, pi]
+    const double ang = (double) pos[r] * inv;
     float s, c;
-    sincosf((float) ang, &s, &c);
+    df2_sincos_fp64(ang, s, c);
     pdl_trigger();
     table[(r * 2 + 0) * 64 + i] = c;
     table[(r * 2 + 1) * 64 + i] = s;
@@ -969,6 +984,9 @@ __global__ void __launch_bounds__(WARPS * 32) gemm_rows_kernel(Df2Segs segs, con
         for (int c = 0; c < 8; ++c) acc[r][c] = 0.0f;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 1200
     constexpr int kEffUnr = (WARPS == 1 && R == 1 && UNR > 2) ? 2 : UNR;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+    // CUDA 13.3 ptxas spills 8 B at 64 regs on <8, 1, 2> with UNR=2; UNR=1 keeps 0 spills and 4 blocks/SM.
+    constexpr int kEffUnr = (WARPS == 8 && R == 1 && UNR == 2) ? 1 : UNR;
 #else
     constexpr int kEffUnr = UNR;
 #endif
@@ -1785,6 +1803,19 @@ __device__ __forceinline__ float q4row_at(const uint8_t* row, int i) {
     return (float) ((j < 16 ? (byte & 15) : (byte >> 4)) - 8) * d;
 }
 
+// Decode lane's 8 elements [lane*8 .. lane*8+7] from a 144-byte Q4_0 row (rank=256) staged in smem; bitwise identical to q4row_at.
+__device__ __forceinline__ void q4row_decode8(const uint8_t* row, int lane, float (&out)[8]) {
+    const uint8_t* blk = row + (lane >> 2) * 18;
+    const float d = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(blk)));
+    const int off = (lane & 1) ? 8 : 0;
+    const bool hi = (lane & 2) != 0;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        const int byte = blk[2 + off + e];
+        out[e] = (float) ((hi ? (byte >> 4) : (byte & 15)) - 8) * d;
+    }
+}
+
 // ---- the selector's walk: one block of 256 threads (fallback when rows <= 1 or no pair scratch)
 template <bool Q4>
 __global__ void select_kernel(const float* hp_, const float* unary_, const int32_t* tok_,
@@ -1798,22 +1829,38 @@ __global__ void select_kernel(const float* hp_, const float* unary_, const int32
     float* DF2_PDL_RESTRICT out_prob = out_prob_;
     __shared__ float vp[256];
     __shared__ float sc[kDf2TopK];
+    __shared__ alignas(16) uint8_t s_q4_pred[144];
+    __shared__ alignas(16) uint8_t s_q4_succ[8][144];
     __shared__ int prev;
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
     pdl_wait();
     if (tid == 0) prev = *anchor_tok;
     __syncthreads();
     for (int i = 0; i < rows; ++i) {
-        if (Q4) vp[tid] = q4row_at(reinterpret_cast<const uint8_t*>(pred_cb) + (size_t) prev * (rank / 32 * 18), tid) * hp[(size_t) i * rank + tid];
-        else vp[tid] = bf16f(pred_cb[(size_t) prev * rank + tid]) * hp[(size_t) i * rank + tid];
+        if constexpr (Q4) {
+            if (tid < 9) {
+                reinterpret_cast<uint4*>(s_q4_pred)[tid] =
+                    reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(pred_cb) + (size_t) prev * 144)[tid];
+            }
+            __syncthreads();
+            vp[tid] = q4row_at(s_q4_pred, tid) * hp[(size_t) i * rank + tid];
+        } else {
+            vp[tid] = bf16f(pred_cb[(size_t) prev * rank + tid]) * hp[(size_t) i * rank + tid];
+        }
         __syncthreads();
         for (int j = w * 2; j < w * 2 + 2; ++j) {
             const int t = tok[i * kDf2TopK + j];
             float acc = 0.0f;
-            if (Q4) {
-                const uint8_t* row = reinterpret_cast<const uint8_t*>(succ_cb) + (size_t) t * (rank / 32 * 18);
+            if constexpr (Q4) {
+                if (lane < 9) {
+                    reinterpret_cast<uint4*>(s_q4_succ[w])[lane] =
+                        reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(succ_cb) + (size_t) t * 144)[lane];
+                }
+                __syncwarp();
+                float sv[8];
+                q4row_decode8(s_q4_succ[w], lane, sv);
 #pragma unroll
-                for (int e = 0; e < 8; ++e) acc = fmaf(q4row_at(row, lane * 8 + e), vp[lane * 8 + e], acc);
+                for (int e = 0; e < 8; ++e) acc = fmaf(sv[e], vp[lane * 8 + e], acc);
             } else {
                 const uint4 raw = *reinterpret_cast<const uint4*>(succ_cb + (size_t) t * rank + lane * 8);
                 const uint32_t u[4] = {raw.x, raw.y, raw.z, raw.w};
@@ -1843,50 +1890,115 @@ __global__ void select_kernel(const float* hp_, const float* unary_, const int32
     }
 }
 
-// Parallel pair-score precomputation: 1 + (rows - 1) * kDf2TopK blocks compute every possible (position, predecessor)
-// score row concurrently in one DRAM round-trip instead of 7 serial codebook gather chains. Bitwise identical to select_kernel.
+// Parallel pair-score precomputation: 1 block per position i stages that position's 16 successor rows and
+// (1 or 16) predecessor rows ONCE via 16-byte coalesced uint4 loads into shared memory (cutting host-mapped PCIe
+// reads by 8x in bytes and >50x in transactions), then computes all pair scores bitwise identically to select_kernel.
 template <bool Q4>
-__global__ void select_pair_kernel(const float* hp_, const float* unary_, const int32_t* tok_,
-                                   const uint16_t* pred_cb, const uint16_t* succ_cb, int rank,
-                                   const int32_t* anchor_tok_, float* pair_sc_) {
+__global__ void __launch_bounds__(256) select_pair_kernel(const float* hp_, const float* unary_, const int32_t* tok_,
+                                                          const uint16_t* pred_cb, const uint16_t* succ_cb, int rank,
+                                                          const int32_t* anchor_tok_, float* pair_sc_) {
     const float* DF2_PDL_RESTRICT hp = hp_;
     const float* DF2_PDL_RESTRICT unary = unary_;
     const int32_t* DF2_PDL_RESTRICT tok = tok_;
     const int32_t* DF2_PDL_RESTRICT anchor_tok = anchor_tok_;
     float* DF2_PDL_RESTRICT pair_sc = pair_sc_;
-    __shared__ float vp[256];
-    const int b = blockIdx.x, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const int i = blockIdx.x, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const int n_pred = (i == 0) ? 1 : kDf2TopK;
+    const int b_base = (i == 0) ? 0 : (1 + (i - 1) * kDf2TopK);
+    const int j0 = w * 2, j1 = w * 2 + 1;
+    __shared__ float s_hp[256];
+    __shared__ float s_unary[kDf2TopK];
     pdl_wait();
-    const int i = (b == 0) ? 0 : (1 + (b - 1) / kDf2TopK);
-    const int prev = (b == 0) ? *anchor_tok : tok[(i - 1) * kDf2TopK + ((b - 1) % kDf2TopK)];
-    if (Q4) vp[tid] = q4row_at(reinterpret_cast<const uint8_t*>(pred_cb) + (size_t) prev * (rank / 32 * 18), tid) * hp[(size_t) i * rank + tid];
-    else vp[tid] = bf16f(pred_cb[(size_t) prev * rank + tid]) * hp[(size_t) i * rank + tid];
-    __syncthreads();
-    float out_s[2];
-    for (int jj = 0; jj < 2; ++jj) {
-        const int j = w * 2 + jj;
-        const int t = tok[i * kDf2TopK + j];
-        float acc = 0.0f;
-        if (Q4) {
-            const uint8_t* row = reinterpret_cast<const uint8_t*>(succ_cb) + (size_t) t * (rank / 32 * 18);
+    s_hp[tid] = hp[(size_t) i * rank + tid];
+    if (tid < kDf2TopK) s_unary[tid] = unary[(size_t) i * kDf2TopK + tid];
+
+    if constexpr (Q4) {
+        __shared__ alignas(16) uint8_t s_succ[kDf2TopK][144];
+        __shared__ alignas(16) uint8_t s_pred[kDf2TopK][144];
+        if (tid < kDf2TopK * 9) {
+            const int j = tid / 9, u = tid % 9;
+            const int t = tok[(size_t) i * kDf2TopK + j];
+            reinterpret_cast<uint4*>(s_succ[j])[u] =
+                reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(succ_cb) + (size_t) t * 144)[u];
+        }
+        if (tid < n_pred * 9) {
+            const int p = tid / 9, u = tid % 9;
+            const int prev = (i == 0) ? *anchor_tok : tok[(size_t) (i - 1) * kDf2TopK + p];
+            reinterpret_cast<uint4*>(s_pred[p])[u] =
+                reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(pred_cb) + (size_t) prev * 144)[u];
+        }
+        __syncthreads();
+        float hp_r[8], sv0[8], sv1[8];
 #pragma unroll
-            for (int e = 0; e < 8; ++e) acc = fmaf(q4row_at(row, lane * 8 + e), vp[lane * 8 + e], acc);
-        } else {
-            const uint4 raw = *reinterpret_cast<const uint4*>(succ_cb + (size_t) t * rank + lane * 8);
-            const uint32_t u[4] = {raw.x, raw.y, raw.z, raw.w};
+        for (int e = 0; e < 8; ++e) hp_r[e] = s_hp[lane * 8 + e];
+        q4row_decode8(s_succ[j0], lane, sv0);
+        q4row_decode8(s_succ[j1], lane, sv1);
+        const float u0 = s_unary[j0], u1 = s_unary[j1];
+        for (int p = 0; p < n_pred; ++p) {
+            float pv[8];
+            q4row_decode8(s_pred[p], lane, pv);
+            float acc0 = 0.0f, acc1 = 0.0f;
 #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                acc = fmaf(__uint_as_float(u[e] << 16), vp[lane * 8 + e * 2], acc);
-                acc = fmaf(__uint_as_float(u[e] & 0xffff0000u), vp[lane * 8 + e * 2 + 1], acc);
+            for (int e = 0; e < 8; ++e) {
+                const float vpe = pv[e] * hp_r[e];
+                acc0 = fmaf(sv0[e], vpe, acc0);
+                acc1 = fmaf(sv1[e], vpe, acc1);
+            }
+            acc0 = df2_wave_sum(acc0);
+            acc1 = df2_wave_sum(acc1);
+            if (p == n_pred - 1) pdl_trigger();
+            if (lane == 0) {
+                const int b = b_base + p;
+                pair_sc[b * kDf2TopK + j0] = u0 + acc0;
+                pair_sc[b * kDf2TopK + j1] = u1 + acc1;
             }
         }
-        acc = df2_wave_sum(acc);
-        out_s[jj] = unary[i * kDf2TopK + j] + acc;
-    }
-    pdl_trigger();
-    if (lane == 0) {
-        pair_sc[b * kDf2TopK + w * 2] = out_s[0];
-        pair_sc[b * kDf2TopK + w * 2 + 1] = out_s[1];
+    } else {
+        __shared__ alignas(16) uint16_t s_succ[kDf2TopK][256];
+        __shared__ alignas(16) uint16_t s_pred[kDf2TopK][256];
+        for (int idx = tid; idx < kDf2TopK * 32; idx += 256) {
+            const int j = idx >> 5, u = idx & 31;
+            const int t = tok[(size_t) i * kDf2TopK + j];
+            reinterpret_cast<uint4*>(s_succ[j])[u] =
+                reinterpret_cast<const uint4*>(succ_cb + (size_t) t * rank)[u];
+        }
+        for (int idx = tid; idx < n_pred * 32; idx += 256) {
+            const int p = idx >> 5, u = idx & 31;
+            const int prev = (i == 0) ? *anchor_tok : tok[(size_t) (i - 1) * kDf2TopK + p];
+            reinterpret_cast<uint4*>(s_pred[p])[u] =
+                reinterpret_cast<const uint4*>(pred_cb + (size_t) prev * rank)[u];
+        }
+        __syncthreads();
+        float hp_r[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) hp_r[e] = s_hp[lane * 8 + e];
+        const uint4 raw_s0 = *reinterpret_cast<const uint4*>(&s_succ[j0][lane * 8]);
+        const uint4 raw_s1 = *reinterpret_cast<const uint4*>(&s_succ[j1][lane * 8]);
+        const uint32_t s0[4] = {raw_s0.x, raw_s0.y, raw_s0.z, raw_s0.w};
+        const uint32_t s1[4] = {raw_s1.x, raw_s1.y, raw_s1.z, raw_s1.w};
+        const float u0 = s_unary[j0], u1 = s_unary[j1];
+        for (int p = 0; p < n_pred; ++p) {
+            const uint4 raw_p = *reinterpret_cast<const uint4*>(&s_pred[p][lane * 8]);
+            const uint32_t pu[4] = {raw_p.x, raw_p.y, raw_p.z, raw_p.w};
+            float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float vp0 = __uint_as_float(pu[e] << 16) * hp_r[e * 2];
+                const float vp1 = __uint_as_float(pu[e] & 0xffff0000u) * hp_r[e * 2 + 1];
+                acc0 = fmaf(__uint_as_float(s0[e] << 16), vp0, acc0);
+                acc0 = fmaf(__uint_as_float(s0[e] & 0xffff0000u), vp1, acc0);
+                acc1 = fmaf(__uint_as_float(s1[e] << 16), vp0, acc1);
+                acc1 = fmaf(__uint_as_float(s1[e] & 0xffff0000u), vp1, acc1);
+            }
+            acc0 = df2_wave_sum(acc0);
+            acc1 = df2_wave_sum(acc1);
+            if (p == n_pred - 1) pdl_trigger();
+            if (lane == 0) {
+                const int b = b_base + p;
+                pair_sc[b * kDf2TopK + j0] = u0 + acc0;
+                pair_sc[b * kDf2TopK + j1] = u1 + acc1;
+            }
+        }
     }
 }
 
@@ -2389,9 +2501,8 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
     if (rank != 256) throw std::invalid_argument("df2_select: the selector rank must be 256");
     cudaStream_t st = (cudaStream_t) stream;
     if (pair_scratch != nullptr && rows > 1) {
-        const int nblocks = 1 + (rows - 1) * kDf2TopK;
-        if (cb_q4) launch_pdl(select_pair_kernel<true>, dim3(nblocks), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, anchor_tok, pair_scratch);
-        else launch_pdl(select_pair_kernel<false>, dim3(nblocks), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, anchor_tok, pair_scratch);
+        if (cb_q4) launch_pdl(select_pair_kernel<true>, dim3(rows), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, anchor_tok, pair_scratch);
+        else launch_pdl(select_pair_kernel<false>, dim3(rows), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, anchor_tok, pair_scratch);
         check("select_pair");
         launch_pdl(select_walk_kernel, dim3(1), dim3(32), 0, st, pair_scratch, tok, rows, out_tok, out_prob);
         check("select_walk");

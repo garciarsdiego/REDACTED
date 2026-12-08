@@ -55,6 +55,18 @@ public:
     bool bind(const WeightTable& wt, const NativeHead* head, const std::string& vocab_file, std::string& err, int head_device = -1);
     /// STRATA_DF2_HEAD=native (CUDA / HIP): bind() ignores the vocabulary file and runs the draft head on the target's whole head (no pruned copy).
     static bool head_native() { const char* e = std::getenv("STRATA_DF2_HEAD"); return e != nullptr && e[0] == 'n'; }
+    /// STRATA_DF2_HOST_CODEBOOKS (0/1, auto-enabled when STRATA_LOW_VRAM_6G=1 on CUDA): place the selector's codebooks in zero-copy mapped host RAM instead of VRAM.
+    static bool host_codebooks_enabled();
+    /// True when bind() uses the target's resident NativeHead weights directly (no owned/shared pruned draft head copy).
+    bool uses_native_head() const { return bound_ && dhead_ == nullptr; }
+    /// Lightweight hook for --prefill-head-alias: updates `head_w_` after NativeHead reload when using the target's resident head directly.
+    /// No-op (keeping all captured CUDA graphs valid) when `head_w` is unchanged or a pruned head is bound.
+    /// If `head_w` moved to a new device address, syncs drafter streams and drops captured graphs so they re-capture on the next prepare()/draft().
+    /// Returns true on success (including no-op), false if `head_w` is null while native-head bound or a draft is in flight.
+    bool rebind_native_head(const void* head_w, int* graphs_dropped = nullptr);
+    const void* bound_head_weights() const { return head_w_; }
+    bool host_codebooks() const { return host_codebooks_; }
+    uint64_t host_codebook_bytes() const { return cb_host_bytes_; }
     /// DF-05: before bind, the MTP drafter's gathered draft-head rows and vocabulary (device pointers it keeps owning) when they are the same bytes this
     /// drafter would gather; bind then uses them instead of a second copy (about 213 MiB on Flash-Next) and checks the vocabulary against the file.
     struct SharedHead { const uint8_t* rows = nullptr; const int32_t* vocab_dev = nullptr; const std::vector<int32_t>* vocab_host = nullptr; int64_t n = 0; int type = -1; };
@@ -174,7 +186,7 @@ public:
     int64_t rounds = 0;
 
 private:
-    struct Tensor { std::string name, dtype; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
+    struct Tensor { std::string name, dtype; int64_t rows = 0, cols = 0; uint64_t file_off = 0, off = 0, bytes = 0; bool host = false; };
     const Tensor& find(const std::string& name) const;
     const void* q8(const std::string& name) const { return blob_ + find(name).off; }
     const float* f32(const std::string& name) const { return reinterpret_cast<const float*>(blob_ + find(name).off); }
@@ -195,7 +207,13 @@ private:
     cudaStream_t cs_ = nullptr;
     std::vector<Tensor> tensors_;
     uint8_t* blob_ = nullptr;
-    bool blob_shared_ = false;      ///< blob_ (and the bound head) belong to the parent drafter (clone_for_slot)
+    bool blob_shared_ = false;      ///< blob_ (and the bound head / host codebooks) belong to the parent drafter (clone_alloc)
+    uint8_t* cb_host_ = nullptr;    ///< pinned mapped host storage for selector codebooks when STRATA_DF2_HOST_CODEBOOKS is active
+    uint8_t* cb_dev_ = nullptr;     ///< device alias of cb_host_
+    const uint16_t* pred_cb_dev_ = nullptr;  ///< device pointer for candidate_selector.predecessor_codebook (blob_ or cb_dev_)
+    const uint16_t* succ_cb_dev_ = nullptr;  ///< device pointer for candidate_selector.successor_codebook (blob_ or cb_dev_)
+    bool host_codebooks_ = false;
+    uint64_t cb_host_bytes_ = 0;
     float* landing_ = nullptr;
     float* dpend_ = nullptr;        ///< pinned host: deferred taps, row = position % kRing2048
     int64_t dpend_lo_ = 0, dpend_hi_ = 0;
