@@ -268,9 +268,20 @@ bool VramGuard::init(const VramGuardConfig& in) {
         const char* on = std::getenv("STRATA_INK_VRAM_GUARD");
         if (on && on[0] == '0') { m.status = "off (STRATA_INK_VRAM_GUARD=0)"; return false; }
         uint64_t v = 0;
-        if (env_u64("STRATA_INK_VRAM_LOW_MIB", 64, 4096, &v)) { c.low_mib = v; env_moved = true; }
-        if (env_u64("STRATA_INK_VRAM_HIGH_MIB", 128, 8192, &v)) { c.high_mib = v; env_moved = true; }
-        if (env_moved && (c.target_mib <= c.low_mib || c.target_mib >= c.high_mib)) c.target_mib = 0;   // the policy takes the middle
+        // --vram-headroom-mb N / STRATA_VRAM_HEADROOM_MIB=N (128..4096 MiB): scales the WDDM guard band around
+        // target = N with half-band = clamp(N / 4, 64, 256) (so N = 512 matches the conservative 384 / 512 / 640
+        // default; N = 256 gives 192 / 256 / 320; N = 1024 gives 768 / 1024 / 1280). Explicit LOW/HIGH env vars win.
+        if (env_u64("STRATA_VRAM_HEADROOM_MIB", 128, 4096, &v)) {
+            const uint64_t half = std::clamp<uint64_t>(v / 4, 64, 256);
+            c.target_mib = v;
+            c.low_mib = v > half ? (v - half) : 64;
+            c.high_mib = v + half;
+            env_moved = true;
+        }
+        bool lh_moved = false;
+        if (env_u64("STRATA_INK_VRAM_LOW_MIB", 64, 4096, &v)) { c.low_mib = v; env_moved = true; lh_moved = true; }
+        if (env_u64("STRATA_INK_VRAM_HIGH_MIB", 128, 8192, &v)) { c.high_mib = v; env_moved = true; lh_moved = true; }
+        if (lh_moved && (c.target_mib <= c.low_mib || c.target_mib >= c.high_mib)) c.target_mib = 0;   // the policy takes the middle
     }
     m.status = c.driver_mem ? "driver only (not Windows or no DXGI)" : "no source";
 #if defined(_WIN32)
