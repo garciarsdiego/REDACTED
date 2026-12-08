@@ -4,6 +4,7 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <mutex>
 
 namespace strata::core {
@@ -11,8 +12,8 @@ namespace {
 
 struct Api {
     bool ok = false;
-    uint64_t gran = 0;
-    int dev = -1;
+    decltype(&cuDeviceGetAttribute) attr = nullptr;
+    decltype(&cuMemGetAllocationGranularity) granularity = nullptr;
     decltype(&cuMemAddressReserve) reserve = nullptr;
     decltype(&cuMemAddressFree) free_va = nullptr;
     decltype(&cuMemCreate) create = nullptr;
@@ -20,6 +21,7 @@ struct Api {
     decltype(&cuMemMap) map = nullptr;
     decltype(&cuMemUnmap) unmap = nullptr;
     decltype(&cuMemSetAccess) access = nullptr;
+    std::atomic<uint64_t> gran_by_dev[64]{};   // 0 = unchecked, 1 = unsupported, >1 = granularity bytes
 };
 
 template <class F> bool resolve(const char* name, F& f) {
@@ -38,48 +40,72 @@ template <class F> bool resolve(const char* name, F& f) {
     return true;
 }
 
-// never destroyed: the K/V pools and the cache release their chunks from static destructors at exit
-const Api& api() {
+// never destroyed: the K/V pools, the cache, and the head release their chunks from destructors at exit
+Api& api() {
     static Api& a = *new Api;
     static std::once_flag once;
     std::call_once(once, [] {
-        decltype(&cuDeviceGetAttribute) attr = nullptr;
-        decltype(&cuMemGetAllocationGranularity) granularity = nullptr;
-        if (cudaGetDevice(&a.dev) != cudaSuccess) return;
-        if (!resolve("cuDeviceGetAttribute", attr) || !resolve("cuMemGetAllocationGranularity", granularity) ||
+        if (!resolve("cuDeviceGetAttribute", a.attr) || !resolve("cuMemGetAllocationGranularity", a.granularity) ||
             !resolve("cuMemAddressReserve", a.reserve) || !resolve("cuMemAddressFree", a.free_va) ||
             !resolve("cuMemCreate", a.create) || !resolve("cuMemRelease", a.release) || !resolve("cuMemMap", a.map) ||
             !resolve("cuMemUnmap", a.unmap) || !resolve("cuMemSetAccess", a.access))
             return;
-        int vmm = 0;
-        if (attr(&vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, (CUdevice) a.dev) != CUDA_SUCCESS || !vmm)
-            return;
-        CUmemAllocationProp prop{};
-        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        prop.location.id = a.dev;
-        size_t g = 0;
-        if (granularity(&g, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || g == 0) return;
-        a.gran = g;
         a.ok = true;
     });
     return a;
 }
 
+bool current_dev_vmm(const Api& a, int& dev, uint64_t& gran) {
+    if (!a.ok) return false;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    uint64_t g = const_cast<Api&>(a).gran_by_dev[dev].load(std::memory_order_acquire);
+    if (g == 0) {
+        int vmm = 0;
+        size_t min_g = 0;
+        CUmemAllocationProp prop{};
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = dev;
+        if (a.attr(&vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, (CUdevice) dev) == CUDA_SUCCESS && vmm &&
+            a.granularity(&min_g, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) == CUDA_SUCCESS && min_g > 1) {
+            g = (uint64_t) min_g;
+        } else {
+            g = 1;
+        }
+        const_cast<Api&>(a).gran_by_dev[dev].store(g, std::memory_order_release);
+    }
+    if (g <= 1) return false;
+    gran = g;
+    return true;
+}
+
 }  // namespace
 
-bool vmm_available() { return api().ok; }
-uint64_t vmm_granularity() { return api().ok ? api().gran : 0; }
+bool vmm_available() {
+    int dev = -1;
+    uint64_t gran = 0;
+    return current_dev_vmm(api(), dev, gran);
+}
+uint64_t vmm_granularity() {
+    int dev = -1;
+    uint64_t gran = 0;
+    return current_dev_vmm(api(), dev, gran) ? gran : 0;
+}
 
 VmmChunk vmm_chunk_new() {
     const Api& a = api();
-    if (!a.ok) return 0;
+    int dev = -1;
+    uint64_t gran = 0;
+    if (!current_dev_vmm(a, dev, gran)) return 0;
     CUmemAllocationProp prop{};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    prop.location.id = a.dev;
+    prop.location.id = dev;
     CUmemGenericAllocationHandle h = 0;
-    if (a.create(&h, (size_t) a.gran, &prop, 0) != CUDA_SUCCESS) return 0;
+    if (a.create(&h, (size_t) gran, &prop, 0) != CUDA_SUCCESS) return 0;
     return (VmmChunk) h;
 }
 
@@ -90,10 +116,12 @@ void vmm_chunk_free(VmmChunk h) {
 bool VmmRange::reserve(uint64_t bytes) {
     release();
     const Api& a = api();
-    if (!a.ok || bytes == 0) return false;
-    const uint64_t n = (bytes + a.gran - 1) / a.gran;
+    int dev = -1;
+    uint64_t gran = 0;
+    if (!current_dev_vmm(a, dev, gran) || bytes == 0) return false;
+    const uint64_t n = (bytes + gran - 1) / gran;
     CUdeviceptr p = 0;
-    if (a.reserve(&p, (size_t) (n * a.gran), 0, 0, 0) != CUDA_SUCCESS) return false;
+    if (a.reserve(&p, (size_t) (n * gran), 0, 0, 0) != CUDA_SUCCESS) return false;
     base_ = (unsigned long long) p;
     h_.assign((size_t) n, 0);
     return true;
@@ -102,8 +130,11 @@ bool VmmRange::reserve(uint64_t bytes) {
 void VmmRange::release() {
     if (base_ == 0) return;
     const Api& a = api();
+    int dev = -1;
+    uint64_t gran = 0;
+    if (!current_dev_vmm(a, dev, gran)) gran = 2ull << 20;
     for (int64_t i = 0; i < chunks(); ++i) vmm_chunk_free(unmap(i));
-    a.free_va((CUdeviceptr) base_, (size_t) ((uint64_t) h_.size() * a.gran));
+    a.free_va((CUdeviceptr) base_, (size_t) ((uint64_t) h_.size() * gran));
     base_ = 0;
     h_.clear();
 }
@@ -116,7 +147,10 @@ int64_t VmmRange::mapped_count() const {
 
 bool VmmRange::map_one(int64_t i, VmmChunk h) {
     const Api& a = api();
-    if (a.map((CUdeviceptr) (base_ + (uint64_t) i * a.gran), (size_t) a.gran, 0, (CUmemGenericAllocationHandle) h, 0) !=
+    int dev = -1;
+    uint64_t gran = 0;
+    if (!current_dev_vmm(a, dev, gran)) return false;
+    if (a.map((CUdeviceptr) (base_ + (uint64_t) i * gran), (size_t) gran, 0, (CUmemGenericAllocationHandle) h, 0) !=
         CUDA_SUCCESS)
         return false;
     h_[(size_t) i] = h;
@@ -126,11 +160,14 @@ bool VmmRange::map_one(int64_t i, VmmChunk h) {
 bool VmmRange::set_access(int64_t lo, int64_t hi) {
     if (hi <= lo) return true;
     const Api& a = api();
+    int dev = -1;
+    uint64_t gran = 0;
+    if (!current_dev_vmm(a, dev, gran)) return false;
     CUmemAccessDesc d{};
     d.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    d.location.id = a.dev;
+    d.location.id = dev;
     d.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    return a.access((CUdeviceptr) (base_ + (uint64_t) lo * a.gran), (size_t) ((uint64_t) (hi - lo) * a.gran), &d, 1) ==
+    return a.access((CUdeviceptr) (base_ + (uint64_t) lo * gran), (size_t) ((uint64_t) (hi - lo) * gran), &d, 1) ==
            CUDA_SUCCESS;
 }
 
@@ -143,8 +180,11 @@ bool VmmRange::commit_run(int64_t lo, int64_t hi) {
 VmmChunk VmmRange::unmap(int64_t i) {
     if (!mapped(i)) return 0;
     const Api& a = api();
+    int dev = -1;
+    uint64_t gran = 0;
+    if (!current_dev_vmm(a, dev, gran)) return 0;
     const VmmChunk h = h_[(size_t) i];
-    if (a.unmap((CUdeviceptr) (base_ + (uint64_t) i * a.gran), (size_t) a.gran) != CUDA_SUCCESS) return 0;
+    if (a.unmap((CUdeviceptr) (base_ + (uint64_t) i * gran), (size_t) gran) != CUDA_SUCCESS) return 0;
     h_[(size_t) i] = 0;
     return h;
 }

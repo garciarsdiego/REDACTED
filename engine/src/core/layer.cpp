@@ -796,13 +796,33 @@ int64_t qsa_kv_resident_min() {
 }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
+namespace {
+/// True when an elastic QSA pool's INT8 scale array fits inside a single VMM chunk (<= granularity,
+/// e.g. 1 MiB at 64K vs 2 MiB CUDA VMM granularity): carving it statically in `sbuf` eliminates the
+/// per-layer 2 MiB VMM alignment waste (saves 10-19 MiB across 10 QSA layers on q4_lite).
+bool elastic_static_scale(const QsaShapes& s, int64_t slots) {
+    const uint64_t G = strata::core::vmm_granularity();
+    if (G == 0 || slots <= 0) return false;
+    const uint64_t rows = (uint64_t) slots * (uint64_t) s.n_head_kv * (uint64_t) s.page_size;
+    const uint64_t scale_bytes = rows * (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
+    return scale_bytes <= G;
+}
+}  // namespace
+
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
+    const bool hybrid = g_kv_hybrid && ring_cells <= 0;
+    const bool int8 = (g_kv_int8 && !g_kv_q4) && !hybrid;
     uint64_t n = 0;
-    if (!(g_kv_elastic && p.mode == 0))   // the elastic K/V's pools are in their own VMM range
-        n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
-                           g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
+    if (!(g_kv_elastic && p.mode == 0)) {   // the elastic K/V's pools are in their own VMM range
+        n += kv_pool_bytes(s, p.slots, hybrid, g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
+    } else if (elastic_static_scale(s, p.slots)) {
+        const uint64_t rows = (uint64_t) p.slots * (uint64_t) s.n_head_kv * (uint64_t) s.page_size;
+        const uint64_t sb = rows * (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
+        if (hybrid) n += sb + 16;
+        else if (int8) n += 2 * (sb + 16);
+    }
     n += (uint64_t) p.pages * 4;                                               // page_table
     if (p.mode == 1) n += strata::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
@@ -837,14 +857,24 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     const uint64_t q4_row = strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
     st.kv_elastic = -1;
     if (g_kv_elastic && p.mode == 0) {
-        // the elastic K/V: each array at a chunk boundary of the state's own range, the first cells mapped
+        // the elastic K/V: each large array at a chunk boundary of the state's own range, the first cells mapped.
+        // Compact INT8 scale arrays (<= 1 VMM chunk, e.g. 1 MiB @ 64K) live statically in `base` (`sbuf`) so they
+        // do not each burn a full 2 MiB VMM chunk per QSA layer.
+        const bool static_sc = elastic_static_scale(s, p.slots);
         const uint64_t slot_rows = (uint64_t) s.n_head_kv * s.page_size;
         const uint64_t scale_row = (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
         std::vector<uint64_t> per;   // bytes per page slot of each array, in the order they are assigned below
-        if (st.kv_hybrid) per = {slot_rows * s.head_dim, slot_rows * scale_row, slot_rows * q4_row};
-        else if (st.kv_q4) per = {slot_rows * q4_row, slot_rows * q4_row};
-        else if (st.kv_int8) per = {slot_rows * s.head_dim, slot_rows * s.head_dim, slot_rows * scale_row, slot_rows * scale_row};
-        else per = {slot_rows * s.head_dim * 2, slot_rows * s.head_dim * 2};
+        if (st.kv_hybrid) {
+            if (static_sc) per = {slot_rows * s.head_dim, slot_rows * q4_row};
+            else per = {slot_rows * s.head_dim, slot_rows * scale_row, slot_rows * q4_row};
+        } else if (st.kv_q4) {
+            per = {slot_rows * q4_row, slot_rows * q4_row};
+        } else if (st.kv_int8) {
+            if (static_sc) per = {slot_rows * s.head_dim, slot_rows * s.head_dim};
+            else per = {slot_rows * s.head_dim, slot_rows * s.head_dim, slot_rows * scale_row, slot_rows * scale_row};
+        } else {
+            per = {slot_rows * s.head_dim * 2, slot_rows * s.head_dim * 2};
+        }
         auto pool = std::make_unique<ElasticPool>();
         const uint64_t G = strata::core::vmm_granularity();
         uint64_t at = 0;
@@ -861,14 +891,33 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         }
         uint8_t* b = pool->range.base();
         const uint64_t* o = pool->off.data();
-        if (st.kv_hybrid) { st.k_q = (int8_t*) (b + o[0]); st.k_scale = (uint16_t*) (b + o[1]); st.v_q4 = b + o[2]; }
-        else if (st.kv_q4) { st.k_q4 = b + o[0]; st.v_q4 = b + o[1]; }
-        else if (st.kv_int8) {
+        if (st.kv_hybrid) {
+            st.k_q = (int8_t*) (b + o[0]);
+            if (static_sc) {
+                st.k_scale = c.take<uint16_t>(rows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
+                cudaMemset(st.k_scale, 0, (size_t) (rows * scale_row));
+                st.v_q4 = b + o[1];
+            } else {
+                st.k_scale = (uint16_t*) (b + o[1]);
+                st.v_q4 = b + o[2];
+            }
+        } else if (st.kv_q4) {
+            st.k_q4 = b + o[0]; st.v_q4 = b + o[1];
+        } else if (st.kv_int8) {
             st.k_q = (int8_t*) (b + o[0]);
             st.v_q = (int8_t*) (b + o[1]);
-            st.k_scale = (uint16_t*) (b + o[2]);
-            st.v_scale = (uint16_t*) (b + o[3]);
-        } else { st.k_pool = (uint16_t*) (b + o[0]); st.v_pool = (uint16_t*) (b + o[1]); }
+            if (static_sc) {
+                st.k_scale = c.take<uint16_t>(rows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
+                st.v_scale = c.take<uint16_t>(rows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
+                cudaMemset(st.k_scale, 0, (size_t) (rows * scale_row));
+                cudaMemset(st.v_scale, 0, (size_t) (rows * scale_row));
+            } else {
+                st.k_scale = (uint16_t*) (b + o[2]);
+                st.v_scale = (uint16_t*) (b + o[3]);
+            }
+        } else {
+            st.k_pool = (uint16_t*) (b + o[0]); st.v_pool = (uint16_t*) (b + o[1]);
+        }
         st.kv_elastic = (int32_t) g_pools.size();
         g_pools.push_back(std::move(pool));
     } else if (st.kv_hybrid) {
@@ -1004,9 +1053,11 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)
     const int64_t live_slots = st.kv_elastic >= 0 ? pool_slots_mapped(*g_pools[(size_t) st.kv_elastic]) : st.n_slots;
     const size_t rows = (size_t) live_slots * s.n_head_kv * s.page_size;
+    const bool static_sc = st.kv_elastic >= 0 && elastic_static_scale(s, st.n_slots);
+    const size_t sc_rows = (size_t) (static_sc ? st.n_slots : live_slots) * s.n_head_kv * s.page_size;
     if (st.kv_hybrid) {
         cudaMemsetAsync(st.k_q, 0, rows * s.head_dim, cs);
-        cudaMemsetAsync(st.k_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
+        cudaMemsetAsync(st.k_scale, 0, sc_rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
         cudaMemsetAsync(st.v_q4, 0, rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), cs);
     } else if (st.kv_q4) {
         cudaMemsetAsync(st.k_q4, 0, rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), cs);
@@ -1014,8 +1065,8 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     } else if (st.kv_int8) {
         cudaMemsetAsync(st.k_q, 0, rows * s.head_dim, cs);
         cudaMemsetAsync(st.v_q, 0, rows * s.head_dim, cs);
-        cudaMemsetAsync(st.k_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
-        cudaMemsetAsync(st.v_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
+        cudaMemsetAsync(st.k_scale, 0, sc_rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
+        cudaMemsetAsync(st.v_scale, 0, sc_rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
     } else {
         cudaMemsetAsync(st.k_pool, 0, rows * s.head_dim * 2, cs);
         cudaMemsetAsync(st.v_pool, 0, rows * s.head_dim * 2, cs);

@@ -66,19 +66,25 @@ void NativeHead::unload() {
         if (max_val1_) cudaFree(max_val1_);
         if (max_idx1_) cudaFree(max_idx1_);
         if (nf1_) cudaFree(nf1_);
-        if (weights_) strata::kernels::native_q6_k_unpack(weights_);
-        if (weights_) strata::kernels::native_q8_0_sm60_release(weights_);
+        if (weights_ && vram_resident_) strata::kernels::native_q6_k_unpack(weights_);
+        if (weights_ && vram_resident_) strata::kernels::native_q8_0_sm60_release(weights_);
         if (scratch_) cudaFree(scratch_);
         if (host_) cudaFreeHost(host_);   // the mapped-host fallback (weights_ is its device alias)
+        else if (vmm_weights_.base() != nullptr) vmm_weights_.release();
         else if (weights_) cudaFree(weights_);
         (void) cudaGetLastError();
     } else {
-        if (weights_) strata::kernels::native_q6_k_unpack(weights_);
-        if (weights_) strata::kernels::native_q8_0_sm60_release(weights_);
+        if (weights_ && vram_resident_) strata::kernels::native_q6_k_unpack(weights_);
+        if (weights_ && vram_resident_) strata::kernels::native_q8_0_sm60_release(weights_);
         if (scratch_) cudaFree(scratch_);
         if (host_) cudaFreeHost(host_);
+        else if (vmm_weights_.base() != nullptr) vmm_weights_.release();
         else if (weights_) cudaFree(weights_);
     }
+    if (shadow_pinned_) { cudaFreeHost(shadow_pinned_); shadow_pinned_ = nullptr; }
+    shadow_pageable_.clear();
+    shadow_pageable_.shrink_to_fit();
+    vram_resident_ = false;
     scratch_ = nullptr;
     weights_ = nullptr;
     host_ = nullptr;
@@ -97,7 +103,7 @@ void NativeHead::unload() {
 
 bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err,
                       int peer_device) {
-    if (loaded()) { err = "native head is already loaded"; return false; }
+    if (loaded() || vmm_weights_.base() != nullptr) { err = "native head is already loaded"; return false; }
     if (n_in <= 0 || n_out <= 0 || n_in > INT_MAX || n_out > INT_MAX || n_in % 256) {
         err = "native head requires positive int32 dimensions and whole 256-value rows";
         return false;
@@ -199,6 +205,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                         n_in_ = (int) n_in;
                         n_out_ = (int) n_out;
                         type_ = (int) tensor->type;
+                        vram_resident_ = true;
                         std::fprintf(stderr,
                                      "strata generate: STRATA_PEER_HEAD_SPLIT=1: split output head (%s) across GPU %d (%d rows, %.1f MiB) "
                                      "and peer GPU %d (%d rows, %.1f MiB) over P2P\n",
@@ -219,7 +226,25 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         // spill whole; every logits row then reads it over PCIe (about 18 ms per row at 28 GB/s), so decode is slower, but the start works.  Taken only when the
         // allocation in VRAM fails (or STRATA_HEAD_HOST=1 asks for it); the GEMV kernels read the same pointer either way.  Q5_K and the plain MMVQ types: the
         // repacked Q6_K / SM60 layouts rewrite the weights in place and stay in VRAM.
-        cudaError_t status = ask_host ? cudaErrorMemoryAllocation : cudaMalloc(&weights, bytes);
+        // --prefill-head-alias (alias_mode_): allocate weights_ inside a fixed-VA CUDA VmmRange when VMM is available so
+        // release_vram()/restore_vram() never changes the device address (keeping Verifier & DFlash2 CUDA graphs valid).
+        const bool allow_vmm_alias = alias_mode_ && !ask_host && !strata::kernels::native_q6_k_packed_enabled() &&
+                                     !(tensor->type == 8 && std::getenv("STRATA_Q8_SM60") != nullptr) &&
+                                     std::getenv("STRATA_HEAD_ALIAS_TEST_MOVE") == nullptr &&
+                                     strata::core::vmm_available();
+        cudaError_t status = cudaErrorMemoryAllocation;
+        if (allow_vmm_alias) {
+            if (vmm_weights_.reserve(bytes) &&
+                vmm_weights_.map_range(0, vmm_weights_.chunks(), [] { return (VmmChunk) 0; })) {
+                weights = vmm_weights_.base();
+                status = cudaSuccess;
+            } else {
+                vmm_weights_.release();
+                (void) cudaGetLastError();
+            }
+        }
+        if (status != cudaSuccess)
+            status = ask_host ? cudaErrorMemoryAllocation : cudaMalloc(&weights, bytes);
         bool discrete = false;
         { int d = 0; cudaDeviceProp pr{}; if (cudaGetDevice(&d) == cudaSuccess && cudaGetDeviceProperties(&pr, d) == cudaSuccess) discrete = strata::spill_allowed(strata::kSpillMetalBuild, pr.integrated != 0); else (void) cudaGetLastError(); }
         if (status != cudaSuccess && discrete && std::getenv("STRATA_HEAD_HOST_OFF") == nullptr && !strata::kernels::native_q6_k_packed_enabled()) {
@@ -240,12 +265,40 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         }
         if (status == cudaSuccess)
             status = cudaMalloc(&scratch, strata::kernels::native_q8_1_bytes((int) n_in, 1));
-        strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
+        const void* upload_src = gguf.tensor_data(*tensor);
+        strata::platform::advise_willneed(upload_src, bytes);
+        if (status == cudaSuccess && host == nullptr && alias_mode_) {
+            // Keep a host RAM shadow copy so head_restore() is a ~15 ms PCIe H2D copy instead of a slow SSD read.
+            const uint64_t total_ram = strata::platform::total_physical_memory();
+            const char* pg_env = std::getenv("STRATA_HEAD_SHADOW_PAGEABLE");
+            const bool prefer_pinned = !(pg_env != nullptr && pg_env[0] != '\0' && pg_env[0] != '0') &&
+                                       (total_ram == 0 || total_ram >= (24ull << 30));
+            if (prefer_pinned && cudaHostAlloc(&shadow_pinned_, (size_t) bytes, cudaHostAllocDefault) == cudaSuccess) {
+                std::memcpy(shadow_pinned_, upload_src, (size_t) bytes);
+                upload_src = shadow_pinned_;
+            } else {
+                if (prefer_pinned) {
+                    (void) cudaGetLastError();
+                    shadow_pinned_ = nullptr;
+                }
+                shadow_pageable_.resize((size_t) bytes);
+                std::memcpy(shadow_pageable_.data(), upload_src, (size_t) bytes);
+                upload_src = shadow_pageable_.data();
+            }
+        }
         if (status == cudaSuccess && host == nullptr)
-            status = cudaMemcpy(weights, gguf.tensor_data(*tensor), bytes, cudaMemcpyHostToDevice);
+            status = cudaMemcpy(weights, upload_src, bytes, cudaMemcpyHostToDevice);
         if (status != cudaSuccess) {
+            if (shadow_pinned_) { cudaFreeHost(shadow_pinned_); shadow_pinned_ = nullptr; }
+            shadow_pageable_.clear();
+            shadow_pageable_.shrink_to_fit();
             if (host) cudaFreeHost(host);
-            weights = host ? nullptr : weights;
+            if (vmm_weights_.base() != nullptr) {
+                vmm_weights_.release();
+                weights = nullptr;
+            } else if (host) {
+                weights = nullptr;
+            }
             if (scratch) cudaFree(scratch);
             if (weights) cudaFree(weights);
             err = std::string("native head upload: ") + cudaGetErrorString(status);
@@ -253,12 +306,18 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         }
         weights_ = weights;
         host_ = host;
+        vram_resident_ = true;
         { int d = -1; if (cudaGetDevice(&d) == cudaSuccess) device_ = d; }
         scratch_ = scratch;
         bytes_ = bytes;
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
+        if (alias_mode_ && host_ == nullptr && has_host_shadow()) {
+            std::fprintf(stderr, "strata generate: native head alias ready: %.1f MiB %s host shadow, %s\n",
+                         (double) bytes_ / 1048576.0, shadow_pinned_ != nullptr ? "pinned" : "pageable",
+                         fixed_va() ? "fixed-VA CUDA VMM (constant device pointer)" : "cudaMalloc (relocatable)");
+        }
         if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1
             strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
@@ -295,8 +354,90 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
     }
 }
 
+bool NativeHead::release_vram(std::string& err) {
+    if (!loaded()) return true;
+    if (host_ != nullptr || is_split()) {
+        err = "native head: cannot release host-mapped or P2P-split head";
+        return false;
+    }
+    if (!has_host_shadow()) {
+        err = "native head: no host RAM shadow copy available for fast release";
+        return false;
+    }
+    ScopedDev on0(device_);
+    if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        err = std::string("native head release sync: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (vmm_weights_.base() != nullptr) {
+        for (int64_t i = 0; i < vmm_weights_.chunks(); ++i)
+            vmm_chunk_free(vmm_weights_.unmap(i));
+    } else {
+        if (weights_) strata::kernels::native_q6_k_unpack(weights_);
+        if (weights_) strata::kernels::native_q8_0_sm60_release(weights_);
+        if (weights_) cudaFree(weights_);
+        weights_ = nullptr;
+    }
+    vram_resident_ = false;
+    return true;
+}
+
+bool NativeHead::restore_vram(std::string& err) {
+    if (loaded()) return true;
+    if (!has_host_shadow() || bytes_ == 0 || n_in_ <= 0 || n_out_ <= 0 || type_ < 0) {
+        err = "native head: no host RAM shadow copy to restore from";
+        return false;
+    }
+    ScopedDev on0(device_);
+    const void* src = shadow_pinned_ != nullptr ? shadow_pinned_ : (const void*) shadow_pageable_.data();
+    if (vmm_weights_.base() != nullptr) {
+        if (!vmm_weights_.map_range(0, vmm_weights_.chunks(), [] { return (VmmChunk) 0; })) {
+            for (int64_t i = 0; i < vmm_weights_.chunks(); ++i)
+                vmm_chunk_free(vmm_weights_.unmap(i));
+            (void) cudaGetLastError();
+            err = "native head restore: VMM remap failed (out of VRAM)";
+            return false;
+        }
+        weights_ = vmm_weights_.base();
+    } else {
+        if (cudaMalloc(&weights_, (size_t) bytes_) != cudaSuccess) {
+            weights_ = nullptr;
+            err = std::string("native head restore alloc: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
+    const cudaError_t status = cudaMemcpy(weights_, src, (size_t) bytes_, cudaMemcpyHostToDevice);
+    if (status != cudaSuccess) {
+        if (vmm_weights_.base() != nullptr) {
+            for (int64_t i = 0; i < vmm_weights_.chunks(); ++i)
+                vmm_chunk_free(vmm_weights_.unmap(i));
+        } else {
+            cudaFree(weights_);
+            weights_ = nullptr;
+        }
+        err = std::string("native head restore H2D: ") + cudaGetErrorString(status);
+        return false;
+    }
+    if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled())
+        strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
+    if (type_ == 8)
+        strata::kernels::native_q8_0_sm60_pack(weights_, n_in_, n_out_, "output head");
+    if ((type_ == 8 || type_ == 12 || type_ == 13 || type_ == 14) &&
+        strata::kernels::vhead_bitplane_enabled() &&
+        !(type_ == 14 && strata::kernels::native_q6_k_packed_enabled())) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > (1536ull << 20))
+            bitplane_ = strata::kernels::vhead_bitplane_create(type_, weights_, n_in_, n_out_);
+        else
+            (void) cudaGetLastError();
+    }
+    vram_resident_ = true;
+    return true;
+}
+
 bool NativeHead::to_host(std::string& err) {
-    if (is_split() || weights_ == nullptr || host_ != nullptr || (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && std::getenv("STRATA_Q8_SM60") != nullptr)) return false;   // (repacked/split stays in VRAM)
+    if (is_split() || !loaded() || host_ != nullptr || (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && std::getenv("STRATA_Q8_SM60") != nullptr)) return false;   // (repacked/split stays in VRAM)
     if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; }
     { int d = 0; cudaDeviceProp pr{}; if (cudaGetDevice(&d) != cudaSuccess || cudaGetDeviceProperties(&pr, d) != cudaSuccess || !strata::spill_allowed(strata::kSpillMetalBuild, pr.integrated != 0)) { (void) cudaGetLastError(); return false; } }   // (Q6_K / Q8_0 may be repacked in place: those stay)
     void* hp = nullptr;
@@ -312,9 +453,14 @@ bool NativeHead::to_host(std::string& err) {
         err = "native head: the head could not be moved to host memory";
         return false;
     }
-    cudaFree(weights_);
+    if (vmm_weights_.base() != nullptr) vmm_weights_.release();
+    else cudaFree(weights_);
+    if (shadow_pinned_) { cudaFreeHost(shadow_pinned_); shadow_pinned_ = nullptr; }
+    shadow_pageable_.clear();
+    shadow_pageable_.shrink_to_fit();
     weights_ = dp;
     host_ = hp;
+    vram_resident_ = true;
     return true;
 }
 

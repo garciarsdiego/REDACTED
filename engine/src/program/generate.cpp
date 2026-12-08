@@ -849,6 +849,7 @@ struct Options {
     bool kv_given = false;             ///< --kv was on the command line (the Metal build says what its int8-only KV does with another value)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
+    bool kv_grow_given = false;        ///< --kv-grow or --no-kv-grow was given explicitly
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
     /// bf16 projections and the stream mean) recompute cheaply in Python, and only the 794 MB GEMV does not.
@@ -1044,6 +1045,7 @@ struct Options {
 #else
     int spec = 0;
 #endif
+    bool spec_given = false;           ///< --spec was given explicitly
     /// --serve runs up to this many sequences at once, one token each per batch window (0 = off).  A request
     /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
     /// continues in slot <slot> of the batch windows (`BT <slot> <id>` lines, then `BDONE <slot> ...`).
@@ -4117,8 +4119,8 @@ int main(int argc, char** argv) {
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") { o.kv = next("--kv"); o.kv_given = true; }
         else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
-        else if (a == "--kv-grow") o.kv_grow = true;
-        else if (a == "--no-kv-grow") o.kv_grow = false;
+        else if (a == "--kv-grow") { o.kv_grow = true; o.kv_grow_given = true; }
+        else if (a == "--no-kv-grow") { o.kv_grow = false; o.kv_grow_given = true; }
         else if (a == "--stream-token") o.stream_token = true;
         else if (a == "--check-logits") o.check_logits = true;
         else if (a == "--gr-fp32-activations") o.gr_fp32_activations = true;
@@ -4256,7 +4258,7 @@ int main(int argc, char** argv) {
         else if (a == "--vram-segment-mib") o.vram_segment_mib = std::atoll(next("--vram-segment-mib"));
         else if (a == "--prefill-until") o.prefill_until = std::atoll(next("--prefill-until"));
         else if (a == "--dump-final-r") o.dump_final_r = next("--dump-final-r");
-        else if (a == "--spec") o.spec = std::atoi(next("--spec"));
+        else if (a == "--spec") { o.spec = std::atoi(next("--spec")); o.spec_given = true; }
         else if (a == "--batch") o.batch = std::atoi(next("--batch"));
         else if (a == "--slots") o.batch = std::atoi(next("--slots"));   // the same as --batch
         else if (a == "--trim-stage-weights") { o.trim_stage_weights = true; o.trim_stage_flag = 1; }
@@ -5442,8 +5444,12 @@ int main(int argc, char** argv) {
     }
     // 6 GB laptop-aware VRAM profile (<= 6.5 GiB discrete GPU, or effective budget <= 6.0 GiB via --vram-reserve-mib):
     // reclaims MTP experts (~816 MiB) into mapped host Q4_0 RAM so hundreds of hot expert cache slots are unlocked in VRAM,
-    // keeps sensible defaults for KV/MTP window/lookup graphs, and enables cost-aware speculative depth (STRATA_SPEC_COST=1).
+    // auto-enables elastic 64K KV (--kv-grow, init=4096, step=4096, k8v4) when CUDA VMM is available (falling back cleanly
+    // to static 8K otherwise), sets tuned DFlash2 6G defaults (native head, draft-conf=0.50, spec=6), keeps suffix lookup
+    // windows enabled, and enables cost-aware speculative depth (STRATA_SPEC_COST=1).
     bool low_vram_6g = false;
+    bool auto_kv_grow_6g = false;
+    uint64_t low_vram_6g_eff_b = 0;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     if (!multi_gpu && o.vram_profile != "off") {
         const char* env_6g = std::getenv("STRATA_LOW_VRAM_6G");
@@ -5466,6 +5472,7 @@ int main(int argc, char** argv) {
                 if (o.vram_profile == "6g" || env_on) low_vram_6g = true;
             }
         }
+        low_vram_6g_eff_b = eff_vram_b;
         if (low_vram_6g) {
             auto set_if_unset = [](const char* k, const char* v) {
                 if (std::getenv(k) != nullptr) return;
@@ -5478,14 +5485,29 @@ int main(int argc, char** argv) {
             set_if_unset("STRATA_LOW_VRAM_6G", "1");
             set_if_unset("STRATA_SPEC_COST", "1");
             if (!o.kv_given) o.kv = "k8v4";
-            if (!o.max_context_given && o.max_context == 4096) o.max_context = 8192;
+            // Elastic 64K KV default under --vram-profile 6g (verified against vmm_available() right after
+            // cudaSetDevice(primary_device) below). Explicit --no-kv-grow, STRATA_KV_GROW=0, or explicit
+            // --max-context preserves user control; lack of VMM gracefully falls back to static 8192 + k8v4.
+            bool kv_remote = false;
+            for (const int r : o.expert_cache_remote) kv_remote = kv_remote || r > 0;
+            const char* kvg_env = std::getenv("STRATA_KV_GROW");
+            const bool kvg_user_off = (o.kv_grow_given && !o.kv_grow) || (kvg_env != nullptr && kvg_env[0] == '0');
+            const bool kvg_eligible = !multi_gpu && o.kv_resident <= 0 && !o.expert_profile.empty() &&
+                                      !o.resident_cpu_experts && o.expert_cache != 0 && !kv_remote &&
+                                      o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
+            if (!kvg_user_off && !o.max_context_given && kvg_eligible) {
+                o.kv_grow = true;
+                auto_kv_grow_6g = true;
+                if (o.max_context == 4096) o.max_context = 65536;
+            } else {
+                if (!o.max_context_given && o.max_context == 4096) o.max_context = 8192;
+            }
             if (!o.mtp_window_given && o.mtp_window > 4096) o.mtp_window = 4096;
-            if (!o.lookup_max_t_given && o.lookup_max_t < 0) o.lookup_max_t = 0;
-            std::fprintf(stderr, "strata generate: 6 GB VRAM profile active (effective %.2f GiB): MTP experts -> mapped host Q4_0 "
-                                 "(0 MiB VRAM), kv=%s, max_context=%lld, mtp_window=%lld, lookup_max_t=%d, SPEC_COST=1 "
-                                 "(--vram-profile off or STRATA_LOW_VRAM_6G=0 disables)\n",
-                         (double) eff_vram_b / 1073741824.0, o.kv.c_str(), (long long) o.max_context,
-                         (long long) o.mtp_window, o.lookup_max_t);
+            if (o.draft == "dflash2") {
+                if (o.mtp_draft_vocab.empty()) set_if_unset("STRATA_DF2_HEAD", "native");
+                if (!o.draft_conf_set) o.draft_conf = 0.50;
+                if (!o.spec_given) o.spec = 6;
+            }
         }
     }
 #endif
@@ -5546,7 +5568,7 @@ int main(int argc, char** argv) {
         const bool narrow = strata::kernels::kVerifyMaxT == strata::kernels::kVerifyNarrowT;
         strata::core::LookupDefaultIn ld;
         ld.env_off = env_off, ld.narrow_window = narrow, ld.serve = o.serve, ld.multi_gpu = multi_gpu;
-        ld.layer_split = !o.layer_split.empty(), ld.batch = o.batch > 1, ld.dflash2 = o.draft == "dflash2";
+        ld.layer_split = !o.layer_split.empty(), ld.batch = o.batch > 1, ld.dflash2 = (o.draft == "dflash2") && !low_vram_6g;
         ld.lookup_chain = o.lookup_chain > 0, ld.suffix_draft = o.suffix_draft > 0, ld.spec_at_least_2 = o.spec >= 2;
 #if defined(STRATA_GPU_METAL)
         ld.metal_build = true;   // (Metal's windows hold 8 rows and it has no 12-row window: "metal window: window size out of range")
@@ -5588,6 +5610,19 @@ int main(int argc, char** argv) {
     if (o.lookup_max_t > 0 && o.suffix_draft > 0 && o.spec >= 2) {
         if (o.mtp_max_t == 0) o.mtp_max_t = o.spec;
         o.spec = std::max(o.spec, std::min(o.lookup_max_t, strata::kernels::kVerifyLongT));
+    }
+    if (low_vram_6g) {
+        std::fprintf(stderr, "strata generate: 6 GB VRAM profile active (effective %.2f GiB): %s, kv=%s%s, "
+                             "max_context=%lld, mtp_window=%lld, spec=%d%s, lookup_max_t=%d, SPEC_COST=1 "
+                             "(--vram-profile off or STRATA_LOW_VRAM_6G=0 disables)\n",
+                     (double) low_vram_6g_eff_b / 1073741824.0,
+                     o.draft == "dflash2" ? "DFlash2 6G defaults (HEAD=native if no vocab, draft_conf=0.50)"
+                                          : "MTP experts -> mapped host Q4_0 (0 MiB VRAM)",
+                     o.kv.c_str(), o.kv_grow ? "+elastic(init=4096,step=4096)" : "",
+                     (long long) o.max_context, (long long) o.mtp_window,
+                     o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec,
+                     o.draft == "dflash2" ? (std::string(", draft_conf=") + std::to_string(o.draft_conf).substr(0, 4)).c_str() : "",
+                     o.lookup_max_t);
     }
     // --lookup-chain (opt-in): the MTP keeps its windows; a lookup chained after its drafts may lengthen one by up to K.
     // Sized from the cap actually in force: the suffix block above may already have raised --spec to --spec+2, so sizing
@@ -5991,6 +6026,15 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::fprintf(stderr, "strata generate: primary device from STRATA_PRIMARY_DEVICE: CUDA%d\n", primary_device);
+    }
+    if (auto_kv_grow_6g && !strata::core::vmm_available()) {
+        o.kv_grow = false;
+        if (!o.max_context_given) {
+            const int64_t fb_ctx = std::max<int64_t>(8192, (int64_t) o.tokens.size() + o.max_new);
+            if (o.max_context > fb_ctx) o.max_context = fb_ctx;
+        }
+        std::fprintf(stderr, "strata generate: 6 GB elastic K/V unavailable (VMM=0 on CUDA%d): falling back to static max_context=%lld + %s\n",
+                     primary_device, (long long) o.max_context, o.kv.c_str());
     }
     // ---- STRATA_EXPERT_NIBBLE=1 keeps the gate/up experts of IQ2_S / IQ3_XXS / IQ3_S layers as 4-bit codes in their VRAM
     // slots (strata/core/expert_nibble.hpp).  Unset or 0: nothing here runs, no table is set, and every slot size below is
@@ -8443,11 +8487,20 @@ int main(int argc, char** argv) {
                             strata::core::vmm_available() &&
                             // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
                             o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
-            if (asked && !on)
+            if (auto_kv_grow_6g && !on && !o.max_context_given) {
+                const int64_t fb_ctx = std::max<int64_t>(8192, (int64_t) o.tokens.size() + o.max_new);
+                if (o.max_context > fb_ctx) {
+                    std::fprintf(stderr, "strata generate: 6 GB elastic K/V unavailable (VMM=%d): falling back to static max_context=%lld + %s\n",
+                                 strata::core::vmm_available() ? 1 : 0, (long long) fb_ctx, o.kv.c_str());
+                    o.max_context = fb_ctx;
+                }
+            } else if (asked && !on) {
                 std::fprintf(stderr, "strata generate: --kv-grow is off (one GPU, a profile, the whole K/V in VRAM, "
                                      "every expert in RAM, no --batch, --vram-elastic or --peer-device)\n");
+            }
+            const int64_t default_init = strata::core::kv_grow_default_init_cells(low_vram_6g);
             const char* iv = std::getenv("STRATA_KV_GROW_INIT");
-            strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
+            strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : default_init);
             strata::core::ExpertCache::set_vmm(on);
         }
         if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
@@ -9022,7 +9075,7 @@ int main(int argc, char** argv) {
                     }
                     return true;
                 };
-                if (df2.load(o.draft_model, multi_gpu && last_st != nullptr && !df2_first ? last_st->dev : 0, err) && df2_matches_target(err)) {
+                if (df2.load(o.draft_model, multi_gpu && last_st != nullptr && !df2_first ? last_st->dev : primary_device, err) && df2_matches_target(err)) {
                     use_df2 = true;
                     // --draft-tap block-input reads the NEXT layer's input, so every pack tap needs a layer after it; the drafter allocated a landing row
                     // for each tap and the verifier must keep exactly those (core/tap_plan.hpp).  A pack whose last target layer is the model's last-but-one
@@ -9056,18 +9109,27 @@ int main(int argc, char** argv) {
                         const size_t card_bytes = dp.totalGlobalMem;
 #endif
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
-                        if (!o.draft_conf_set && strata::core::q4_opt_enabled() && !strata::qwen_defaults_026() &&
+                        if (!o.draft_conf_set && !low_vram_6g && strata::core::q4_opt_enabled() && !strata::qwen_defaults_026() &&
                             ((strata::sm120_series() && strata::core::dflash2_blackwell_w8(cc_major, cc_minor, card_bytes)) ||
                              (strata::cc_of(cc_major, cc_minor) == 86 && strata::sm86_series())) &&
                             strata::nv8211_card(false, dp.major, dp.minor, dp.name, dp.multiProcessorCount, (double) dp.totalGlobalMem, dp.integrated != 0)) {
                             o.draft_conf = 0.35;
                         }
 #endif
-                        const int cap = o.draft_cap > 0 ? o.draft_cap : strata::core::dflash2_auto_cap(uma, cc_major, cc_minor, card_bytes);
-                        if (cap > 0 && o.spec > cap) {
-                            std::fprintf(stderr, "strata generate: --draft dflash2: windows capped at %d tokens (%s; --draft-cap N changes it)\n", cap,
-                                         o.draft_cap > 0 ? "as asked" : "the width measured best on this card");
-                            o.spec = cap;
+                        const int cap = o.draft_cap > 0 ? o.draft_cap
+                                      : (low_vram_6g && !o.spec_given ? 6 : strata::core::dflash2_auto_cap(uma, cc_major, cc_minor, card_bytes));
+                        if (cap > 0) {
+                            if (o.lookup_max_t > 0 && o.suffix_draft > 0 && o.mtp_max_t > 0) {
+                                if (o.mtp_max_t > cap) {
+                                    std::fprintf(stderr, "strata generate: --draft dflash2: draft windows capped at %d tokens (%s; --draft-cap N changes it; lookup windows stay up to %d)\n",
+                                                 cap, o.draft_cap > 0 ? "as asked" : "the width measured best on this card", o.spec);
+                                    o.mtp_max_t = cap;
+                                }
+                            } else if (o.spec > cap) {
+                                std::fprintf(stderr, "strata generate: --draft dflash2: windows capped at %d tokens (%s; --draft-cap N changes it)\n", cap,
+                                             o.draft_cap > 0 ? "as asked" : "the width measured best on this card");
+                                o.spec = cap;
+                            }
                         }
 #if !defined(STRATA_USE_HIP)
                         if (o.draft_cap == 0 && strata::core::dflash2_small_nvidia(true, dp.totalGlobalMem))
@@ -9158,6 +9220,7 @@ int main(int argc, char** argv) {
     const int64_t n_vocab = wo->ne1;
     strata::core::NativeHead native_head;
     if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
+        if (o.prefill_head_alias) native_head.set_alias_mode(true);
         const auto head_t0 = std::chrono::steady_clock::now();
         if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device)) {
             std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str());
@@ -9187,16 +9250,24 @@ int main(int argc, char** argv) {
 #endif
     };
     auto df2_head_bytes = [&]() -> int64_t {
-        if (df2_expect_share) return 0;   // (its logits are in the 48 MiB the callers add)
-        if (strata::core::Dflash2Drafter::head_native()) return (int64_t) 7 * n_vocab * (int64_t) sizeof(float);   // STRATA_DF2_HEAD=native: no pruned copy, the logits of every row
-        if (!df2_solo) return (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab);
-        int64_t bytes = (int64_t) std::min(o.spec, (int) strata::kernels::kVerifyNarrowT) * n_vocab * (int64_t) sizeof(float);
+        constexpr int64_t kDf2Drafts = 7;
+        if (strata::core::Dflash2Drafter::head_native()) return kDf2Drafts * n_vocab * (int64_t) sizeof(float);   // STRATA_DF2_HEAD=native: no pruned copy, only the 7xV logits (~6.6 MiB)
+        int64_t n_dvocab = 0;
+        int64_t vfile_bytes = 0;
         if (FILE* f = std::fopen(df2_vocab_path().c_str(), "rb")) {
             std::fseek(f, 0, SEEK_END);
             const long size = std::ftell(f);
             std::fclose(f);
-            if (size >= 4 && size % 4 == 0) bytes += (int64_t) (size / 4) * (int64_t) native_head.row_bytes() + (int64_t) size;
+            if (size >= 4 && size % 4 == 0) {
+                n_dvocab = (int64_t) (size / 4);
+                vfile_bytes = (int64_t) size;
+            }
         }
+        const int64_t logit_rows = n_dvocab > 0 ? n_dvocab : n_vocab;
+        if (df2_expect_share) return kDf2Drafts * logit_rows * (int64_t) sizeof(float);   // shared pruned head: only DFlash2's own logits buffer
+        if (!df2_solo) return (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab);
+        int64_t bytes = kDf2Drafts * logit_rows * (int64_t) sizeof(float);
+        if (n_dvocab > 0) bytes += n_dvocab * (int64_t) native_head.row_bytes() + vfile_bytes;
         return bytes;
     };
     float* d_logits = nullptr;
@@ -9205,15 +9276,26 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: the logits buffer failed%s\n", vram_free_note().c_str());
         return 1;
     }
+    const int64_t head_alias_min_tokens = [] {
+        const char* v = std::getenv("STRATA_HEAD_ALIAS_MIN_TOKENS");
+        return v != nullptr && v[0] != '\0' && std::atoll(v) >= 0 ? std::atoll(v) : (int64_t) 512;
+    }();
     bool prefill_head_alias_bound = false;
     bool prefill_head_alias_df2_bound = false;
     const void* prefill_head_alias_at = nullptr;   // where the head came back the first time (or after the last move, #5188)
     const void* prefill_head_alias_scratch = nullptr;   // and its scratch
     if (o.prefill_head_alias) {
+        const bool df2_native_vmm_ok =
+#if defined(STRATA_HAVE_DFLASH2)
+            use_df2 && strata::core::Dflash2Drafter::head_native() && native_head.fixed_va();
+#else
+            false;
+#endif
         const bool df2_alias_ok =
 #if defined(STRATA_HAVE_DFLASH2)
-            use_df2 && !strata::core::Dflash2Drafter::head_native() &&
-            !df2_vocab_path().empty() && std::filesystem::exists(df2_vocab_path());
+            use_df2 && (df2_native_vmm_ok ||
+                        (!strata::core::Dflash2Drafter::head_native() &&
+                         !df2_vocab_path().empty() && std::filesystem::exists(df2_vocab_path())));
 #else
             false;
 #endif
@@ -9221,37 +9303,26 @@ int main(int argc, char** argv) {
                         : multi_gpu || !stages.empty() ? "it supports one GPU only"
                         : o.batch > 0 ? "it does not support --batch"
                         : o.pipeline_windows > 0 ? "it does not support --pipeline-windows"
-                        : o.short_read > 0 ? "it needs --short-read 0"
                         : o.expert_cache != 1 && o.expert_cache >= 0 ? "it needs --expert-cache 1 or auto"
-                        : (o.mtp.empty() && !df2_alias_ok) ? "it needs --mtp or --draft dflash2 with an existing --mtp-draft-vocab (not STRATA_DF2_HEAD=native)"
+                        : (o.mtp.empty() && !df2_alias_ok) ? "it needs --mtp or --draft dflash2 (with --mtp-draft-vocab, or STRATA_DF2_HEAD=native with VMM)"
                         : !native_head.loaded() ? "it needs the native output head"
                         : nullptr;
         if (why != nullptr) {
             std::fprintf(stderr, "strata generate: --prefill-head-alias is unavailable: %s\n", why);
             return 2;
         }
-        if (!o.mtp.empty() && !mtp.bind(wt, &native_head, nullptr, err)) {
-            std::fprintf(stderr, "strata generate: --prefill-head-alias: %s\n", err.c_str());
-            return 1;
-        }
-#if defined(STRATA_HAVE_DFLASH2)
-        if (df2_alias_ok) {
-            df2_offer_head();
-            if (!df2.bind(wt, &native_head, df2_vocab_path(), err, -1)) {
-                std::fprintf(stderr, "strata generate: --prefill-head-alias (dflash2): %s\n", err.c_str());
-                return 1;
-            }
-            if (df2.n_draft_vocab() <= 0 || df2.n_draft_vocab() >= g.n_vocab) {
-                std::fprintf(stderr, "strata generate: --prefill-head-alias (dflash2): requires an owned pruned draft head\n");
-                return 1;
-            }
-            prefill_head_alias_df2_bound = true;
-        }
-#endif
-        native_head.unload();
-        prefill_head_alias_bound = true;
-        std::fprintf(stderr, "strata generate: --prefill-head-alias: the %llu-byte output head is prompt workspace\n",
-                     (unsigned long long) native_head.weight_bytes());
+        // Keep native_head resident across auto-cache sizing, ver.init, and drafter bind:
+        // 1. Auto-cache NEVER inflates expert_cache slots into the head's 398 MiB (so restoring before decode NEVER
+        //    drops free VRAM below the WDDM reserve!).
+        // 2. The aliased 398 MiB is unlocked exclusively for long-prompt workspace (>= head_alias_min_tokens fresh tokens),
+        //    restoring via ~15 ms PCIe H2D DMA from host RAM shadow into the same fixed VMM VA (zero graph drops!).
+        prefill_head_alias_at = native_head.weights();
+        prefill_head_alias_scratch = native_head.scratch();
+        std::fprintf(stderr, "strata generate: --prefill-head-alias: the %llu-byte output head is aliased for long prompts "
+                             "(>= %lld fresh tokens; %s; short-read=%lld preserved)\n",
+                     (unsigned long long) native_head.weight_bytes(), (long long) head_alias_min_tokens,
+                     native_head.fixed_va() ? "fixed-VA VMM + host RAM shadow" : "host RAM shadow",
+                     (long long) o.short_read);
     }
     // Create the additional contexts after MTP has secured CUDA0 memory, but
     // before the host arena maps its expert pages into their address spaces.
@@ -10033,7 +10104,13 @@ int main(int argc, char** argv) {
             for (const auto& d : slot_mtp)
                 mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
+        if (use_df2 && native_head.loaded()) {
+            // Exact post-cache DFlash2 reservation: draft head + logits (df2_head_bytes) + exact prompt tap staging
+            // (2048 * n_taps * n_embd * 4 = 80 MiB on q4_lite, 100 MiB on Flash-Next). Avoids the old +48 MiB phantom
+            // buffer and hardcoded 112 MiB tap staging that double-priced with late_mib and starved ~40+ expert slots.
+            const int64_t df2_tap_bytes = o.serve ? ((int64_t) 2048 * (int64_t) df2.n_taps() * g.n_embd * (int64_t) sizeof(float)) : 0;
+            mtp_bind += df2_head_bytes() + df2_tap_bytes;
+        }
 #endif
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t max_blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)
@@ -12425,35 +12502,41 @@ int main(int argc, char** argv) {
         bool on = false;                  // the pools are elastic: every request's cells are mapped before it runs
         bool from_cache = false;          // ... and the expert cache gives them its slots (else new VRAM only)
         int64_t top = 0, lo = 0;          // slots [lo, top) hold no expert; their whole chunks may be with the K/V
+        int64_t init_top = 0;             // startup prompt-loan boundary (restored on kvg_trim)
+        int64_t max_top = 0;              // upper bound kvg.top may expand to under 6 GB cap before ever touching new VRAM
         int64_t floor = 128;              // the cache keeps at least these slots
         int64_t step = 8192;              // the K/V grows in whole steps of cells
         int64_t cells = 0;                // what every K/V pool holds now
         std::vector<strata::core::VmmChunk> spare;   // out of the cache, not (yet) in the K/V
+        std::function<void(int64_t)> on_top_change;  // notifies prompt loan boundary when kvg.top moves
         int64_t grows = 0, trims = 0, fresh = 0, evicted = 0, refilled = 0;
     } kvg;
     // Pools made elastic at session init map only their first cells, so they grow whenever the session is elastic: a
     // cache that cannot give slots (no VMM range, residency table or expert source, or a top at or under the floor)
     // only means the K/V grows from new VRAM (kv_grow_rules.hpp).  Before, such a start left the pools at their first
     // cells and a longer prompt wrote past them (an illegal memory access).
-    auto kvg_start = [&](int64_t top) {
+    auto kvg_start = [&](int64_t top, int64_t max_top_slots = -1) {
+        kvg.floor = strata::core::kv_grow_default_floor_slots(low_vram_6g, xcache.slots());
+        if (const char* v = std::getenv("STRATA_KV_GROW_FLOOR"); v != nullptr && std::atoll(v) > 0) kvg.floor = std::atoll(v);
+        kvg.step = strata::core::kv_grow_default_step_cells(low_vram_6g);
+        if (const char* v = std::getenv("STRATA_KV_GROW_STEP"); v != nullptr && std::atoll(v) > 0) kvg.step = std::atoll(v);
         const strata::core::KvGrowStart s = strata::core::kv_grow_start(
             strata::core::qsa_kv_elastic(), xcache.vmm_range() != nullptr, d_res != nullptr && !host_res.empty(),
             srcp != nullptr, top, kvg.floor);
         kvg.on = s.on;
         kvg.from_cache = s.from_cache;
         if (!kvg.on) return;
-        kvg.top = kvg.lo = top;
+        kvg.top = kvg.lo = kvg.init_top = top;
+        kvg.max_top = (max_top_slots >= top && max_top_slots <= xcache.slots()) ? max_top_slots : top;
         kvg.cells = strata::core::qsa_kv_elastic_cells();
-        if (const char* v = std::getenv("STRATA_KV_GROW_STEP"); v != nullptr && std::atoll(v) > 0) kvg.step = std::atoll(v);
         if (!kvg.from_cache) return;
-        // tests: the cache keeps this many slots (its size: the K/V grows into new VRAM only)
-        if (const char* v = std::getenv("STRATA_KV_GROW_FLOOR"); v != nullptr && std::atoll(v) > 0) kvg.floor = std::atoll(v);
-        std::fprintf(stderr, "strata generate: elastic K/V: %lld of %lld cells in VRAM (%.2f of %.2f GiB); the expert "
-                             "cache (%lld slots) gives the K/V room below slot %lld as the context grows\n",
+        std::fprintf(stderr, "strata generate: elastic K/V: %lld of %lld cells in VRAM (%.2f of %.2f GiB, step %lld); the expert "
+                             "cache (%lld slots, floor %lld) gives the K/V room below slot %lld%s as the context grows\n",
                      (long long) kvg.cells, (long long) o.max_context,
                      (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
-                     (double) strata::core::qsa_kv_elastic_full_bytes() / 1073741824.0, (long long) xcache.slots(),
-                     (long long) top);
+                     (double) strata::core::qsa_kv_elastic_full_bytes() / 1073741824.0, (long long) kvg.step,
+                     (long long) xcache.slots(), (long long) kvg.floor, (long long) top,
+                     kvg.max_top > top ? (" (expandable to " + std::to_string(kvg.max_top) + ")").c_str() : "");
     };
     // Room for `cells` cells (rounded up to a step).  `quiesce` must leave nothing running on the device and land
     // the adaptive tier's swaps (a swap in flight could still be writing a slot given up here).
@@ -12517,12 +12600,38 @@ int main(int argc, char** argv) {
                             cold.pop_back();
                             host_res[(size_t) oi] = vs;
                             host_res[(size_t) vi] = strata::core::kNotResident;
+                            owner[(size_t) vs] = oi;
                             ++moved;
                         }
                     }
                     if (vi < 0) host_res[(size_t) oi] = strata::core::kNotResident;
+                    owner[(size_t) kvg.lo] = -1;
                     ++kvg.evicted;
                 }
+            }
+            // If [kvg.floor, kvg.top) hit the floor and more chunks are needed (e.g. 48K-64K on a 6 GB card), shrink
+            // the prompt-loan region by advancing kvg.top up to kvg.max_top so 64K KV ALWAYS trades cache slots instead
+            // of allocating net-new VRAM past the 6 GB budget!
+            const int64_t top0 = kvg.top;
+            while ((int64_t) kvg.spare.size() + freeable() < need && kvg.top < kvg.max_top) {
+                if (owner.empty()) {
+                    owner.assign((size_t) xcache.slots(), -1);
+                    for (size_t i = 0; i < host_res.size(); ++i)
+                        if (host_res[i] >= 0 && host_res[i] < xcache.slots()) owner[(size_t) host_res[i]] = (int32_t) i;
+                }
+                const int64_t s_ev = kvg.top++;
+                ++gave;
+                if (const int32_t oi = owner[(size_t) s_ev]; oi >= 0) {
+                    host_res[(size_t) oi] = strata::core::kNotResident;
+                    owner[(size_t) s_ev] = -1;
+                    ++kvg.evicted;
+                }
+            }
+            if (kvg.top != top0 && kvg.on_top_change) kvg.on_top_change(kvg.top);
+            // Invariant: no resident entry may point into [kvg.lo, kvg.top) once those VMM chunks are unmapped.
+            if (gave > 0) {
+                for (int32_t& slot : host_res)
+                    if (slot >= kvg.lo && slot < kvg.top) slot = strata::core::kNotResident;
             }
             // a device-to-device cudaMemcpy does not wait for the copy: the moves still read the slots given up, and a
             // chunk unmapped under a copy faults it (the error then sticks to whatever runs next)
@@ -12584,17 +12693,39 @@ int main(int argc, char** argv) {
         kvg.cells = strata::core::qsa_kv_elastic_cells();
         strata::core::VmmRange& r = *xcache.vmm_range();
         const uint64_t G = strata::core::vmm_granularity();
+        const int64_t c0 = (int64_t) (xcache.slot_offset(kvg.lo) / G);
         const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
-        {   // one run from the lowest unmapped chunk, as long as the chunks handed back last (one access call)
-            const int64_t c0 = (int64_t) (xcache.slot_offset(kvg.lo) / G);
+        auto take_spare = [&]() -> strata::core::VmmChunk {
+            if (kvg.spare.empty()) return 0;
+            const strata::core::VmmChunk h = kvg.spare.back();
+            kvg.spare.pop_back();
+            return h;
+        };
+        const int64_t top0 = kvg.top;
+        // If kvg.top had expanded past kvg.init_top (48K-64K on 6G), restore chunks at the top first so the full
+        // prompt-loan region returns immediately for subsequent requests.
+        if (kvg.top > kvg.init_top && !kvg.spare.empty()) {
+            const int64_t c_init = (int64_t) (xcache.slot_offset(kvg.init_top) / G);
+            int64_t cbeg = c1, need = (int64_t) kvg.spare.size();
+            while (cbeg > c_init && need > 0) need -= r.mapped(--cbeg) ? 0 : 1;
+            if (cbeg < c1 && !r.map_range(cbeg, c1, take_spare))
+                std::fprintf(stderr, "strata: the expert cache could not take its upper VRAM back from the K/V\n");
+            while (kvg.top > kvg.init_top) {
+                const int64_t s = kvg.top - 1;
+                const int64_t a = (int64_t) (xcache.slot_offset(s) / G);
+                const int64_t b = (int64_t) ((xcache.slot_offset(s + 1) + G - 1) / G);
+                bool all = true;
+                for (int64_t c = a; c < b && all; ++c) all = r.mapped(c);
+                if (!all) break;
+                --kvg.top;
+            }
+            if (kvg.top != top0 && kvg.on_top_change) kvg.on_top_change(kvg.top);
+        }
+        const int64_t c1_now = (int64_t) (xcache.slot_offset(kvg.top) / G);
+        if (!kvg.spare.empty() && c0 < c1_now) {   // one run from the lowest unmapped chunk, as long as the chunks handed back last (one access call)
             int64_t cend = c0, need = (int64_t) kvg.spare.size();
-            while (cend < c1 && need > 0) need -= r.mapped(cend++) ? 0 : 1;
-            if (!r.map_range(c0, cend, [&]() -> strata::core::VmmChunk {
-                    if (kvg.spare.empty()) return 0;
-                    const strata::core::VmmChunk h = kvg.spare.back();
-                    kvg.spare.pop_back();
-                    return h;
-                }))
+            while (cend < c1_now && need > 0) need -= r.mapped(cend++) ? 0 : 1;
+            if (!r.map_range(c0, cend, take_spare))
                 std::fprintf(stderr, "strata: the expert cache could not take its VRAM back from the K/V\n");
         }
         const int64_t lo0 = kvg.lo;
@@ -12610,22 +12741,26 @@ int main(int argc, char** argv) {
         const auto& lay = strata::kernels::cpu::expert_layout();
         std::vector<std::pair<size_t, int32_t>> filled;   // (residency index, slot), resident once the copies landed
         size_t pi = 0;
-        for (int64_t s = lo0; s < kvg.lo; ++s) {
-            const uint64_t room = xcache.slot_offset(s + 1) - xcache.slot_offset(s);
-            for (; pi < profile.size(); ++pi) {
-                const int32_t l = profile[pi].first, e = profile[pi].second;
-                const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
-                if (host_res[i] >= 0 || lay.blob_bytes(l) > room) continue;
-                const uint8_t* b = srcp->blob_stable(l, e);
-                if (b == nullptr) continue;
-                nib::guard_raw(l, "the elastic K/V's refill (kvg_trim)");
-                cudaMemcpyAsync(xcache.device_slot((int32_t) s), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice,
-                                nullptr);
-                filled.emplace_back(i, (int32_t) s);
-                ++pi;
-                break;
+        auto refill_range = [&](int64_t a_slot, int64_t b_slot) {
+            for (int64_t s = a_slot; s < b_slot; ++s) {
+                const uint64_t room = xcache.slot_offset(s + 1) - xcache.slot_offset(s);
+                for (; pi < profile.size(); ++pi) {
+                    const int32_t l = profile[pi].first, e = profile[pi].second;
+                    const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
+                    if (host_res[i] >= 0 || lay.blob_bytes(l) > room) continue;
+                    const uint8_t* b = srcp->blob_stable(l, e);
+                    if (b == nullptr) continue;
+                    nib::guard_raw(l, "the elastic K/V's refill (kvg_trim)");
+                    cudaMemcpyAsync(xcache.device_slot((int32_t) s), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice,
+                                    nullptr);
+                    filled.emplace_back(i, (int32_t) s);
+                    ++pi;
+                    break;
+                }
             }
-        }
+        };
+        refill_range(lo0, kvg.lo);
+        refill_range(kvg.top, top0);
         if (cudaDeviceSynchronize() != cudaSuccess) {
             std::fprintf(stderr, "strata: refilling the expert cache failed: %s\n", cudaGetErrorString(cudaGetLastError()));
             return false;
@@ -12636,9 +12771,14 @@ int main(int argc, char** argv) {
         if (res_put(d_res) != cudaSuccess) return false;
         for (const strata::core::VmmChunk h : kvg.spare) strata::core::vmm_chunk_free(h);   // new ones, if any
         kvg.spare.clear();
+        const int64_t restored_slots = (kvg.lo - lo0) + (top0 - kvg.top);
+        if (kvg.lo == kvg.top && kvg.top != kvg.init_top) {
+            kvg.lo = kvg.top = kvg.init_top;
+            if (kvg.on_top_change) kvg.on_top_change(kvg.top);
+        }
         ++kvg.trims;
         std::fprintf(stderr, "strata: K/V trimmed to %lld cells; %lld slots back to the expert cache, refilled from "
-                             "the profile\n", (long long) kvg.cells, (long long) (kvg.lo - lo0));
+                             "the profile\n", (long long) kvg.cells, (long long) restored_slots);
         return true;
     };
     // ---- the resident RAM mode (--resident-experts / --resident-cpu-experts): the experts the GPU cache does not
@@ -13712,26 +13852,66 @@ int main(int argc, char** argv) {
         // pf_parts is empty when there is no VRAM expert tier (no --expert-profile, or no VRAM left for it): the alias has
         // nothing to borrow then, and the verifier below stops the start with its own "--expert-profile" error.  It read
         // pf_parts[0] before and ended in a SIGSEGV instead (found on p2003 with #5188's gate).
-        if (o.prefill_head_alias && !pf_parts.empty()) {
-            for (PfPart& p : pf_parts) {
-                p.first = p.cache->slots() > 1 ? 1 : -1;
-                p.first_now = p.first;
+        auto alias_head_spill_cap = [&]() -> uint64_t {
+            const uint64_t hb = native_head.weight_bytes();
+            constexpr uint64_t kMargin = 64ull << 20;   // keep 64 MiB safety margin inside freed head VRAM for 2 MiB rounding
+            return hb > kMargin ? hb - kMargin : 0ull;
+        };
+        auto alias_pick_layout = [&](int64_t min_first, int64_t max_chunk, int64_t& out_chunk, int32_t& out_first) -> bool {
+            if (pf_parts.empty()) return false;
+            const PfPart& p0 = pf_parts[0];
+            const int64_t total_slots = p0.cache->slots();
+            const int64_t clamped_min = std::clamp<int64_t>(min_first, 0, total_slots);
+            const uint64_t avail_borrow = clamped_min < total_slots ? part_bytes(p0, (int32_t) clamped_min) : 0ull;
+            const uint64_t spill_cap = alias_head_spill_cap();
+            static constexpr int64_t kCands[] = {2048, 1536, 1024, 512, 256};
+            for (const int64_t c : kCands) {
+                if (c > max_chunk) continue;
+                const uint64_t need = strata::prefill::Prefill::bytes_needed(g, ss, c, srcp != nullptr);
+                if (need > avail_borrow + spill_cap) continue;
+                const uint64_t need_borrow = need > spill_cap ? (need - spill_cap) : 0ull;
+                const int64_t want_slots = need_borrow > 0 ? cache_slots_for(*p0.cache, need_borrow) : 0;
+                const int64_t first = want_slots > 0
+                    ? std::max<int64_t>(clamped_min, total_slots - want_slots)
+                    : total_slots;
+                out_chunk = c;
+                out_first = first < total_slots ? (int32_t) first : -1;
+                return true;
             }
+            out_chunk = 512;
+            out_first = clamped_min < total_slots ? (int32_t) clamped_min : -1;
+            return false;
+        };
+        int64_t alias_min_first = 1;
+        if (o.prefill_head_alias && !pf_parts.empty()) {
+            const int64_t total_slots = pf_parts[0].cache->slots();
+            int64_t kv_floor = strata::core::kv_grow_default_floor_slots(low_vram_6g, total_slots);
+            if (const char* v = std::getenv("STRATA_KV_GROW_FLOOR"); v != nullptr && std::atoll(v) > 0) kv_floor = std::atoll(v);
+            if (strata::core::qsa_kv_elastic()) {
+                // Protect kvg.from_cache (top > floor): keep an evictable band below lend_first so elastic 64K KV
+                // ALWAYS trades slots from ExpertCache rather than allocating net-new VRAM past 6 GB!
+                const int64_t reserve_kv = std::min<int64_t>(128, std::max<int64_t>(1, total_slots / 4));
+                alias_min_first = strata::core::kv_grow_protected_top(total_slots, total_slots, kv_floor, reserve_kv);
+            } else {
+                alias_min_first = total_slots > 1 ? 1 : 0;
+            }
+            int64_t alias_chunk = 2048;
+            int32_t alias_first = -1;
+            alias_pick_layout(alias_min_first, 2048, alias_chunk, alias_first);
+            for (PfPart& p : pf_parts) {
+                p.first = alias_first;
+                p.first_now = alias_first;
+            }
+            o.prefill_chunk = alias_chunk;
             lend_first = pf_parts[0].first;
             borrow = lend_first >= 0 ? xcache.device_slot(lend_first) : nullptr;
             borrow_bytes = lend_first >= 0 ? part_bytes(pf_parts[0], lend_first) : 0;
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
-            static constexpr int64_t candidates[] = {2048, 1536, 1024, 512};
-            for (const int64_t candidate : candidates)
-                if (strata::prefill::Prefill::bytes_needed(g, ss, candidate) + (512ull << 20) <=
-                    free_b + borrow_bytes) {
-                    o.prefill_chunk = candidate;
-                    break;
-                }
-            std::fprintf(stderr, "strata serve: prompt chunk head alias: %lld tokens with %lld MiB borrowed and "
-                                 "%lld MiB free\n",
-                         (long long) o.prefill_chunk, (long long) (borrow_bytes >> 20), (long long) (free_b >> 20));
+            std::fprintf(stderr, "strata serve: prompt chunk head alias: %lld tokens with %lld MiB borrowed (first slot %d of %lld) "
+                                 "and %lld MiB head spill cap (%lld MiB free with head resident)\n",
+                         (long long) o.prefill_chunk, (long long) (borrow_bytes >> 20), (int) lend_first,
+                         (long long) total_slots, (long long) (alias_head_spill_cap() >> 20), (long long) (free_b >> 20));
         }
 #if defined(STRATA_GPU_METAL)
         // Metal: the prompt path's buffers are the Metal window's own (a region of its expert arena, metal/src/engine/window.cpp) - there is
@@ -13989,7 +14169,7 @@ int main(int argc, char** argv) {
             // STRATA_PF_OWN_CHECK=1 (tester) restores the arithmetic check on this card.
             static const bool own_check_restored = [] { const char* v = std::getenv("STRATA_PF_OWN_CHECK"); return v != nullptr && v[0] == '1'; }();
             const bool keep_chunk_uma = o.prefill_own_keep_chunk && !own_check_restored;
-            if (!own_fits(o.prefill_chunk, dev, need, fb)) {
+            if (!o.prefill_head_alias && !own_fits(o.prefill_chunk, dev, need, fb)) {
               if (keep_chunk_uma) {
                 std::fprintf(stderr, "strata serve: a %lld-token chunk's prompt buffers need %lld MiB, %lld MiB are reported free: kept (this GPU's memory is the "
                                      "unified pool; STRATA_PF_OWN_CHECK=1 steps the chunk down by that figure)\n",
@@ -14011,6 +14191,12 @@ int main(int argc, char** argv) {
             }
         }
         mem_mark("before the prompt path init");
+        if (o.prefill_head_alias && native_head.loaded()) {
+            if (!native_head.release_vram(err)) {
+                std::fprintf(stderr, "strata serve: --prefill-head-alias startup release failed: %s\n", err.c_str());
+                return 1;
+            }
+        }
         for (;;) {
             const int r = init_prompt_paths();
             if (r == 0) break;
@@ -14029,7 +14215,16 @@ int main(int argc, char** argv) {
                 sp.reset();
                 (void) cudaGetLastError();
                 o.prefill_chunk = next;
-                if (any_loan) {                  // smaller loans for the smaller chunk
+                if (o.prefill_head_alias && !pf_parts.empty()) {
+                    int64_t alias_c = next;
+                    int32_t alias_f = -1;
+                    alias_pick_layout(alias_min_first, next, alias_c, alias_f);
+                    o.prefill_chunk = alias_c;
+                    for (PfPart& p : pf_parts) { p.first = alias_f; p.first_now = alias_f; }
+                    lend_first = pf_parts[0].first;
+                    borrow = lend_first >= 0 ? xcache.device_slot(lend_first) : nullptr;
+                    borrow_bytes = lend_first >= 0 ? part_bytes(pf_parts[0], lend_first) : 0;
+                } else if (any_loan) {                  // smaller loans for the smaller chunk
                     for (PfPart& p : pf_parts)
                         if (p.first >= 0) {
                             p.first = (int32_t) (p.cache->slots() - part_slots(p, next));
@@ -14080,6 +14275,22 @@ int main(int argc, char** argv) {
             }
         };
         arm_prompt_helpers();
+        // With --prefill-head-alias, startup verified that o.prefill_chunk fits in the aliased head VRAM; now release
+        // the temporary prompt workspace and restore native_head (~15 ms PCIe DMA into its fixed VMM VA) so ver.init,
+        // mtp.bind, df2.bind, and short follow-ups run with native_head resident and free VRAM >= WDDM reserve!
+        bool alias_sp_active = !o.prefill_head_alias;
+        bool alias_sp_borrowed_only = false;
+        const int64_t alias_startup_chunk = o.prefill_chunk;
+        if (o.prefill_head_alias) {
+            sp.reset();
+            alias_sp_active = false;
+            if (!native_head.restore_vram(err)) {
+                std::fprintf(stderr, "strata serve: --prefill-head-alias startup restore failed: %s\n", err.c_str());
+                return 1;
+            }
+            prefill_head_alias_at = native_head.weights();
+            prefill_head_alias_scratch = native_head.scratch();
+        }
         mem_mark("the head and the prompt path");
         // #340: STRATA_SPLIT_SMALL_OWN=S (tokens): on a layer split, every stage that borrows keeps the slots for an
         // S-token chunk's buffers for the whole session (0.1.29's own buffers, carved from the tail of its cache):
@@ -14118,7 +14329,26 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        kvg_start(borrow != nullptr ? (int64_t) lend_first : xcache.slots());
+        {
+            const int64_t kv_top0 = (borrow != nullptr && lend_first >= 0) ? (int64_t) lend_first : xcache.slots();
+            int64_t kv_max_top = kv_top0;
+            if ((low_vram_6g || o.prefill_head_alias) && !pf_parts.empty() && xcache.slots() > 0) {
+                // Keep enough trailing slots for at least a 256-token prompt chunk (with head-alias, the 334 MiB spill
+                // cap already covers most/all of a 256-512 chunk, so kvg may expand nearly to the top at 64K!).
+                const uint64_t min_need = strata::prefill::Prefill::bytes_needed(g, ss, 256, srcp != nullptr);
+                const uint64_t spill_c = o.prefill_head_alias ? alias_head_spill_cap() : 0ull;
+                const uint64_t min_borrow = min_need > spill_c ? (min_need - spill_c) : 0ull;
+                const int64_t min_loan_slots = min_borrow > 0 ? cache_slots_for(xcache, min_borrow) : 0;
+                kv_max_top = std::max<int64_t>(kv_top0, std::max<int64_t>(0, xcache.slots() - min_loan_slots));
+            }
+            kvg.on_top_change = [&](int64_t new_top) {
+                if (!pf_parts.empty() && pf_parts[0].first >= 0) {
+                    pf_parts[0].first = new_top < xcache.slots() ? (int32_t) new_top : -1;
+                    if (pf_parts[0].lent.empty()) pf_parts[0].first_now = pf_parts[0].first;
+                }
+            };
+            kvg_start(kv_top0, kv_max_top);
+        }
         // the penalty-history buffer: one row per verify-window row (`penalty_rows`), each the last
         // `penalty_last_n` tokens that row's pick follows, -1 padded in front.  Allocated once at the cap for
         // the widest window; a request without penalties gets a null buffer and takes the byte-for-byte
@@ -14569,7 +14799,7 @@ int main(int argc, char** argv) {
             // where the drafter's weights come from: the last stage's card by default (its head rows and embedding path), as the MTP's
             const bool df2_on_last = multi_gpu && last_st != nullptr && !df2_first;
             const bool df2_chain = n_stages > 1;   // the taps come from several verifiers (gather_taps lands them on the drafter's card)
-            if (df2.device() != 0 && strata::core::native_embed() != nullptr && strata::core::native_embed()->in_vram()) why_not = "the embedding table sits in CUDA0's VRAM (STRATA_EMBED_VRAM), out of reach of the drafter's card";
+            if (df2.device() != primary_device && strata::core::native_embed() != nullptr && strata::core::native_embed()->in_vram()) why_not = "the embedding table sits in CUDA0's VRAM (STRATA_EMBED_VRAM), out of reach of the drafter's card";
             else if (!(df2_chain ? ver.tapping_chain() : ver.tapping())) why_not = "the verifier keeps no taps here";
             else if ((!prefill_head_alias_df2_bound && !df2.bind(df2_on_last ? last_st->wt : wt, multi_gpu ? &last_st->head : &native_head, df2_vocab_path(), why_not, df2_first ? last_st->dev : -1)) ||
                      !df2.prepare(df2_chain ? df2.landing() : ver.tap_dev(), why_not) ||
@@ -16433,7 +16663,7 @@ int main(int argc, char** argv) {
                     GpuStage* gs = stages[(size_t) stn - 1].get();
                     return {&gs->cache, gs->adapt_stream, gs->dev};
                 }
-                return {&xcache, adapt_stream, -1};
+                return {&xcache, adapt_stream, primary_device};
             };
             if (!resident_stage_swaps(src, host_res, g.n_expert, swaps, home_of)) return false;
             adapt_nswaps += (int64_t) swaps.size();   // (read after the thread's join)
@@ -16637,7 +16867,7 @@ int main(int argc, char** argv) {
         const bool a_self = o.adapt_async_self && !o.adapt_async && a_arena && !drive.d.usage.empty();
         if ((o.adapt_async || a_self) && !drive.d.usage.empty() &&
             ((src.complement_ready() && src.exchange_capacity() >= 2 * a_cap) || a_arena)) {
-            ahomes.push_back({&xcache, adapt_stream, adapt_ev, 0, false});
+            ahomes.push_back({&xcache, adapt_stream, adapt_ev, primary_device, false});
             for (auto& st : stages) ahomes.push_back({&st->cache, st->adapt_stream, st->adapt_ev, st->dev, false});
             if (o.adapt_async) {
                 ajob = std::make_unique<JobThread>();
@@ -20640,8 +20870,18 @@ int main(int argc, char** argv) {
             // first window.  A room left open by an earlier request (a cancelled prompt) is closed first.
             bool mtp_room_open = mtp_room_slots > 0 && room_path != nullptr && !mtp.experts_resident();
             auto head_restore = [&]() -> int {
-                if (!o.prefill_head_alias || native_head.loaded()) return 0;
+                if (!o.prefill_head_alias) return 0;
+                if (native_head.loaded()) {
+                    if (alias_sp_active && alias_sp_borrowed_only) {
+                        sp.reset();
+                        alias_sp_active = false;
+                        alias_sp_borrowed_only = false;
+                    }
+                    return 0;
+                }
                 sp.reset();
+                alias_sp_active = false;
+                alias_sp_borrowed_only = false;
                 const auto head_t0 = Clock::now();
                 // STRATA_HEAD_ALIAS_TEST_MOVE=1 (tests only): a spacer as large as the head is held while it loads, so it lands at
                 // another address than last time (#5188's case on a large card)
@@ -20651,7 +20891,9 @@ int main(int argc, char** argv) {
                     (void) cudaGetLastError();
                     move_spacer = nullptr;
                 }
-                const bool head_ok = native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device);
+                const bool head_ok = native_head.has_host_shadow()
+                    ? native_head.restore_vram(err)
+                    : native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device);
                 if (move_spacer != nullptr) (void) cudaFree(move_spacer);
                 if (!head_ok) {
                     std::printf("ERR restoring the native output head failed: %s\n", err.c_str());
@@ -20676,8 +20918,9 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: --prefill-head-alias: the output head came back at another address: "
                                          "%d window graphs dropped, each is captured again at its next window\n", dropped);
                 }
-                std::fprintf(stderr, "strata serve: --prefill-head-alias: output head restored in %.1f ms before decode\n",
-                             std::chrono::duration<double, std::milli>(Clock::now() - head_t0).count());
+                std::fprintf(stderr, "strata serve: --prefill-head-alias: output head restored in %.1f ms before decode (%s)\n",
+                             std::chrono::duration<double, std::milli>(Clock::now() - head_t0).count(),
+                             native_head.has_host_shadow() ? "host RAM DMA" : "GGUF disk");
                 return 0;
             };
             auto room_close = [&](const char* why) -> int {
@@ -20696,18 +20939,9 @@ int main(int argc, char** argv) {
                 return 0;
             };
             if (mtp_room_open && room_close("left open") != 0) return 1;
-            if (o.prefill_head_alias && native_head.loaded()) {
-                const auto head_t0 = Clock::now();
-                native_head.unload();
-                sp.reset();
-                if (init_prompt_paths() != 0) {
-                    std::printf("ERR rebuilding the head-alias prompt path failed: %s\n", err.c_str());
-                    return 1;
-                }
-                arm_prompt_helpers();   // the rebuild above dropped them (they live inside the layout)
-                std::fprintf(stderr, "strata serve: --prefill-head-alias: prompt workspace rebuilt in %.1f ms\n",
-                             std::chrono::duration<double, std::milli>(Clock::now() - head_t0).count());
-            }
+            // --prefill-head-alias: do NOT unload native_head eagerly before resume / fresh_tokens / kvg_ensure are known;
+            // short follow-ups (< head_alias_min_tokens, e.g. 37-tok chat turns) keep native_head resident (0 ms overhead).
+            if (o.prefill_head_alias && !native_head.loaded() && head_restore() != 0) return 1;
             auto kv_quiesce = adapt_quiesce;
             if (kvg.on) {   // the elastic K/V: this prompt's cells (it gives back what it does not need below)
                 // a failed growth may leave the tier half-changed: the engine stops (as for any CUDA failure)
@@ -22246,12 +22480,15 @@ int main(int argc, char** argv) {
                             }
                         }
 #endif
-                        while ((need_p <= 0 || need_p + g_lend_keep > p.cache->slots()) && want_p > 256) {
+                        const int64_t kv_min_first =
+                            (kvg.on && kvg.from_cache && &p == &pf_parts[0] && kvg.lo < kvg.top) ? kvg.top : 0;
+                        const int64_t loan_floor = std::max<int64_t>(g_lend_keep, kv_min_first);
+                        while ((need_p <= 0 || need_p + loan_floor > p.cache->slots()) && want_p > 256) {
                             want_p = std::max<int64_t>(256, want_p / 2 / 256 * 256);
                             tail_p = tail_for(want_p);
                             need_p = part_slots(p, want_p, tail_p);
                         }
-                        if (need_p <= 0 || need_p + g_lend_keep > p.cache->slots()) {
+                        if (need_p <= 0 || need_p + loan_floor > p.cache->slots()) {
                             e = "prefill: no chunk of this request fits the slots that can be lent (#2090)";
                             return false;
                         }
@@ -23149,12 +23386,98 @@ int main(int argc, char** argv) {
                 if (mt < 2) return -1;
                 return std::max(a0, n - mt);
             };
+            // --prefill-head-alias: build the prompt workspace lazily ONLY when a batched segment actually runs.
+            // Short prompts (< head_alias_min_tokens, e.g. 65..511 tokens) try pure-borrowed slots while keeping
+            // native_head resident (0 ms head unload/reload); long prompts (>= 512 tokens) release native_head's
+            // VMM pages to unlock chunk 2048 and restore from host RAM shadow (~15 ms PCIe DMA) before decode.
+            auto ensure_alias_prefill = [&](int64_t fresh_tok, std::string& e) -> bool {
+                if (!o.prefill_head_alias || alias_sp_active) return true;
+                const auto head_t0 = Clock::now();
+                const int64_t min_first = (kvg.on && kvg.from_cache && kvg.lo < kvg.top)
+                    ? kvg.top
+                    : (kvg.on && kvg.from_cache ? kvg.init_top : alias_min_first);
+                if (fresh_tok < head_alias_min_tokens && req_imgs.empty() && native_head.loaded() && !pf_parts.empty()) {
+                    const int64_t small_c = std::min<int64_t>(512, std::max<int64_t>(256, ((fresh_tok + 255) / 256) * 256));
+                    const int64_t need_s = part_slots(pf_parts[0], small_c);
+                    if (need_s > 0 && need_s + min_first <= xcache.slots()) {
+                        const int32_t first_s = (int32_t) (xcache.slots() - need_s);
+                        sp.reset();
+                        if (sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), small_c, main_cs, e,
+                                    xcache.device_slot(first_s), part_bytes(pf_parts[0], first_s), /*borrow_spill=*/false)) {
+                            pf_parts[0].first = first_s;
+                            pf_parts[0].first_now = first_s;
+                            lend_first = first_s;
+                            borrow = xcache.device_slot(first_s);
+                            borrow_bytes = part_bytes(pf_parts[0], first_s);
+                            o.prefill_chunk = small_c;
+                            arm_prompt_helpers();
+                            alias_sp_active = true;
+                            alias_sp_borrowed_only = true;
+                            return true;
+                        }
+                        sp.reset();
+                        (void) cudaGetLastError();
+                        e.clear();
+                    }
+                }
+                if (native_head.loaded()) {
+                    const bool rel_ok = native_head.has_host_shadow()
+                        ? native_head.release_vram(e)
+                        : (native_head.unload(), true);
+                    if (!rel_ok) return false;
+                }
+                const int64_t max_c = std::min<int64_t>(alias_startup_chunk,
+                    std::max<int64_t>(512, ((fresh_tok + 255) / 256) * 256));
+                int64_t try_c = max_c;
+                for (;;) {
+                    int64_t picked_c = try_c;
+                    int32_t picked_f = -1;
+                    if (!pf_parts.empty()) {
+                        alias_pick_layout(min_first, try_c, picked_c, picked_f);
+                        pf_parts[0].first = picked_f;
+                        pf_parts[0].first_now = picked_f;
+                    }
+                    lend_first = picked_f;
+                    borrow = lend_first >= 0 ? xcache.device_slot(lend_first) : nullptr;
+                    borrow_bytes = lend_first >= 0 ? part_bytes(pf_parts[0], lend_first) : 0;
+                    o.prefill_chunk = picked_c;
+                    sp.reset();
+                    const int r = init_prompt_paths();
+                    if (r == 0) break;
+                    int64_t next_c = 0;
+                    for (const int64_t c : kStepChunks)
+                        if (c < picked_c) { next_c = c; break; }
+                    if (r == 2 && next_c > 0) {
+                        sp.reset();
+                        (void) cudaGetLastError();
+                        try_c = next_c;
+                        err.clear();
+                        continue;
+                    }
+                    e = err;
+                    return false;
+                }
+                arm_prompt_helpers();
+                alias_sp_active = true;
+                alias_sp_borrowed_only = false;
+                std::fprintf(stderr, "strata serve: --prefill-head-alias: prompt workspace built (chunk=%lld, first=%d, fresh=%lld) in %.1f ms\n",
+                             (long long) o.prefill_chunk, (int) lend_first, (long long) fresh_tok,
+                             std::chrono::duration<double, std::milli>(Clock::now() - head_t0).count());
+                return true;
+            };
             for (const int64_t to : cuts) {
                 if (to <= at) continue;
                 err.clear();
-                const bool win = windows_ok(at, to);
+                // With --prefill-head-alias, if the head is currently unloaded for a batched prefix, only switch to
+                // read_windows on the trailing tail (to == n - 1), restoring the head right before read_windows runs.
+                const bool win = windows_ok(at, to) && (!o.prefill_head_alias || native_head.loaded() || to == n - 1);
                 if (win && !refill(err)) {
                     std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                    return 1;
+                }
+                if (win && o.prefill_head_alias && !native_head.loaded() && head_restore() != 0) return 1;
+                if (!win && o.prefill_head_alias && !alias_sp_active && !ensure_alias_prefill(n - 1 - at, err)) {
+                    std::printf("ERR rebuilding the head-alias prompt path failed: %s\n", err.c_str());
                     return 1;
                 }
                 // a read going on in a planned segment gets the loan it was read with (what is left would size
@@ -23658,7 +23981,7 @@ int main(int argc, char** argv) {
                         !exch_wait) {
                         auto usnap = snapshot_usage();
                         pl_adapt_done = false;
-                        pl_adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); pl_adapt_ok = adapt(u); pl_adapt_done = true; });
+                        pl_adapt_thr = std::thread([&, u = std::move(usnap)] { if (primary_device != 0) cudaSetDevice(primary_device); strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); pl_adapt_ok = adapt(u); pl_adapt_done = true; });
                     }
                     return true;
                 };
@@ -24704,7 +25027,7 @@ int main(int argc, char** argv) {
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
                 if (!drive.d.usage.empty() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
                     auto usnap = snapshot_usage();
-                    adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
+                    adapt_thr = std::thread([&, u = std::move(usnap)] { if (primary_device != 0) cudaSetDevice(primary_device); strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
                 }
                 if (!ver.commit(a + 1, err)) {
                     exit_if_gpu_fatal(err);
@@ -27048,7 +27371,7 @@ int main(int argc, char** argv) {
             if (!drive.d.usage.empty() && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
                 std::vector<float> usnap = drive.d.usage;
                 for (float& v : drive.d.usage) v *= o.adapt_decay;
-                adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
+                adapt_thr = std::thread([&, u = std::move(usnap)] { if (primary_device != 0) cudaSetDevice(primary_device); strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
             }
             strata::core::progress_at("spec loop: commit", (int64_t) T);
             const bool com_ok = round_is_tree ? ver.commit_tree(tree_path, a + 1, err) : ver.commit(a + 1, err);
