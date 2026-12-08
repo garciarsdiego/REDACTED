@@ -110,7 +110,7 @@ void quantize_q8_K_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
         if (amax == 0.0f) {
             const float zero = 0.0f;
             std::memcpy(yb, &zero, 4);
-            std::memset(yb + 4, 0, 256 + 32);
+            std::memset(yb + 4, 0, 256);
             continue;
         }
         // the first element of largest magnitude, with its sign
