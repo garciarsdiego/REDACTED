@@ -85,6 +85,20 @@ inline int64_t floor_for_card(int64_t resident_slots, int64_t total_pairs, const
     const int64_t first = floor_for(resident_slots, total_pairs, constants_for(c));
     return std::max<int64_t>(kFloorDefault, first - kGrid);
 }
+/// Model-geometry-aware variant of floor_for_card: scales the uncovered-expert saturation knee t0 by
+/// (n_expert / k_used) / (512 / 10) and fixed staged overhead s0 by total_pairs / 24576 (e.g. q4_lite's
+/// 40x256 K=8 geometry saturates 1.6x earlier in T than 48x512 K=10 Flash-Next).
+inline int64_t floor_for_card_model(int64_t resident_slots, int64_t total_pairs, const Card& c, int n_expert, int k_used) {
+    if (!card_known(c)) return kFloorDefault;
+    if (n_expert <= 0 || k_used <= 0 || total_pairs <= 0) return floor_for_card(resident_slots, total_pairs, c);
+    Constants k = constants_for(c);
+    const double sat_scale = ((double) n_expert / (double) k_used) / (512.0 / 10.0);
+    const double pair_scale = std::clamp((double) total_pairs / 24576.0, 0.25, 2.0);
+    k.t0 *= std::clamp(sat_scale, 0.25, 2.0);
+    k.s0 *= pair_scale;
+    const int64_t first = floor_for(resident_slots, total_pairs, k);
+    return std::max<int64_t>(kFloorDefault, first - kGrid);
+}
 /// With the share on, the staged walk's limit is the floor times this ratio. Measured share-on break-even / share-off crossing: RTX A4000 2.9K / 1.93K = 1.50, RTX A6000 6.19K / 4.18K = 1.48,
 /// R9700 2.5K / 1.5K = 1.67 (not covered by this rule). Against this rule's own floors as the engine printed them (A6000 3,584, A4000 2,048) the same break-evens are 1.73 and 1.42, so no single ratio
 /// fits both: 1.6 gives limits 5,632 (A6000, 558 under its break-even: up to 6% left on the table at 5,633) and 3,072 (A4000, 172 over: up to 3% lost at 2,900-3,072); both are far better than the

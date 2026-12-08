@@ -844,11 +844,21 @@ int SuffixDrafter::propose_plain(int max_k, int32_t* out) {
         if (len > best_len) { best_len = len; best_end = p; }
     };
 
-    // 1) O(1) sequential cursor hint: if the previous match continued sequentially, evaluate it first!
-    if (v2_ && has_cursor_ && cur > last_hit_cur_) {
+    // 1) O(1) sequential cursor hint (active regardless of v2_ so narrow-table Ampere builds also track
+    //    sequential copies): evaluate exact continuation first, then a tiny +/-2 local window to re-lock
+    //    immediately after a 1-2 token refactor/rename without falling back to collided 3-gram buckets.
+    if (has_cursor_ && cur > last_hit_cur_) {
         const size_t adv = cur - last_hit_cur_;
         if (adv <= 256 && last_hit_end_ + adv < cur) {
-            eval_cand(last_hit_end_ + adv);
+            const size_t expected = last_hit_end_ + adv;
+            eval_cand(expected);
+            if (best_len < 8) {
+                for (const int delta : {-1, 1, -2, 2}) {
+                    if (delta < 0 && expected < (size_t) (-delta)) continue;
+                    const size_t p = (size_t) ((int64_t) expected + delta);
+                    if (p < cur) eval_cand(p);
+                }
+            }
         }
     }
 

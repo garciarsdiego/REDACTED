@@ -10,7 +10,7 @@ double CostModel::step_ms(int k, bool mtp) const {
     const double dense = dense_ms * dense_ratio[n - 1];
     // CPU misses: distinct experts grow as U(n); each extra token routed to a missed expert adds a fraction of a
     // read. Tokens per distinct expert = n / U(n)-ratio (U measured in units of one token's 10 experts).
-    const double u = distinct_ratio[n - 1];
+    const double u = std::max(distinct_ratio[n - 1], 1e-6);
     const double uses_per_expert = (double) n / u;
     const double cpu = (1.0 - hit_rate) * cpu_all_miss_ms * u * (1.0 + extra_use_cost * (uses_per_expert - 1.0));
     const double draft = k * (mtp ? mtp_draft_ms : lookup_draft_ms);
@@ -66,8 +66,10 @@ void Controller::observe(const Choice& c, int accepted, int lookup_match) {
     }
     // Everything drafted was accepted: the positions beyond the window were never tested, so without this they
     // keep their prior forever and the window can never grow. Pull them toward the deepest observed rate.
-    if (c.source == Source::Mtp && accepted == c.k && c.k < K_MAX)
-        for (int i = c.k; i < K_MAX; ++i) mtp_p_[i] += ema_ * (mtp_p_[c.k - 1] - mtp_p_[i]);
+    if (c.source == Source::Mtp && accepted == c.k && c.k < K_MAX) {
+        const double grow_ema = std::min(0.25, 2.0 * ema_);
+        for (int i = c.k; i < K_MAX; ++i) mtp_p_[i] += grow_ema * (mtp_p_[c.k - 1] - mtp_p_[i]);
+    }
 }
 
 }  // namespace strata::spec

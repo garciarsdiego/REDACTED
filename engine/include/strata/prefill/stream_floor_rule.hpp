@@ -49,4 +49,12 @@ constexpr int64_t stream_floor_default(bool class_measured, bool all_layers_fuse
                                                                                                               : kStreamFloorDefault;
 }
 
+/// Minimum prompt length for multi-chunk layer-major prefill when chunk size is `chunk_tokens`.
+/// Requiring a full `2 * chunk_tokens` forced 2.5K-4K prompts at chunk=2048 into 2 staged chunks (streaming
+/// non-resident experts twice). Triggering once the second chunk has at least min(chunk_tokens, 512) tokens
+/// reads all experts in one fused layer-major pass.
+constexpr int64_t lm_multi_chunk_min_tokens(int64_t chunk_tokens) {
+    return chunk_tokens <= 0 ? 0 : chunk_tokens + (chunk_tokens < 512 ? chunk_tokens : int64_t{512});
+}
+
 }  // namespace strata::prefill
