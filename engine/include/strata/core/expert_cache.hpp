@@ -83,6 +83,36 @@ size_t device_free_bytes();
 /// One piece of an expert blob that lives contiguously in a source's own memory: `n` bytes at `p`, to land `at` bytes into the blob.
 struct BlobPart { const uint8_t* p; uint64_t n; uint64_t at; };
 
+/// 1D Dynamic Programming size-class bucketing for heterogeneous native packs (e.g. GSQ-RCO-IQ3_XXS with 12 distinct
+/// expert sizes). When the number of distinct positive layer blob sizes exceeds `direct_max` (default 4), partitions
+/// them into at most `max_classes` (default 3) contiguous buckets minimizing total weighted internal byte waste.
+/// Uniform packs and packs with <= 4 distinct sizes (such as UD-Q4_K_XL with 3 sizes) keep exact classes (0% waste).
+struct ExpertSlotBuckets {
+    std::vector<int64_t> class_bytes;   ///< ascending raw blob capacity of each class (before guard / 256 B rounding)
+    std::vector<int32_t> layer_class;   ///< [n_layers] -> class index in [0, class_bytes.size()), or -1 if invalid
+    int32_t distinct_sizes = 0;         ///< number of distinct positive blob sizes in the input
+    double avg_waste_frac = 0.0;        ///< weighted (bucketed - raw) / raw waste fraction (0.0 when <= direct_max)
+    bool bucketed = false;              ///< true when DP merged > direct_max distinct sizes into <= max_classes classes
+
+    int64_t bucket_bytes(int64_t layer) const {
+        if (layer < 0 || (size_t) layer >= layer_class.size()) return 0;
+        const int32_t c = layer_class[(size_t) layer];
+        return (c >= 0 && (size_t) c < class_bytes.size()) ? class_bytes[(size_t) c] : 0;
+    }
+    int32_t class_of(int64_t layer) const {
+        if (layer < 0 || (size_t) layer >= layer_class.size()) return -1;
+        return layer_class[(size_t) layer];
+    }
+    bool empty() const { return class_bytes.empty(); }
+};
+
+/// Computes optimal 1D DP size-class buckets over `layer_blob_bytes` (optional `layer_weights`, defaulting to 1.0 per
+/// layer). When distinct positive sizes <= `direct_max` (default 4), keeps each distinct size as its own exact class
+/// (0% overhead); otherwise partitions into at most `max_classes` (default 3) classes minimizing weighted waste.
+ExpertSlotBuckets compute_expert_slot_buckets(const std::vector<int64_t>& layer_blob_bytes,
+                                              const std::vector<double>& layer_weights = {},
+                                              int max_classes = 3, int direct_max = 4);
+
 class ExpertCache {
 public:
     ExpertCache() = default;
@@ -110,7 +140,7 @@ public:
     int64_t full_slots() const { return slots_; }
     /// Slots actually claimed.  Not the same as `slots()` - the cache does not evict, so a run that routes
     /// fewer distinct experts than there are slots leaves the rest empty.
-    int64_t resident() const { return per_layer_ ? admitted_ : next_free_; }
+    int64_t resident() const { return (per_layer_ || bucket_admit_) ? admitted_ : next_free_; }
     /// The bytes of `slots()` (all of the arena unless shrunk); `full_bytes()`: of every slot.
     int64_t bytes() const { return slot_end(live_slots_); }
     int64_t full_bytes() const { return slot_end(slots_); }
@@ -186,6 +216,18 @@ public:
     bool per_layer_admission() const { return per_layer_; }
     /// The slot range layer `l` may admit into under per-layer admission.  Exposed so a test can check it.
     void layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) const;
+
+    /// Attaches size-class bucket metadata to an open cache so callers (`adapt()`, `kvg_ensure`, `kvg_trim`) know
+    /// every slot's immutable physical size class (`slot_class(s)`) and every layer's required class (`layer_class(l)`).
+    /// When `bucket_admit` is true (unprofiled heterogeneous runs), `admit(layer, expert)` draws O(1) from the slots
+    /// belonging to `layer`'s bucket class rather than from a single global cursor.
+    void set_slot_buckets(const ExpertSlotBuckets& buckets, bool bucket_admit = false);
+    const ExpertSlotBuckets& slot_buckets() const { return buckets_; }
+    bool has_slot_buckets() const { return !buckets_.class_bytes.empty(); }
+    bool bucket_admission() const { return bucket_admit_; }
+    int32_t num_classes() const { return buckets_.class_bytes.empty() ? 1 : (int32_t) buckets_.class_bytes.size(); }
+    int32_t layer_class(int64_t layer) const;
+    int32_t slot_class(int32_t slot) const;
 
     /// The device address of one slot, and its byte capacity inside the arena.
     uint8_t* device_slot(int32_t slot);
@@ -282,6 +324,11 @@ private:
     std::vector<uint64_t> off_;         ///< plan v0.3 P6: slot offsets (slots + 1 entries) when sized
     int64_t admitted_ = 0;
     bool sealed_ = false;               ///< STRATA_EXPERT_NIBBLE: `seal` was called (no slot is written after it)
+    ExpertSlotBuckets buckets_;         ///< optional 3-class DP (or exact <=4-class) size buckets
+    std::vector<int32_t> slot_class_;   ///< [slots_] -> immutable physical class of each slot
+    bool bucket_admit_ = false;         ///< unprofiled heterogeneous admission: draw per bucket class
+    std::vector<std::vector<int32_t>> bucket_class_slots_;   ///< [class] -> slot indices belonging to that class
+    std::vector<size_t> bucket_class_next_;                  ///< [class] -> next free index in bucket_class_slots_[c]
 };
 
 }  // namespace strata::core

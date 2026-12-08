@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <cstdlib>
+#include <limits>
 #include <utility>
 #include <cstring>
 
@@ -312,6 +313,125 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
         return false;
     }
     return true;
+}
+
+ExpertSlotBuckets compute_expert_slot_buckets(const std::vector<int64_t>& layer_blob_bytes,
+                                              const std::vector<double>& layer_weights,
+                                              int max_classes, int direct_max) {
+    ExpertSlotBuckets out;
+    const size_t n_layers = layer_blob_bytes.size();
+    out.layer_class.assign(n_layers, -1);
+    if (n_layers == 0) return out;
+    max_classes = std::max(1, max_classes);
+    direct_max = std::max(1, direct_max);
+
+    bool any_pos_w = false;
+    for (size_t l = 0; l < n_layers; ++l) {
+        if (layer_blob_bytes[l] > 0 && l < layer_weights.size() && layer_weights[l] > 0.0) {
+            any_pos_w = true;
+            break;
+        }
+    }
+    auto weight_of = [&](size_t l) -> double {
+        if (!any_pos_w) return 1.0;
+        return (l < layer_weights.size() && layer_weights[l] > 0.0) ? layer_weights[l] : 0.0;
+    };
+
+    std::vector<std::pair<int64_t, double>> items;
+    items.reserve(n_layers);
+    for (size_t l = 0; l < n_layers; ++l)
+        if (layer_blob_bytes[l] > 0) items.emplace_back(layer_blob_bytes[l], weight_of(l));
+    if (items.empty()) return out;
+
+    std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<std::pair<int64_t, double>> uniq;
+    uniq.reserve(items.size());
+    for (const auto& [sz, w] : items) {
+        if (!uniq.empty() && uniq.back().first == sz) uniq.back().second += w;
+        else uniq.emplace_back(sz, w);
+    }
+
+    const int m = (int) uniq.size();
+    out.distinct_sizes = m;
+
+    if (m <= direct_max) {
+        out.class_bytes.reserve((size_t) m);
+        for (const auto& [sz, _] : uniq) out.class_bytes.push_back(sz);
+        for (size_t l = 0; l < n_layers; ++l) {
+            const int64_t b = layer_blob_bytes[l];
+            if (b <= 0) continue;
+            const auto it = std::lower_bound(out.class_bytes.begin(), out.class_bytes.end(), b);
+            out.layer_class[l] = (it != out.class_bytes.end()) ? (int32_t) (it - out.class_bytes.begin()) : -1;
+        }
+        out.avg_waste_frac = 0.0;
+        out.bucketed = false;
+        return out;
+    }
+
+    const int K = std::min(m, max_classes);
+    std::vector<double> pref_w((size_t) m + 1, 0.0);
+    std::vector<double> pref_wb((size_t) m + 1, 0.0);
+    for (int i = 0; i < m; ++i) {
+        pref_w[(size_t) i + 1] = pref_w[(size_t) i] + uniq[(size_t) i].second;
+        pref_wb[(size_t) i + 1] = pref_wb[(size_t) i] + uniq[(size_t) i].second * (double) uniq[(size_t) i].first;
+    }
+    auto range_cost = [&](int i, int j) -> double {
+        const double sw = pref_w[(size_t) j + 1] - pref_w[(size_t) i];
+        const double swb = pref_wb[(size_t) j + 1] - pref_wb[(size_t) i];
+        const double c = sw * (double) uniq[(size_t) j].first - swb;
+        return c > 0.0 ? c : 0.0;
+    };
+
+    const double kInf = std::numeric_limits<double>::infinity();
+    std::vector<std::vector<double>> dp((size_t) K + 1, std::vector<double>((size_t) m + 1, kInf));
+    std::vector<std::vector<int>> parent((size_t) K + 1, std::vector<int>((size_t) m + 1, -1));
+    dp[0][0] = 0.0;
+    for (int k = 1; k <= K; ++k) {
+        for (int j = k; j <= m; ++j) {
+            double best = kInf;
+            int best_i = -1;
+            for (int i = k - 1; i < j; ++i) {
+                if (dp[(size_t) k - 1][(size_t) i] == kInf) continue;
+                const double cand = dp[(size_t) k - 1][(size_t) i] + range_cost(i, j - 1);
+                if (cand < best) {
+                    best = cand;
+                    best_i = i;
+                }
+            }
+            dp[(size_t) k][(size_t) j] = best;
+            parent[(size_t) k][(size_t) j] = best_i;
+        }
+    }
+
+    int best_k = 1;
+    for (int k = 2; k <= K; ++k) {
+        if (dp[(size_t) k][(size_t) m] + 1e-6 < dp[(size_t) best_k][(size_t) m]) best_k = k;
+    }
+
+    out.class_bytes.resize((size_t) best_k);
+    int cur = m;
+    for (int k = best_k; k >= 1; --k) {
+        out.class_bytes[(size_t) k - 1] = uniq[(size_t) cur - 1].first;
+        cur = parent[(size_t) k][(size_t) cur];
+    }
+
+    double raw_sum = 0.0;
+    double waste_sum = 0.0;
+    for (size_t l = 0; l < n_layers; ++l) {
+        const int64_t b = layer_blob_bytes[l];
+        if (b <= 0) continue;
+        const auto it = std::lower_bound(out.class_bytes.begin(), out.class_bytes.end(), b);
+        const int32_t cls = (it != out.class_bytes.end())
+                                ? (int32_t) (it - out.class_bytes.begin())
+                                : (int32_t) out.class_bytes.size() - 1;
+        out.layer_class[l] = cls;
+        const double w = weight_of(l);
+        raw_sum += w * (double) b;
+        waste_sum += w * (double) (out.class_bytes[(size_t) cls] - b);
+    }
+    out.avg_waste_frac = raw_sum > 0.0 ? waste_sum / raw_sum : 0.0;
+    out.bucketed = true;
+    return out;
 }
 
 ExpertCache::~ExpertCache() { close(); }
@@ -764,6 +884,52 @@ void ExpertCache::close() {
     admitted_ = 0;
     sealed_ = false;
     layer_next_.clear();
+    buckets_ = {};
+    slot_class_.clear();
+    bucket_admit_ = false;
+    bucket_class_slots_.clear();
+    bucket_class_next_.clear();
+}
+
+void ExpertCache::set_slot_buckets(const ExpertSlotBuckets& buckets, bool bucket_admit) {
+    buckets_ = buckets;
+    slot_class_.clear();
+    bucket_class_slots_.clear();
+    bucket_class_next_.clear();
+    bucket_admit_ = false;
+    if (slots_ <= 0 || buckets_.class_bytes.empty()) return;
+
+    const size_t nc = buckets_.class_bytes.size();
+    std::vector<uint64_t> class_stride(nc, 0);
+    for (size_t c = 0; c < nc; ++c)
+        class_stride[c] = (uint64_t) slot_stride(buckets_.class_bytes[c], guard_);
+
+    slot_class_.assign((size_t) slots_, 0);
+    if (bucket_admit) bucket_class_slots_.resize(nc);
+    for (int64_t s = 0; s < slots_; ++s) {
+        const uint64_t room = slot_room((int32_t) s);
+        int32_t best_c = 0;
+        for (size_t c = 0; c < nc; ++c)
+            if (class_stride[c] <= room) best_c = (int32_t) c;
+        slot_class_[(size_t) s] = best_c;
+        if (bucket_admit) bucket_class_slots_[(size_t) best_c].push_back((int32_t) s);
+    }
+    if (bucket_admit) {
+        bucket_class_next_.assign(nc, 0);
+        bucket_admit_ = true;
+    }
+}
+
+int32_t ExpertCache::layer_class(int64_t layer) const {
+    if (buckets_.class_bytes.empty()) return 0;
+    const int32_t c = buckets_.class_of(layer);
+    return c >= 0 ? c : 0;
+}
+
+int32_t ExpertCache::slot_class(int32_t slot) const {
+    if (slot < 0 || slot >= slots_) return -1;
+    if (slot_class_.empty()) return 0;
+    return slot_class_[(size_t) slot];
 }
 
 /// R4.2g.  Layer `l` owns `[l*q, (l+1)*q)` with `q = slots_ / n_layers_`; the LAST layer takes whatever is
@@ -797,6 +963,16 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
         residency_[at] = layer_next_[(size_t) layer]++;
         ++admitted_;
         return residency_[at];
+    }
+    if (bucket_admit_) {
+        const int32_t c = buckets_.class_of(layer);
+        if (c < 0 || (size_t) c >= bucket_class_slots_.size()) return kNotResident;
+        size_t& cur = bucket_class_next_[(size_t) c];
+        if (cur >= bucket_class_slots_[(size_t) c].size()) return kNotResident;
+        const int32_t s = bucket_class_slots_[(size_t) c][cur++];
+        residency_[at] = s;
+        ++admitted_;
+        return s;
     }
     if (next_free_ >= slots_) return kNotResident;   // full: no eviction, deliberately - see the header
     residency_[at] = (int32_t) next_free_;
