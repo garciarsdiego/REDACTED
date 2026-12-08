@@ -912,7 +912,7 @@ bool MtpDrafter::top2_env() {
 // STRATA_MTP_TOP2=1 (a diagnostic for tree drafts): draft j's runner-up under the draft layer, from the head logits
 // the step just wrote (row 0), on the host.  Slow; only for measuring what a second branch would have caught.
 void MtpDrafter::record_top2(int j) {
-    const int64_t nv = dhead_ != nullptr ? n_dvocab_ : n_vocab_;
+    const int64_t nv = has_draft_subset() ? n_dvocab_ : n_vocab_;
     if ((int64_t) lg_host_.size() < nv) lg_host_.resize((size_t) nv);
     if ((int) top2_.size() < max_t_) top2_.assign((size_t) max_t_, -1);
     if (j < 0 || j >= max_t_) return;
@@ -926,7 +926,8 @@ void MtpDrafter::record_top2(int j) {
         if (b1 < 0 || v > lg_host_[(size_t) b1]) { b2 = b1; b1 = i; }
         else if (b2 < 0 || v > lg_host_[(size_t) b2]) b2 = i;
     }
-    top2_[(size_t) j] = b2 < 0 ? -1 : dhead_ != nullptr ? dvocab_host_[(size_t) b2] : (int32_t) b2;
+    top2_[(size_t) j] = b2 < 0 ? -1
+        : (dvocab_ != nullptr && (size_t) b2 < dvocab_host_.size()) ? dvocab_host_[(size_t) b2] : (int32_t) b2;
 }
 
 // ---- the prompt room (see the header): the 512 experts leave the device while a prompt is read, and come back
@@ -977,9 +978,195 @@ bool MtpDrafter::experts_reclaim(std::string& err) {
     return true;
 }
 
+bool MtpDrafter::shortlist_shared_wanted() const {
+    if (full_head_env()) return false;
+    if (shortlist_shared_mode_ == 0) return false;
+    if (shortlist_shared_mode_ == 1) return true;
+    if (const char* v = std::getenv("STRATA_MTP_SHORTLIST_SHARED"); v != nullptr && v[0] != '\0')
+        return std::atoi(v) != 0;
+    // Auto default: ON under STRATA_LOW_VRAM_6G=1 (or <= 6.5 GiB GPU) unless user explicitly selected
+    // a custom --mtp-draft-vocab file or --mtp-q4 head.
+    if (!dvocab_path_.empty() || q4_head_) return false;
+    return mtp_low_vram_6g_active();
+}
+
+int64_t MtpDrafter::shortlist_prefix_rows(int64_t n_vocab) const {
+    int64_t req = shortlist_prefix_cfg_;
+    if (req <= 0) {
+        if (const char* v = std::getenv("STRATA_MTP_SHORTLIST_SIZE"); v != nullptr && v[0] != '\0')
+            req = std::atoll(v);
+    }
+    if (req <= 0) req = 65536;
+    return std::max<int64_t>(1, std::min<int64_t>(req, n_vocab));
+}
+
+bool MtpDrafter::build_shortlist_ranges(int64_t n_vocab, size_t row_bytes, std::vector<ShortlistRange>& out_ranges,
+                                        int64_t& out_total, int64_t& out_prefix, int64_t& out_special) const {
+    out_ranges.clear();
+    out_total = 0;
+    out_prefix = 0;
+    out_special = 0;
+    if (n_vocab <= 0 || row_bytes == 0) return false;
+    const int64_t prefix = shortlist_prefix_rows(n_vocab);
+    if (prefix >= n_vocab) {
+        out_ranges.push_back(ShortlistRange{0, (int32_t) n_vocab, 0});
+        out_total = n_vocab;
+        out_prefix = n_vocab;
+        out_special = 0;
+        return true;
+    }
+
+    std::vector<int32_t> specials;
+    if (!shortlist_special_ids_.empty()) {
+        specials = shortlist_special_ids_;
+    } else if (n_vocab >= 248077 && n_vocab <= 248320) {
+        // Qwen4 / Qwen3.5 / Qwen3.8 control token block (33 tokens, 248044..248076 inclusive):
+        // <|endoftext|>, <|im_start|>, <|im_end|>, object_ref/box/quad/vision, <tool_call>, </tool_call>,
+        // FIM/repo/file_sep, <tool_response>, </tool_response>, <think>, </think>, audio/TTS tokens.
+        specials.reserve(33);
+        for (int32_t tid = 248044; tid <= 248076; ++tid) specials.push_back(tid);
+    } else {
+        // Non-Qwen4 vocabulary fallback: harvest tail control tokens from draft_vocab.bin if present,
+        // otherwise include the trailing 256 rows so EOS/chat/tool control tokens at vocab tail stay scored.
+        std::vector<uint8_t> raw;
+        const int64_t tail_lo = std::max<int64_t>(prefix, n_vocab - 512);
+        if (!rt_dir_.empty() && read_file(vocab_file(), raw) && raw.size() >= 4 && raw.size() % 4 == 0) {
+            const size_t n = raw.size() / 4;
+            std::vector<int32_t> ids(n);
+            std::memcpy(ids.data(), raw.data(), raw.size());
+            for (int32_t tid : ids)
+                if (tid >= tail_lo && tid < n_vocab) specials.push_back(tid);
+        }
+        if (specials.empty()) {
+            const int32_t lo = (int32_t) std::max<int64_t>(prefix, n_vocab - 256);
+            for (int32_t tid = lo; tid < (int32_t) n_vocab; ++tid) specials.push_back(tid);
+        }
+    }
+
+    std::sort(specials.begin(), specials.end());
+    specials.erase(std::unique(specials.begin(), specials.end()), specials.end());
+
+    // Merge nearby special token rows into contiguous ranges (gap <= 16, matching qwen4-bare).
+    constexpr int32_t kMaxMergeGap = 16;
+    std::vector<ShortlistRange> sp_ranges;
+    for (int32_t tid : specials) {
+        if (tid < prefix || tid >= n_vocab) continue;
+        if (sp_ranges.empty()) {
+            sp_ranges.push_back(ShortlistRange{tid, 1, 0});
+        } else {
+            ShortlistRange& back = sp_ranges.back();
+            const int32_t back_end = back.start_row + back.count;
+            if (tid < back_end) continue;
+            if (tid <= back_end + kMaxMergeGap) back.count = (tid - back.start_row) + 1;
+            else sp_ranges.push_back(ShortlistRange{tid, 1, 0});
+        }
+    }
+
+    // Ensure every range's starting byte offset (start_row * row_bytes) is 4-byte aligned for native_mmvq.
+    for (ShortlistRange& r : sp_ranges) {
+        if ((((uint64_t) r.start_row * (uint64_t) row_bytes) % 4ull) != 0) {
+            if (r.start_row > prefix && ((((uint64_t) (r.start_row - 1) * (uint64_t) row_bytes) % 4ull) == 0)) {
+                --r.start_row;
+                ++r.count;
+            } else {
+                return false;
+            }
+        }
+    }
+    // Coalesce any ranges that became adjacent/overlapping after alignment adjustment.
+    std::vector<ShortlistRange> merged;
+    merged.reserve(sp_ranges.size());
+    for (const ShortlistRange& r : sp_ranges) {
+        if (!merged.empty() && r.start_row <= merged.back().start_row + merged.back().count) {
+            const int32_t end_row = std::max(merged.back().start_row + merged.back().count, r.start_row + r.count);
+            merged.back().count = end_row - merged.back().start_row;
+        } else {
+            merged.push_back(r);
+        }
+    }
+
+    out_ranges.reserve(1 + merged.size());
+    out_ranges.push_back(ShortlistRange{0, (int32_t) prefix, 0});
+    int32_t out_off = (int32_t) prefix;
+    int64_t sp_rows = 0;
+    for (ShortlistRange r : merged) {
+        r.out_off = out_off;
+        out_off += r.count;
+        sp_rows += r.count;
+        out_ranges.push_back(r);
+    }
+    out_total = out_off;
+    out_prefix = prefix;
+    out_special = sp_rows;
+    return true;
+}
+
+bool MtpDrafter::rebind_native_head(const void* head_w, int* graphs_dropped) {
+    if (graphs_dropped) *graphs_dropped = 0;
+    if (head_w == nullptr || chain_live_) return false;
+    if (dhead_ != nullptr) return true;   // private gathered copy does not borrow head_w
+    const auto* nw = static_cast<const uint8_t*>(head_w);
+    if (shortlist_shared_ && nw == shortlist_head_base_) return true;
+    const OnDevice on_device(device_);
+    if (cs_) (void) cudaStreamSynchronize(cs_);
+    int dropped = 0;
+    for (auto& e : round_exec_) if (e) { cudaGraphExecDestroy(e); e = nullptr; ++dropped; }
+    for (auto& e : step_exec_) if (e) { cudaGraphExecDestroy(e); e = nullptr; ++dropped; }
+    for (auto& e : round_exec_c_) if (e) { cudaGraphExecDestroy(e); e = nullptr; ++dropped; }
+    for (auto& e : step_exec_c_) if (e) { cudaGraphExecDestroy(e); e = nullptr; ++dropped; }
+    for (auto& kv : bm_graphs_) if (kv.second) { cudaGraphExecDestroy(kv.second); ++dropped; }
+    bm_graphs_.clear();
+    bm_used_.clear();
+    if (shortlist_shared_) shortlist_head_base_ = nw;
+    if (borrowed_head_weights_ != nullptr) borrowed_head_weights_ = head_w;
+    if (graphs_dropped) *graphs_dropped = dropped;
+    return true;
+}
+
+void MtpDrafter::emit_head_mmvq(int T, int64_t N, int64_t nv, cudaStream_t cs) const {
+    using namespace strata::kernels;
+    if (shortlist_shared_) {
+        if (T == 1 || shortlist_ranges_.size() == 1) {
+            for (const ShortlistRange& r : shortlist_ranges_) {
+                native_mmvq(shortlist_head_type_,
+                            shortlist_head_base_ + (size_t) r.start_row * shortlist_row_bytes_,
+                            xq_, head_logits_ + r.out_off, (int) N, (int) r.count, T, cs);
+            }
+        } else {
+            const size_t xq_stride = (size_t) (N / 32) * 36;
+            for (int t = 0; t < T; ++t) {
+                for (const ShortlistRange& r : shortlist_ranges_) {
+                    native_mmvq(shortlist_head_type_,
+                                shortlist_head_base_ + (size_t) r.start_row * shortlist_row_bytes_,
+                                xq_ + (size_t) t * xq_stride,
+                                head_logits_ + (size_t) t * (size_t) nv + r.out_off,
+                                (int) N, (int) r.count, 1, cs);
+                }
+            }
+        }
+    } else {
+        const bool sub = dhead_ != nullptr;
+        native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
+                    (int) nv, T, cs);
+    }
+}
+
 uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const {
-    uint64_t bytes = head_logits_ ? 0 : (uint64_t) max_t_ * (uint64_t) n_vocab * sizeof(float);
-    if (dhead_ == nullptr && owns_draft_head_ && !full_head_env()) {
+    uint64_t bytes = 0;
+    if (!has_draft_subset() && owns_draft_head_ && !full_head_env() && shortlist_shared_wanted() &&
+        head_row_bytes > 0 && n_vocab > 0) {
+        std::vector<ShortlistRange> ranges;
+        int64_t total_n = 0, prefix_n = 0, special_n = 0;
+        if (build_shortlist_ranges(n_vocab, (size_t) head_row_bytes, ranges, total_n, prefix_n, special_n)) {
+            bytes += head_logits_ ? 0 : (uint64_t) max_t_ * (uint64_t) total_n * sizeof(float);
+            if (total_n < n_vocab) bytes += (uint64_t) total_n * sizeof(int32_t);
+            if (coupled_draft_env() && cparams_ == nullptr)
+                bytes += (uint64_t) n_vocab * 4 + (uint64_t) (kCoupledHistCap + max_t_) * 4 + 64ull * 64ull * 8ull + 4096;
+            return bytes;
+        }
+    }
+    bytes = head_logits_ ? 0 : (uint64_t) max_t_ * (uint64_t) n_vocab * sizeof(float);
+    if (!has_draft_subset() && owns_draft_head_ && !full_head_env()) {
         if (FILE* f = std::fopen(vocab_file().c_str(), "rb")) {
             std::fseek(f, 0, SEEK_END);
             const long size = std::ftell(f);
@@ -1008,7 +1195,7 @@ bool MtpDrafter::draft_head_view(const NativeHead* head, const std::string& voca
 }
 
 bool MtpDrafter::setup_coupled(std::string& err) {
-    const int64_t nv = dhead_ != nullptr ? n_dvocab_ : n_vocab_;
+    const int64_t nv = has_draft_subset() ? n_dvocab_ : n_vocab_;
     const size_t scratch = strata::kernels::coupled_draft_scratch_bytes((int) nv);
     if (scratch == 0) {
         std::fprintf(stderr, "strata mtp: STRATA_SPEC_COUPLED: %lld draft logits are too wide for the coupled sampler; "
@@ -1031,7 +1218,7 @@ bool MtpDrafter::setup_coupled(std::string& err) {
     cudaMemset(cring_, 0xff, ring);   // -1: no token
     std::fill(h_chist_, h_chist_ + kCoupledHistCap, -1);
     vram_ += sizeof(strata::kernels::SamplerParams) + ring + scratch;
-    if (dhead_ != nullptr) {   // token id -> subset index (-1: not in the draft head), for the penalties
+    if (dvocab_ != nullptr) {   // token id -> subset index (-1: not in the draft head), for the penalties
         std::vector<int32_t> sub((size_t) n_dvocab_), inv((size_t) n_vocab_, -1);
         cudaMemcpy(sub.data(), dvocab_, sub.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
         for (size_t i = 0; i < sub.size(); ++i)
@@ -1124,14 +1311,21 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     head_ = head;
     window_R_ = window_R;
     const WeightRef* wo = wt.find("output.weight");
-    if (!wo) { err = "mtp: output.weight is missing"; return false; }
-    n_vocab_ = wo->ne1;
-    if (head == nullptr || !head->loaded()) { err = "mtp: the draft layer needs the native head (--native)"; return false; }
-    if (head_logits_ == nullptr &&
-        cudaMalloc((void**) &head_logits_, (size_t) max_t_ * (size_t) n_vocab_ * sizeof(float)) != cudaSuccess) {
-        err = "mtp: the draft logits do not fit";
+    if (wo != nullptr) n_vocab_ = wo->ne1;
+    else if (borrowed_head_weights_ != nullptr && borrowed_head_n_vocab_ > 0) n_vocab_ = borrowed_head_n_vocab_;
+    else { err = "mtp: output.weight is missing"; return false; }
+    const bool has_native_head = head != nullptr && head->loaded();
+    if (!has_native_head && borrowed_head_weights_ == nullptr) {
+        err = "mtp: the draft layer needs the native head (--native)";
         return false;
     }
+    const void* eff_head_w = borrowed_head_weights_ != nullptr ? borrowed_head_weights_ : (has_native_head ? head->weights() : nullptr);
+    const int eff_head_type = borrowed_head_weights_ != nullptr ? borrowed_head_type_ : (has_native_head ? head->type() : -1);
+    const size_t eff_head_rb = borrowed_head_weights_ != nullptr ? borrowed_head_row_bytes_ : (has_native_head ? head->row_bytes() : 0);
+    const bool eff_head_local = borrowed_head_weights_ != nullptr
+        ? true
+        : (has_native_head && !head->is_split() && (head->device() < 0 || head->device() == device_));
+
     if (shared != nullptr) {
         if (shared->head_ != head || shared->device_ != device_ ||
             shared->n_vocab_ != n_vocab_) {
@@ -1142,10 +1336,67 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         dhead_type_ = shared->dhead_type_;   // the subset's type (the main head's, or Q4_0): -1 failed every --batch-mtp step
         dvocab_ = shared->dvocab_;
         n_dvocab_ = shared->n_dvocab_;
+        dvocab_host_ = shared->dvocab_host_;
+        shortlist_shared_ = shared->shortlist_shared_;
+        shortlist_head_base_ = shared->shortlist_head_base_;
+        shortlist_head_type_ = shared->shortlist_head_type_;
+        shortlist_row_bytes_ = shared->shortlist_row_bytes_;
+        shortlist_ranges_ = shared->shortlist_ranges_;
         owns_draft_head_ = false;
+    } else if (shortlist_shared_ && eff_head_w != nullptr && eff_head_w != shortlist_head_base_) {
+        (void) rebind_native_head(eff_head_w);
     }
-    // the draft head's token subset, when tools/draft_vocab.py wrote one
-    if (dhead_ == nullptr && shared == nullptr && !full_head_env()) {
+
+    // Zero-VRAM shared shortlist mode: slice the borrowed output.weight directly over [0, prefix) + merged special
+    // control token ranges (>= prefix), avoiding the ~170.3 MiB duplicate dhead_ allocation.
+    if (!has_draft_subset() && shared == nullptr && !full_head_env() && shortlist_shared_wanted() &&
+        eff_head_w != nullptr && eff_head_local && eff_head_rb > 0 &&
+        strata::kernels::native_mmvq_supported(eff_head_type)) {
+        std::vector<ShortlistRange> ranges;
+        int64_t total_n = 0, prefix_n = 0, special_n = 0;
+        if (build_shortlist_ranges(n_vocab_, eff_head_rb, ranges, total_n, prefix_n, special_n)) {
+            if (total_n < n_vocab_) {
+                std::vector<int32_t> host_ids((size_t) total_n);
+                for (const ShortlistRange& r : ranges) {
+                    for (int32_t i = 0; i < r.count; ++i)
+                        host_ids[(size_t) (r.out_off + i)] = r.start_row + i;
+                }
+                const size_t dvocab_bytes = host_ids.size() * sizeof(int32_t);
+                if (cudaMalloc((void**) &dvocab_, dvocab_bytes) != cudaSuccess) {
+                    err = "mtp: the shared shortlist token map does not fit";
+                    return false;
+                }
+                if (cudaMemcpy(dvocab_, host_ids.data(), dvocab_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    cudaFree(dvocab_);
+                    dvocab_ = nullptr;
+                    err = "mtp: uploading the shared shortlist token map failed";
+                    return false;
+                }
+                dvocab_host_ = std::move(host_ids);
+                vram_ += dvocab_bytes;
+            }
+            shortlist_shared_ = true;
+            shortlist_head_base_ = static_cast<const uint8_t*>(eff_head_w);
+            shortlist_head_type_ = eff_head_type;
+            shortlist_row_bytes_ = eff_head_rb;
+            shortlist_ranges_ = std::move(ranges);
+            n_dvocab_ = total_n;
+            dhead_ = nullptr;
+            dhead_type_ = eff_head_type;
+            dhead_plain_ = false;
+            std::fprintf(stderr,
+                         "strata mtp: shared 0-MiB shortlist over %lld tokens (%lld prefix + %lld special in %zu range%s, "
+                         "borrowed %s output.weight, +%.2f MiB index)\n",
+                         (long long) total_n, (long long) prefix_n, (long long) special_n,
+                         shortlist_ranges_.size() > 1 ? shortlist_ranges_.size() - 1 : (size_t) 0,
+                         shortlist_ranges_.size() == 2 ? "" : "s",
+                         mtp_ggml_type_name(eff_head_type),
+                         total_n < n_vocab_ ? (double) (total_n * 4) / 1048576.0 : 0.0);
+        }
+    }
+
+    // Legacy gathered draft head subset (rt/draft_vocab.bin or --mtp-draft-vocab), used when shared shortlist is off.
+    if (!has_draft_subset() && shared == nullptr && !full_head_env() && has_native_head) {
         std::vector<uint8_t> raw;
         bool have_vocab = read_file(vocab_file(), raw) && raw.size() >= 4 && raw.size() % 4 == 0;
         const bool force_mtp_sub = std::getenv("STRATA_RDNA23_MTP_SUB") != nullptr &&
@@ -1236,19 +1487,35 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             // record_rest's native_mmvq reads it (the prompt path never does), and a copy would cost its size again
             if (dhead_type_ == GGML_Q8_0 && owns_draft_head_ && mtp_q8_sm60() && row_bytes == g_->n_embd / 32 * 34 &&
                 strata::kernels::native_q8_0_sm60_pack_in_place(dhead_, (int) g_->n_embd, (int) n_dvocab_,
-                                                                "MTP draft head"))
-{
+                                                                "MTP draft head")) {
                 dhead_plain_ = false;
                 std::fprintf(stderr, "strata mtp: the draft head on the Pascal Q8_0 GEMV (STRATA_MTP_Q8_SM60=1)\n");
             }
         }
     }
+
+    // Allocate draft logits sized to the active vocabulary (shortlist_shared_ saves ~2.8-5.6 MiB over full n_vocab_).
+    const size_t need_logits = (size_t) max_t_ * (size_t) (shortlist_shared_ ? n_dvocab_ : n_vocab_);
+    if (head_logits_ == nullptr || head_logits_cap_ < need_logits) {
+        if (head_logits_ != nullptr) { cudaFree(head_logits_); head_logits_ = nullptr; head_logits_cap_ = 0; }
+        if (cudaMalloc((void**) &head_logits_, need_logits * sizeof(float)) != cudaSuccess) {
+            err = "mtp: the draft logits do not fit";
+            return false;
+        }
+        head_logits_cap_ = need_logits;
+    }
+
     if (q4_head_ && dhead_ == nullptr) {
-        // (#4333: a warning, not a refusal - the setup config of some machines passes --mtp-q4 all, and a pack without a subset
-        // used to start; drafting then runs over the full head, as it always did)
-        std::fprintf(stderr, "strata mtp: --mtp-q4 head/all has no effect: it requantizes the draft head's subset, and none is installed "
-                             "(rt/draft_vocab.bin or --mtp-draft-vocab FILE is absent or empty, or STRATA_MTP_FULL_HEAD=1 excludes it); "
-                             "drafting runs over the full head. Install a subset (tools/draft_vocab.py) to use it\n");
+        if (shortlist_shared_) {
+            std::fprintf(stderr, "strata mtp: --mtp-q4 head/all skipped: shared 0-MiB shortlist borrows output.weight directly "
+                                 "(STRATA_MTP_SHORTLIST_SHARED=0 restores legacy Q4_0 draft head copy)\n");
+        } else {
+            // (#4333: a warning, not a refusal - the setup config of some machines passes --mtp-q4 all, and a pack without a subset
+            // used to start; drafting then runs over the full head, as it always did)
+            std::fprintf(stderr, "strata mtp: --mtp-q4 head/all has no effect: it requantizes the draft head's subset, and none is installed "
+                                 "(rt/draft_vocab.bin or --mtp-draft-vocab FILE is absent or empty, or STRATA_MTP_FULL_HEAD=1 excludes it); "
+                                 "drafting runs over the full head. Install a subset (tools/draft_vocab.py) to use it\n");
+        }
     }
     if (coupled_draft_env() && cparams_ == nullptr && !setup_coupled(err)) return false;
     return true;
@@ -1779,20 +2046,20 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         }
         g_mp.stamp(13, cs);
         if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
-        const bool sub = dhead_ != nullptr;
+        const bool sub = has_draft_subset();
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
-        native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
-                    (int) nv, T, cs);
+        const int32_t* dvoc = dvocab_;
+        emit_head_mmvq(T, N, nv, cs);
         g_mp.stamp(14, cs);
         if (coupled_rec_) {
             // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
             // (counter = this cell + 1, from its step record), penalties over the ring; T == 1 (full layer)
             if (m_q_ != nullptr)   // STRATA_SPEC_PROB: a draw from q with its own stream, and q's list for the verifier
-                spec_draft_sample(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
+                spec_draft_sample(head_logits_, (int) nv, dvoc, dvoc ? dinv_ : nullptr, (int) n_vocab_,
                                   cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, m_q_,
                                   spec_gate_pick(), spec_draft_temp_scale(), cs);
             else
-                coupled_draft_sample(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
+                coupled_draft_sample(head_logits_, (int) nv, dvoc, dvoc ? dinv_ : nullptr, (int) n_vocab_,
                                      cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, cs);
             return true;
         }
@@ -1802,7 +2069,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             return v == nullptr || std::atoi(v) != 0;
         }();
         if (T == 1 && select_j_ >= 0 && strata::core::q4_opt_enabled() && fuse_pick_env && arg_scratch_ != nullptr) {
-            mtp_greedy_select_prob(head_logits_, (int) nv, sub ? dvocab_ : nullptr,
+            mtp_greedy_select_prob(head_logits_, (int) nv, dvoc,
                                    R_, HC * N, row_ + 1, Rin_, out_ids_, probs_,
                                    tok_, m_out_, select_j_, m_prob_, arg_scratch_, cs);
             fused_select_done_ = true;
@@ -1820,7 +2087,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         }
         if (multi_block_head_ops()) row_top_prob_split(head_logits_, T, (int) nv, out_ids_, probs_, top_scratch_, cs);
         else row_top_prob(head_logits_, T, (int) nv, out_ids_, probs_, cs);
-        if (sub) map_ids(out_ids_, dvocab_, T, cs);
+        if (dvoc != nullptr) map_ids(out_ids_, dvoc, T, cs);
         g_mp.stamp(15, cs);
         }
     } catch (const std::exception& e) {
@@ -2552,7 +2819,7 @@ bool MtpDrafter::can_draft_slots(const BatchSlotDraft* items, int n_items) const
     (void) items; (void) n_items;
     return false;
 #else
-    if (items == nullptr || n_items < 2 || g_ == nullptr || head_ == nullptr || wt_ == nullptr) return false;
+    if (items == nullptr || n_items < 2 || g_ == nullptr || (head_ == nullptr && !shortlist_shared_) || wt_ == nullptr) return false;
     if (native_experts_ || experts_lent_ || chain_live_ || max_t_ < 2 || cell_floor_enabled() || mtp_catchup_all() || top2_env()) return false;
     if (rr_res_ != nullptr) return false;
     for (int i = 0; i < n_items; ++i) {
@@ -2569,7 +2836,9 @@ bool MtpDrafter::can_draft_slots(const BatchSlotDraft* items, int n_items) const
         if (sl->hnorm_stream_ != hnorm_stream_ || sl->q4_ != q4_ || sl->q4_head_ != q4_head_) return false;
         if (sl->native_experts_) return false;
         if (sl->head_ != head_ || sl->dhead_ != dhead_ || sl->dhead_type_ != dhead_type_ ||
-            sl->dvocab_ != dvocab_ || sl->n_dvocab_ != n_dvocab_) return false;
+            sl->dvocab_ != dvocab_ || sl->n_dvocab_ != n_dvocab_ ||
+            sl->shortlist_shared_ != shortlist_shared_ || sl->shortlist_head_base_ != shortlist_head_base_ ||
+            sl->shortlist_ranges_.size() != shortlist_ranges_.size()) return false;
         if (sl->st_.kv_hybrid || st_.kv_hybrid) return false;
         if (sl->st_.kv_rot != st_.kv_rot || sl->st_.kv_q4 != st_.kv_q4 || sl->st_.kv_int8 != st_.kv_int8) return false;
         const int a = it.keep - 1;
@@ -2958,10 +3227,9 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                         sample_ + t * N, bm_dummy_inj_ + t * HC, cs);
         }
         if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
-        const bool sub = dhead_ != nullptr;
+        const bool sub = has_draft_subset();
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
-        native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
-                    (int) nv, T, cs);
+        emit_head_mmvq(T, N, nv, cs);
         if (argmax_rows_wanted()) {
             argmax_rows(head_logits_, T, (int) nv, arg_scratch_, out_ids_, cs);
         } else {
@@ -2972,7 +3240,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         }
         if (multi_block_head_ops()) row_top_prob_split(head_logits_, T, (int) nv, out_ids_, probs_, top_scratch_, cs);
         else row_top_prob(head_logits_, T, (int) nv, out_ids_, probs_, cs);
-        if (sub) map_ids(out_ids_, dvocab_, T, cs);
+        if (dvocab_ != nullptr) map_ids(out_ids_, dvocab_, T, cs);
         const MappedCopy out_c[2] = {{m_bm_out_, out_ids_, T}, {m_bm_prob_, probs_, T}};
         copy_from_mapped_multi(out_c, 2, cs);
     } catch (const std::exception& e) {

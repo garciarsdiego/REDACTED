@@ -20,6 +20,8 @@ public:
     ~NativeDense();
     NativeDense(const NativeDense&) = delete;
     NativeDense& operator=(const NativeDense&) = delete;
+    NativeDense(NativeDense&&) = delete;
+    NativeDense& operator=(NativeDense&&) = delete;
     /// With layer_hi >= 0, only the `blk.<l>.` matrices with layer_lo <= l < layer_hi are uploaded (a layer
     /// split's stage holds its own layers' projections, not the whole model's); the others keep data == nullptr.
     bool load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
@@ -65,14 +67,25 @@ public:
     static const uint16_t* hc_bf16_view(const WeightRef& w, void* stream, int slot, int cls);
     static void hc_bf16_release(void* stream, int slot, int cls);
     uint64_t weight_bytes() const { return bytes_; }
-    /// What the device lost to `load`: each matrix rounded up to the granule `cudaMalloc` backs it with.
+    /// What the device lost to `load`: arena(s) (or each matrix when STRATA_NATIVE_DENSE_ARENA=0) rounded up to the
+    /// granule `cudaMalloc` backs them with.
     uint64_t allocated_bytes() const { return allocated_; }
-    size_t tensor_count() const { return weights_.size() - packed_keys_.size(); }
+    uint64_t dense_arena_bytes() const { return dense_arena_bytes_; }
+    uint64_t hc_arena_bytes() const { return hc_arena_bytes_; }
+    uint64_t hc_scratch_bytes() const { return hc_scratch_bytes_; }
+    size_t tensor_count() const { return tensor_count_; }
 
 private:
-    std::vector<void*> weights_;
-    std::vector<const void*> packed_keys_;   // GGUF-layout pointers registered with STRATA_Q8_PACKED=1
+    std::vector<void*> weights_;             // legacy per-tensor cudaMallocs (only when STRATA_NATIVE_DENSE_ARENA=0)
+    std::vector<const void*> packed_keys_;   // GGUF-layout pointers registered with STRATA_Q8_PACKED=1 / STRATA_Q8_INPLACE=1
+    void* dense_arena_ = nullptr;            // single contiguous cudaMalloc for GDN/QSA/shexp (+ optional packed copies)
+    void* hc_arena_ = nullptr;               // single contiguous cudaMalloc for STRATA_HC_Q8 matrices
+    void* hc_scratch_arena_ = nullptr;       // single contiguous cudaMalloc for g_hc_scratch slots
+    uint64_t dense_arena_bytes_ = 0;
+    uint64_t hc_arena_bytes_ = 0;
+    uint64_t hc_scratch_bytes_ = 0;
     void* scratch_ = nullptr;
+    size_t tensor_count_ = 0;
     uint64_t bytes_ = 0;
     uint64_t allocated_ = 0;
     std::vector<uint64_t> layer_bytes_;   ///< uploaded bytes per layer
