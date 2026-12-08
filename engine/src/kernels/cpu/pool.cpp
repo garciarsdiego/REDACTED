@@ -68,25 +68,50 @@ void dump_thread_stacks(std::vector<std::thread>& threads) {
 #else
 void dump_thread_stacks(std::vector<std::thread>&) {}
 #endif
-// STRATA_POOL_UMWAIT=<TSC cycles> (experimental, x86 WAITPKG only): a parked worker waits with UMONITOR/UMWAIT on the
+// STRATA_POOL_UMWAIT=<1 | TSC cycles> (x86 WAITPKG only): a parked worker waits with UMONITOR/UMWAIT on the
 // epoch's cache line instead of spinning on _mm_pause.  It wakes when the host publishes (a write to that line) or
-// after the cycles, in the light C0.1 state; on a laptop the CPU then gives back the power the spin took, which the
-// GPU's share of the budget gets.  0 or unset (or no WAITPKG): the spin, unchanged.  STRATA_POOL_UMWAIT_C02=1: the
-// deeper C0.2 state (slower wake).  MSVC x64 only for now (the intrinsics need no target flag there); other builds spin.
+// after the cycles, in the light C0.1 state; on a laptop (e.g. Tiger Lake i7-11800H + RTX 3060 6 GB shared TDP)
+// the CPU then gives back idle spin watts to the GPU boost clock.  Explicit 0 always disables; 1 uses the default
+// C0.1 quantum (100000 TSC cycles, ~40 us on Tiger Lake); > 1 uses that exact cycle budget.  When unset, 6 GB
+// low-VRAM mode (STRATA_LOW_VRAM_6G=1) auto-enables UMWAIT if CPUID reports WAITPKG (silently ignored on CPUs
+// without WAITPKG such as AMD Zen 5).  STRATA_POOL_UMWAIT_C02=1 selects the deeper C0.2 state (slower wake).
 uint64_t umwait_cycles() {
     static const uint64_t c = [] {
+        constexpr uint64_t kDefaultUmwaitCycles = 100000ull;
         const char* e = std::getenv("STRATA_POOL_UMWAIT");
-        if (e == nullptr || std::atoll(e) <= 0) return (uint64_t) 0;
+        long long raw = 0;
+        bool auto_enabled = false;
+        if (e != nullptr) {
+            raw = std::atoll(e);
+            if (raw <= 0) return (uint64_t) 0;   // explicit STRATA_POOL_UMWAIT=0 always wins
+        } else {
+            const char* lv = std::getenv("STRATA_LOW_VRAM_6G");
+            if (lv == nullptr || lv[0] == '\0' || lv[0] == '0') return (uint64_t) 0;
+            auto_enabled = true;
+        }
 #if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
-        int r[4] = {0, 0, 0, 0};
-        __cpuidex(r, 7, 0);
-        if (((r[2] >> 5) & 1) == 0) {
-            std::fprintf(stderr, "strata: STRATA_POOL_UMWAIT: this CPU has no WAITPKG, the workers spin\n");
+        int r0[4] = {0, 0, 0, 0};
+        __cpuidex(r0, 0, 0);
+        bool has_waitpkg = false;
+        if (r0[0] >= 7) {
+            int r7[4] = {0, 0, 0, 0};
+            __cpuidex(r7, 7, 0);
+            has_waitpkg = ((r7[2] >> 5) & 1) != 0;   // CPUID.(EAX=7,ECX=0):ECX[5] WAITPKG
+        }
+        if (!has_waitpkg) {
+            if (!auto_enabled && raw > 1) {
+                std::fprintf(stderr, "strata: STRATA_POOL_UMWAIT: this CPU has no WAITPKG, the workers spin\n");
+            }
             return (uint64_t) 0;
         }
-        std::fprintf(stderr, "strata: STRATA_POOL_UMWAIT: parked workers wait with UMWAIT (%lld cycles)\n", std::atoll(e));
-        return (uint64_t) std::atoll(e);
+        const uint64_t cycles = (!auto_enabled && raw > 1) ? (uint64_t) raw : kDefaultUmwaitCycles;
+        std::fprintf(stderr, "strata: STRATA_POOL_UMWAIT: parked workers wait with UMWAIT (%llu cycles%s)\n",
+                     (unsigned long long) cycles, auto_enabled ? ", auto 6g" : "");
+        return cycles;
 #else
+        (void) raw;
+        (void) auto_enabled;
+        (void) kDefaultUmwaitCycles;
         return (uint64_t) 0;
 #endif
     }();
