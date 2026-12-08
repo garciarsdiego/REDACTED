@@ -136,4 +136,67 @@ KvStreamCounters kv_stream_counters(const KvStreamMap& m);
 /// Bytes of one block (page) of K and V together.
 uint64_t kv_block_bytes(const QsaShapes& s, int fmt);
 
+// ================= MFlashKV: RAM-Tiered KV + Deduplicated Union-Tiled PCIe Gather =================
+// Full KV slabs reside in pinned device-mapped host RAM (`kv_mode == 3`). VRAM holds only ONE shared
+// per-device gather buffer (`kMFlashGatherCap = 2068` cells = 517 pages -> ~1.14 MiB in Q4_0 across ALL layers).
+
+inline constexpr int64_t kMFlashGatherPages = 517;
+inline constexpr int64_t kMFlashGatherCap = kMFlashGatherPages * 4;   // >= 2051 top-k + 16 tree ancestors
+
+struct MFlashGatherView {
+    QsaAttnPools pools;                   ///< VRAM gather pools (pools.page_table == ident_table)
+    KvHostPools as_stage;                 ///< Same VRAM gather pools as KvHostPools (for prefill DMA append)
+    const int32_t* ident_ids = nullptr;   ///< [0, 1, ..., kMFlashGatherCap - 1]
+    int32_t* ident_table = nullptr;       ///< [0, 1, ..., kMFlashGatherPages - 1]
+    int64_t cap_cells = 0;                ///< Capacity in cells (kMFlashGatherCap when allocated, 0 on failure)
+    uint64_t vram_bytes = 0;              ///< Total VRAM bytes of this shared per-device pool
+};
+
+/// Shared per-device MFlashKV gather view for `(fmt, s)`, lazily allocated once per device.
+MFlashGatherView kv_mflash_gather_view(int fmt, const QsaShapes& s);
+
+/// Shared per-device all-(-1) page table of at least `n_pages` int32 entries (~128 KB @ 128K).
+int32_t* kv_mflash_neg1_table(int64_t n_pages);
+
+/// Total VRAM bytes currently allocated for MFlashKV shared buffers on the current device.
+uint64_t kv_mflash_vram_bytes();
+
+/// Decode / Verify (CUDA-Graph capturable): gather `width = step[kStepWidth]` selected cells named by
+/// `ids[0..width-1]` from `host` into `gather.pools` at contiguous slots `[0..width-1]` via 128-bit `uint4` bursts.
+void kv_mflash_gather_step(const KvHostPools& host, const MFlashGatherView& gather, int fmt,
+                           const int32_t* ids, const int32_t* step, const QsaShapes& s, void* stream);
+
+/// Prefill DMA append helper: copy `[0, n_pages)` from VRAM `gather` to `host` at logical pages `[page0, page0 + n_pages)`.
+void kv_mflash_dma_to_host(const MFlashGatherView& gather, const KvHostPools& host, int fmt,
+                           int64_t page0, int64_t n_pages, const QsaShapes& s, void* stream);
+
+/// Prefill early-context fast path: copy logical pages `[0, n_pages)` from `host` to VRAM `gather` (`n_pages <= kMFlashGatherPages`).
+void kv_mflash_dma_from_host(const MFlashGatherView& gather, const KvHostPools& host, int fmt,
+                             int64_t n_pages, const QsaShapes& s, void* stream);
+
+/// Ephemeral prefill scratch for Deduplicated Union-Tiled VRAM Gather (~300 KB @ 128K; freed on Prefill::release()).
+struct MFlashPrefillScratch {
+    uint32_t* d_bitmap = nullptr;
+    int32_t* d_word_prefix = nullptr;
+    int32_t* d_union_toks = nullptr;
+    int32_t* h_union_count = nullptr;   ///< pinned mapped host scalar (1 int32)
+    int32_t* d_union_count = nullptr;   ///< device alias of h_union_count
+    float* d_tile_m = nullptr;          ///< [32 * n_head]
+    float* d_tile_l = nullptr;          ///< [32 * n_head]
+    int64_t cap_cells = 0;
+    int64_t cap_heads = 0;
+    void* union_ev = nullptr;
+
+    bool ensure(int64_t max_cells, int64_t n_head);
+    void release();
+};
+
+/// Prefill Deduplicated Union-Tiled Attention (`B > 1`): sub-batches of <= 32 queries deduplicate selected KV IDs
+/// via VRAM bitmap + O(1) `__popc` rank lookup, streaming each unique token ONCE over PCIe into `gather` in tiles
+/// of `kMFlashGatherCap`, and computing online-softmax attention into `attn_out [T, n_head, head_dim]`.
+bool kv_mflash_prefill_attn(const float* q, const KvHostPools& host, const MFlashGatherView& gather, int fmt,
+                            bool fp8, const int32_t* sel_ids, const int32_t* steps, int64_t cap, int64_t T,
+                            int64_t p0, const QsaShapes& s, MFlashPrefillScratch& scratch, float* attn_out,
+                            void* stream);
+
 }  // namespace strata::kernels

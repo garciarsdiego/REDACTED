@@ -68,12 +68,14 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 #else
     const int fp8 = 0;
 #endif
-    l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated + fp8, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
+    const int idx_f16 = (index && st.idx_pooled_fp16) ? 64 : 0;
+    l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated + fp8 + idx_f16, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
     using conversation_detail::product;
     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
         !product(l.scales, {(uint64_t) cells, (uint64_t) g.n_head_kv,
                            int8_keys && !st.kv_q4 ? (uint64_t) (g.head_dim / 64) * 2 : 0}) ||
-        !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, sizeof(float)})) {
+        !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim,
+                            st.idx_pooled_fp16 ? sizeof(uint16_t) : sizeof(float)})) {
         error = "conversation snapshot: K/V byte count overflow";
         return false;
     }
@@ -105,7 +107,7 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
 
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
     if (upto < 0 || upto > st.max_cells || st.n_pages < 0 || l.cells / l.page_size > st.n_pages ||
-        st.kv_mode < 0 || st.kv_mode > 2 || st.n_slots <= 0 ||
+        st.kv_mode < 0 || st.kv_mode > 3 || (st.kv_mode != 3 && st.n_slots <= 0) ||
         (st.kv_mode == 0 && st.n_slots < st.n_pages) ||
         l.pooled_rows > st.idx_pooled_rows || (st.kv_mode != 0 && !st.host.present())) {
         error = "conversation snapshot: invalid K/V extent or missing authoritative host pool";
@@ -450,7 +452,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
-        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
+        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * (st.idx_pooled_fp16 ? sizeof(uint16_t) : sizeof(float)) : 0)
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
         if (fast_host && i < 4) {
@@ -858,7 +860,7 @@ bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation&
         const QsaState& st = index ? ss.qsa_states[(size_t) ss.qsa_ord0 + j] : *draft;
         ConversationKv& image = incoming.kv[j];
         Layout a{}, b{};
-        if ((index && st.kv_mode != 1) || (!index && st.kv_mode != 1 && st.kv_mode != 2) ||
+        if ((index && st.kv_mode != 1 && st.kv_mode != 3) || (!index && st.kv_mode != 1 && st.kv_mode != 2) ||
             image.dev_tag || image.pending || !st.host_cpu_base || !st.host_device_base || !st.host_allocation_bytes ||
             !layout(st, g, active_tokens, index, a, error) || !valid(st, a, active_tokens, error) ||
             !layout(st, g, incoming_tokens, index, b, error) || !valid(st, b, incoming_tokens, error) ||

@@ -600,6 +600,7 @@ private:
     int dc_rows_ = 0;
     bool staging_deferred_ = false;   ///< stage_batch for batch_launch_rows: no capture_commit_batch
     float *dc_qkv_ = nullptr, *dc_h_ = nullptr, *dc_gate_ = nullptr, *dc_beta_ = nullptr, *dc_idx_ = nullptr;
+    uint16_t *dc_qkv_16_ = nullptr, *dc_h_16_ = nullptr;
     float* dc_hist_ = nullptr;
     void* dc_arena_ = nullptr;
     int32_t *h_commitd_ = nullptr, *m_commitd_ = nullptr, *commitd_ = nullptr;
@@ -920,6 +921,11 @@ private:
     uint8_t* xil_ = nullptr;                                  // fork F4: the interleaved copy of xq_'s 2-4 columns
     uint8_t* sh_xq_ = nullptr;                                // T columns of q8_1 for shared expert branch
     float *qkv_L_ = nullptr, *h_L_ = nullptr, *gate_L_ = nullptr, *beta_L_ = nullptr;   // per GDN layer
+    uint16_t *qkv_L_16_ = nullptr, *h_L_16_ = nullptr;                                  // FP16 per-layer GDN commit buffers
+    float *qkv_cur_ = nullptr, *h_cur_ = nullptr;                                       // single-layer FP32 GDN working buffers
+    void* l2_pin_end_ = nullptr;                                                        // end of contiguous L2-pinned hot prefix
+    bool gdn_commit_f16_ = false;                                                       // store qkv_L_/h_L_ in FP16 (default ON; STRATA_VERIFY_GDN_FP32=1 disables)
+    int staging_blobs_ = 16;                                                            // 8 under STRATA_LOW_VRAM_6G=1, else kStagingBlobs (16)
     float *z_ = nullptr, *y_ = nullptr, *y_dummy_ = nullptr;
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *idx_raw_L_ = nullptr;
     float *qidx_ = nullptr, *scores_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr, *attn_scratch_ = nullptr;

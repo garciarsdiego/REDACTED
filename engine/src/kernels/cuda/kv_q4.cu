@@ -92,8 +92,12 @@ __device__ __forceinline__ uint16_t q4_group(float x, int lane, uint8_t& byte) {
 
 __device__ __forceinline__ void q4_store(uint8_t* pool, long long row, int b, int lane, uint16_t d, uint8_t byte) {
     block_q4_0* blk = reinterpret_cast<block_q4_0*>(pool + row * (long long) sizeof(block_q4_0) * 8) + b;
+    // Coalesce qs[0..15] into 8 x 16-bit aligned stores (halves PCIe write transactions on mapped host KV).
+    const uint8_t next_b = __shfl_down_sync(0xffffffffu, byte, 1);
     if (lane == 0) blk->d = d;
-    if (lane < 16) blk->qs[lane] = byte;
+    if (lane < 16 && (lane & 1) == 0) {
+        reinterpret_cast<uint16_t*>(blk->qs)[lane >> 1] = (uint16_t) ((uint16_t) byte | ((uint16_t) next_b << 8));
+    }
 }
 
 // One block = one 32-value group of one KV head of K (plane 0) or V (plane 1) for token step_idx; 32 threads.
@@ -110,11 +114,13 @@ __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restr
     const float x = (is_v ? vcur : kcur)[step_off + h * head_dim + b * QK4_0 + t];
     uint8_t byte;
     const uint16_t d = q4_group(x, t, byte);
-    const long long page = (long long) table[pos / page_size];
-    if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
-    if (host.k_q4 != nullptr)
-        q4_store(is_v ? host.v_q4 : host.k_q4, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t,
-                 d, byte);
+    const long long page = table != nullptr ? (long long) table[pos / page_size] : -1ll;
+    uint8_t* vram_dst = is_v ? v_q4 : k_q4;
+    if (page >= 0 && vram_dst != nullptr)
+        q4_store(vram_dst, (page * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
+    uint8_t* host_dst = is_v ? host.v_q4 : host.k_q4;
+    if (host_dst != nullptr)
+        q4_store(host_dst, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
 }
 
 // The prompt path: grid (T, kv_heads, groups), K then V; also into the staging pool (identity layout) when given.
@@ -130,11 +136,15 @@ __global__ void kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* _
     const float x = (is_v ? V : K)[t * (kv_heads * head_dim) + h * head_dim + b * QK4_0 + th];
     uint8_t byte;
     const uint16_t d = q4_group(x, th, byte);
-    const long long page = (long long) table[pos / page_size];
+    const long long page = table != nullptr ? (long long) table[pos / page_size] : -1ll;
     const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-    if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, th, d, byte);
-    if (host.k_q4 != nullptr) q4_store(is_v ? host.v_q4 : host.k_q4, row_id, b, th, d, byte);
-    if (stage.k_q4 != nullptr) q4_store(is_v ? stage.v_q4 : stage.k_q4, row_id, b, th, d, byte);
+    uint8_t* vram_dst = is_v ? v_q4 : k_q4;
+    if (page >= 0 && vram_dst != nullptr)
+        q4_store(vram_dst, (page * kv_heads + h) * page_size + (pos % page_size), b, th, d, byte);
+    uint8_t* host_dst = is_v ? host.v_q4 : host.k_q4;
+    if (host_dst != nullptr) q4_store(host_dst, row_id, b, th, d, byte);
+    uint8_t* stage_dst = is_v ? stage.v_q4 : stage.k_q4;
+    if (stage_dst != nullptr) q4_store(stage_dst, row_id, b, th, d, byte);
 }
 
 // Gather step[kStepWidth] cells into FP16 scratch (the non-fused attention paths)
@@ -197,7 +207,9 @@ void kv_append_q4_steps(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table,
                         void* stream, const KvHostPools* host) {
     if (n_steps <= 0) return;
     need_256(s, "kv_append_q4");
-    const int planes = (v_q4 == nullptr || (v_q4 == k_q4 && vcur == kcur)) ? 1 : 2;
+    const bool has_v = (v_q4 != nullptr) || (host != nullptr && host->v_q4 != nullptr);
+    const bool same_kv = (vcur == kcur) && (v_q4 == k_q4) && (host == nullptr || host->v_q4 == host->k_q4);
+    const int planes = (!has_v || same_kv) ? 1 : 2;
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0), (unsigned) (n_steps * planes));
     kv_append_q4_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(
         k_q4, v_q4, page_table, step, step_stride, planes, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
