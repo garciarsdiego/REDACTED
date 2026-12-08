@@ -5484,6 +5484,7 @@ int main(int argc, char** argv) {
             };
             set_if_unset("STRATA_LOW_VRAM_6G", "1");
             set_if_unset("STRATA_SPEC_COST", "1");
+            set_if_unset("STRATA_PREFILL_WARM", "0");
             if (!o.kv_given) o.kv = "k8v4";
             // Elastic 64K KV default under --vram-profile 6g (verified against vmm_available() right after
             // cudaSetDevice(primary_device) below). Explicit --no-kv-grow, STRATA_KV_GROW=0, or explicit
@@ -5612,8 +5613,10 @@ int main(int argc, char** argv) {
         o.spec = std::max(o.spec, std::min(o.lookup_max_t, strata::kernels::kVerifyLongT));
     }
     if (low_vram_6g) {
+        const char* pfw_env = std::getenv("STRATA_PREFILL_WARM");
+        const bool pfw_off = pfw_env != nullptr && pfw_env[0] == '0';
         std::fprintf(stderr, "strata generate: 6 GB VRAM profile active (effective %.2f GiB): %s, kv=%s%s, "
-                             "max_context=%lld, mtp_window=%lld, spec=%d%s, lookup_max_t=%d, SPEC_COST=1 "
+                             "max_context=%lld, mtp_window=%lld, spec=%d%s, lookup_max_t=%d, SPEC_COST=1%s "
                              "(--vram-profile off or STRATA_LOW_VRAM_6G=0 disables)\n",
                      (double) low_vram_6g_eff_b / 1073741824.0,
                      o.draft == "dflash2" ? "DFlash2 6G defaults (HEAD=native if no vocab, draft_conf=0.50)"
@@ -5622,7 +5625,7 @@ int main(int argc, char** argv) {
                      (long long) o.max_context, (long long) o.mtp_window,
                      o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec,
                      o.draft == "dflash2" ? (std::string(", draft_conf=") + std::to_string(o.draft_conf).substr(0, 4)).c_str() : "",
-                     o.lookup_max_t);
+                     o.lookup_max_t, pfw_off ? ", PREFILL_WARM=0" : "");
     }
     // --lookup-chain (opt-in): the MTP keeps its windows; a lookup chained after its drafts may lengthen one by up to K.
     // Sized from the cap actually in force: the suffix block above may already have raised --spec to --spec+2, so sizing
@@ -10145,9 +10148,16 @@ int main(int argc, char** argv) {
             ? ((int64_t) strata::prefill::Prefill::bytes_needed(g, ss, 256) + blob - 1) / blob + g_lend_keep : 1;
         // #4474 / #6128: what the load allocates after the cache that no setting prices (cuBLAS, DEQUANT_SIDE, 12-tok
         // verify buffers, CUDA graph captures) came out of the reserve, so a card ended under the reserve it was asked
-        // to keep. On Windows WDDM discrete GPUs, price kWddmLateAllocMib (384 MiB) so post-load free VRAM stays above
-        // the WDDM floor after all late allocations and graph captures.
-        const int64_t late_mib = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib);
+        // to keep. On Windows WDDM discrete GPUs, price kWddmLateAllocMib so post-load free VRAM stays above the WDDM
+        // floor after all late allocations and graph captures. When STRATA_PREFILL_WARM=0 skipped early cuBLAS module
+        // pre-warming, cuBLAS initializes lazily after expert cache auto (~148 MiB at init + ~38 MiB on first prompt
+        // GEMM on CUDA), so add 192 MiB to late_mib to keep free VRAM strictly >= reserve both after graph capture
+        // and after the first prompt while still reclaiming the unused warm-up headroom and startup time.
+        int64_t late_mib = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        if (const char* pfw_env = std::getenv("STRATA_PREFILL_WARM"); pfw_env != nullptr && pfw_env[0] == '0')
+            late_mib += 192;
+#endif
         strata::core::AutoCacheSlots auto_slots = strata::core::auto_cache_slots(
             (int64_t) free_b, reserve, blob, min_slots, late_mib);
         post_cache_late_b = auto_slots.late_priced ? (late_mib << 20) : 0;
@@ -13428,6 +13438,10 @@ int main(int argc, char** argv) {
         if (share_pool && share_layout && share_has_work && !stages.empty() && multi_gpu && std::getenv("STRATA_PREFILL_CPU_SHARE") == nullptr)
             std::fprintf(stderr, "strata serve: layer split of two cards: the CPU prefill share is armed by default, as on one card (STRATA_SPLIT_CPU_SHARE=0 turns it off)\n");
         void* borrow = nullptr;
+        void*& pf_borrow_ptr = borrow;    // immune to local `bool borrow` shadowing inside the serve request loop
+        const int64_t alias_req_chunk_cap = (!o.prefill_auto && o.prefill_chunk > 0)
+            ? std::min<int64_t>(2048, o.prefill_chunk)
+            : 2048;
         uint64_t borrow_bytes = 0;
         int32_t lend_first = -1;          // the first slot the prompt path may borrow (its largest chunk)
         // ---- WHO BORROWS, AND FROM WHOSE CACHE.  One entry per prompt path: CUDA0's (layers [0, split_at[0]),
@@ -13852,10 +13866,13 @@ int main(int argc, char** argv) {
         // pf_parts is empty when there is no VRAM expert tier (no --expert-profile, or no VRAM left for it): the alias has
         // nothing to borrow then, and the verifier below stops the start with its own "--expert-profile" error.  It read
         // pf_parts[0] before and ended in a SIGSEGV instead (found on p2003 with #5188's gate).
+        // Physical VRAM budget inside native_head's freed weight buffer (e.g. 398 MiB on Qwen4-35B-A3B).
+        // Prefill::init() also takes ~64 MiB for its cuBLAS handle + ~8 MiB for host/PLE/identity buffers
+        // outside Alloc, so reserve 88 MiB (leaving ~310 MiB for Alloc's spilled cudaMallocs).
         auto alias_head_spill_cap = [&]() -> uint64_t {
             const uint64_t hb = native_head.weight_bytes();
-            constexpr uint64_t kMargin = 64ull << 20;   // keep 64 MiB safety margin inside freed head VRAM for 2 MiB rounding
-            return hb > kMargin ? hb - kMargin : 0ull;
+            constexpr uint64_t kFixedInit = 88ull << 20;
+            return hb > kFixedInit ? hb - kFixedInit : 0ull;
         };
         auto alias_pick_layout = [&](int64_t min_first, int64_t max_chunk, int64_t& out_chunk, int32_t& out_first) -> bool {
             if (pf_parts.empty()) return false;
@@ -13863,22 +13880,58 @@ int main(int argc, char** argv) {
             const int64_t total_slots = p0.cache->slots();
             const int64_t clamped_min = std::clamp<int64_t>(min_first, 0, total_slots);
             const uint64_t avail_borrow = clamped_min < total_slots ? part_bytes(p0, (int32_t) clamped_min) : 0ull;
-            const uint64_t spill_cap = alias_head_spill_cap();
+            const uint64_t phys_cap = alias_head_spill_cap();
+            const uint64_t max_blob = (uint64_t) std::max<int64_t>(1, nibble_max_slot_bytes());
+            constexpr uint64_t kPage = 2ull << 20;
+            const uint64_t blob_round_extra = ((max_blob + kPage - 1) & ~(kPage - 1)) - max_blob;
             static constexpr int64_t kCands[] = {2048, 1536, 1024, 512, 256};
             for (const int64_t c : kCands) {
                 if (c > max_chunk) continue;
                 const uint64_t need = strata::prefill::Prefill::bytes_needed(g, ss, c, srcp != nullptr);
-                if (need > avail_borrow + spill_cap) continue;
-                const uint64_t need_borrow = need > spill_cap ? (need - spill_cap) : 0ull;
-                const int64_t want_slots = need_borrow > 0 ? cache_slots_for(*p0.cache, need_borrow) : 0;
-                const int64_t first = want_slots > 0
-                    ? std::max<int64_t>(clamped_min, total_slots - want_slots)
-                    : total_slots;
-                out_chunk = c;
-                out_first = first < total_slots ? (int32_t) first : -1;
-                return true;
+                // Case 1: Fits 100% inside borrowed expert-cache slots (0 MiB Alloc spill).
+                if (need <= avail_borrow) {
+                    const int64_t want_slots = cache_slots_for(*p0.cache, need);
+                    const int64_t first = std::max<int64_t>(clamped_min, total_slots - want_slots);
+                    out_chunk = c;
+                    out_first = first < total_slots ? (int32_t) first : -1;
+                    return true;
+                }
+                // Case 2: Hybrid borrow + head-spill.
+                // Alloc::take latches spilled=true as soon as any single allocation (notably m.region) exceeds
+                // remaining borrow, abandoning the unused borrow tail and spilling m.region + every separate
+                // ring-slot cudaMalloc (each rounding up to 2 MiB). Require borrow to cover pre_region + m.region
+                // (bounded conservatively by bytes_needed_no_ring - (c * n_embd * 4 + 16 MiB)) AND cap the remaining
+                // logical spill so physical VRAM (including 2 MiB rounding of spilled ring + post-region buffers)
+                // stays strictly <= phys_cap (i.e. total sp.init() drop <= native_head.weight_bytes()).
+                const uint64_t no_ring = strata::prefill::Prefill::bytes_needed_no_ring(g, ss, c, srcp != nullptr);
+                const uint64_t ring_bytes = need > no_ring ? (need - no_ring) : 0ull;
+                const uint64_t n_ring = ring_bytes / max_blob;
+                const uint64_t post_round = n_ring * blob_round_extra + (16ull << 20);
+                const uint64_t logical_spill_cap = phys_cap > post_round ? (phys_cap - post_round) : 0ull;
+                const uint64_t post_no_ring = (uint64_t) c * (uint64_t) g.n_embd * 4ull + (16ull << 20);
+                const uint64_t region_end_est = no_ring > post_no_ring ? (no_ring - post_no_ring) : 0ull;
+                const uint64_t need_borrow = std::min<uint64_t>(
+                    need, std::max<uint64_t>(need > logical_spill_cap ? (need - logical_spill_cap) : 0ull, region_end_est));
+                if (need_borrow <= avail_borrow) {
+                    const int64_t want_slots = need_borrow > 0 ? cache_slots_for(*p0.cache, need_borrow) : 0;
+                    const int64_t first = want_slots > 0
+                        ? std::max<int64_t>(clamped_min, total_slots - want_slots)
+                        : total_slots;
+                    out_chunk = c;
+                    out_first = first < total_slots ? (int32_t) first : -1;
+                    return true;
+                }
+                // Case 3: Small chunk that fits wholly inside the freed head as owned buffers (1 contiguous ring alloc).
+                const uint64_t owned_need = strata::prefill::Prefill::bytes_needed_owned(g, ss, c, srcp != nullptr);
+                if (owned_need <= phys_cap) {
+                    out_chunk = c;
+                    out_first = -1;
+                    return true;
+                }
             }
-            out_chunk = 512;
+            // Fallback: borrow all available slots above clamped_min for a 256-token chunk so GEMM scratch + pre-region
+            // stay inside the expert-cache loan rather than spilling the entire owned layout into VRAM.
+            out_chunk = 256;
             out_first = clamped_min < total_slots ? (int32_t) clamped_min : -1;
             return false;
         };
@@ -13888,28 +13941,28 @@ int main(int argc, char** argv) {
             int64_t kv_floor = strata::core::kv_grow_default_floor_slots(low_vram_6g, total_slots);
             if (const char* v = std::getenv("STRATA_KV_GROW_FLOOR"); v != nullptr && std::atoll(v) > 0) kv_floor = std::atoll(v);
             if (strata::core::qsa_kv_elastic()) {
-                // Protect kvg.from_cache (top > floor): keep an evictable band below lend_first so elastic 64K KV
-                // ALWAYS trades slots from ExpertCache rather than allocating net-new VRAM past 6 GB!
-                const int64_t reserve_kv = std::min<int64_t>(128, std::max<int64_t>(1, total_slots / 4));
-                alias_min_first = strata::core::kv_grow_protected_top(total_slots, total_slots, kv_floor, reserve_kv);
+                // Protect kvg.from_cache (top > floor): kvg.max_top dynamically expands kvg.top on demand whenever
+                // context grows past 4K, so keeping at least 1 slot above kv_floor guarantees kvg.from_cache = true
+                // while unlocking full chunk=2048 without m.region spill at startup/3K/17K.
+                alias_min_first = strata::core::kv_grow_protected_top(total_slots, total_slots, kv_floor, 1);
             } else {
                 alias_min_first = total_slots > 1 ? 1 : 0;
             }
-            int64_t alias_chunk = 2048;
+            int64_t alias_chunk = alias_req_chunk_cap;
             int32_t alias_first = -1;
-            alias_pick_layout(alias_min_first, 2048, alias_chunk, alias_first);
+            alias_pick_layout(alias_min_first, alias_req_chunk_cap, alias_chunk, alias_first);
             for (PfPart& p : pf_parts) {
                 p.first = alias_first;
                 p.first_now = alias_first;
             }
             o.prefill_chunk = alias_chunk;
             lend_first = pf_parts[0].first;
-            borrow = lend_first >= 0 ? xcache.device_slot(lend_first) : nullptr;
+            pf_borrow_ptr = lend_first >= 0 ? xcache.device_slot(lend_first) : nullptr;
             borrow_bytes = lend_first >= 0 ? part_bytes(pf_parts[0], lend_first) : 0;
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
             std::fprintf(stderr, "strata serve: prompt chunk head alias: %lld tokens with %lld MiB borrowed (first slot %d of %lld) "
-                                 "and %lld MiB head spill cap (%lld MiB free with head resident)\n",
+                                 "and %lld MiB physical head spill cap (%lld MiB free with head resident)\n",
                          (long long) o.prefill_chunk, (long long) (borrow_bytes >> 20), (int) lend_first,
                          (long long) total_slots, (long long) (alias_head_spill_cap() >> 20), (long long) (free_b >> 20));
         }
@@ -14129,7 +14182,7 @@ int main(int argc, char** argv) {
             if (room_here) room_path = &sp;
             sp.set_ring_room(room_here ? mtp_room_slots : 0);
             sp.set_ring_room_base(room_here ? mtp.experts_base() : nullptr, room_here ? mtp.experts_bytes() : 0);
-            if (!sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes,
+            if (!sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, pf_borrow_ptr, borrow_bytes,
                          o.prefill_head_alias))
                 return err.find("do not fit") != std::string::npos ? 2 : 1;
             if (mtp_room_slots > 0 && room_path == nullptr)   // the drafter's card holds none of the prompt paths
@@ -14203,6 +14256,7 @@ int main(int argc, char** argv) {
             int64_t next = 0;
             for (const int64_t c : kStepChunks)
                 if (c < o.prefill_chunk) { next = c; break; }
+            if (next == 0 && o.prefill_head_alias && o.prefill_chunk > 256) next = 256;
             if (r == 2 && next > 0) {
                 std::fprintf(stderr, "strata serve: %s: trying a %lld-token chunk\n", err.c_str(), (long long) next);
                 // start the prompt paths over (a failed init may hold buffers), and consume the failed allocation's
@@ -23395,7 +23449,7 @@ int main(int argc, char** argv) {
                 const auto head_t0 = Clock::now();
                 const int64_t min_first = (kvg.on && kvg.from_cache && kvg.lo < kvg.top)
                     ? kvg.top
-                    : (kvg.on && kvg.from_cache ? kvg.init_top : alias_min_first);
+                    : alias_min_first;
                 if (fresh_tok < head_alias_min_tokens && req_imgs.empty() && native_head.loaded() && !pf_parts.empty()) {
                     const int64_t small_c = std::min<int64_t>(512, std::max<int64_t>(256, ((fresh_tok + 255) / 256) * 256));
                     const int64_t need_s = part_slots(pf_parts[0], small_c);
@@ -23407,7 +23461,7 @@ int main(int argc, char** argv) {
                             pf_parts[0].first = first_s;
                             pf_parts[0].first_now = first_s;
                             lend_first = first_s;
-                            borrow = xcache.device_slot(first_s);
+                            pf_borrow_ptr = xcache.device_slot(first_s);
                             borrow_bytes = part_bytes(pf_parts[0], first_s);
                             o.prefill_chunk = small_c;
                             arm_prompt_helpers();
@@ -23428,6 +23482,7 @@ int main(int argc, char** argv) {
                 }
                 const int64_t max_c = std::min<int64_t>(alias_startup_chunk,
                     std::max<int64_t>(512, ((fresh_tok + 255) / 256) * 256));
+                static constexpr int64_t kAliasStepChunks[] = {2048, 1536, 1024, 512, 256};
                 int64_t try_c = max_c;
                 for (;;) {
                     int64_t picked_c = try_c;
@@ -23438,14 +23493,14 @@ int main(int argc, char** argv) {
                         pf_parts[0].first_now = picked_f;
                     }
                     lend_first = picked_f;
-                    borrow = lend_first >= 0 ? xcache.device_slot(lend_first) : nullptr;
+                    pf_borrow_ptr = lend_first >= 0 ? xcache.device_slot(lend_first) : nullptr;
                     borrow_bytes = lend_first >= 0 ? part_bytes(pf_parts[0], lend_first) : 0;
                     o.prefill_chunk = picked_c;
                     sp.reset();
                     const int r = init_prompt_paths();
                     if (r == 0) break;
                     int64_t next_c = 0;
-                    for (const int64_t c : kStepChunks)
+                    for (const int64_t c : kAliasStepChunks)
                         if (c < picked_c) { next_c = c; break; }
                     if (r == 2 && next_c > 0) {
                         sp.reset();
