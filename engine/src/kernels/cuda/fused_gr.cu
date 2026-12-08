@@ -222,7 +222,10 @@ __global__ void __launch_bounds__(THREADS) gr_down_kernel(FusedGrArgs a) {
     }
 }
 
-template <bool Q8 = false>
+struct GrQ81 { half2 ds; int8_t qs[32]; };
+static_assert(UP_COLS == 32, "one single-token up block owns a complete q8_1 group");
+
+template <bool Q8 = false, bool WRITE_Q8 = false>
 __global__ void __launch_bounds__(THREADS) gr_up_kernel(FusedGrArgs a) {
     __shared__ __align__(16) float lo[LR];
     __shared__ float g[HC][UP_COLS];
@@ -253,7 +256,22 @@ __global__ void __launch_bounds__(THREADS) gr_up_kernel(FusedGrArgs a) {
         float s = 0.0f;
 #pragma unroll
         for (int c = 0; c < HC; ++c) s += g[c][t];
-        a.mixed[d0 + t] = s / (float) HC;
+        const float xi = s / (float) HC;
+        a.mixed[d0 + t] = xi;
+        if constexpr (WRITE_Q8) {
+            // Fused T=1 Q8_1 output: warp 0 (t < 32) owns all 32 columns of this Q8_1 block in registers
+            // (no global reload, no q8_cnt atomics, CUDA-Graph safe, bit-exact with native_quantize_q8_1).
+            float amax = fabsf(xi), sum = xi;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            const float d = q8_1_finite(q81_div(amax, 127.0f));
+            const int8_t q = q8_1_quant(xi, d, amax);
+            GrQ81* y = reinterpret_cast<GrQ81*>(a.q8_mixed) + d0 / 32;
+            y->qs[t] = q;
+            if (t == 0) y->ds = q8_1_ds(d, sum);
+        }
     }
 }
 
@@ -270,7 +288,6 @@ struct GrMulti {
 // incremented after the block's writes are fenced, reset by that block for the next launch) reads the 32 values back
 // and quantizes them with native_quantize_q8_1_kernel's quantizer: one warp per token, the same XOR-tree max and sum,
 // d = amax / 127, roundf(x / d), ds = (d, sum) - the bytes the separate launch writes.
-struct GrQ81 { half2 ds; int8_t qs[32]; };
 static_assert(2 * 16 == 32, "two up blocks per q8_1 group");
 template <int BLOCKS_PER_Q8 = 2>
 __device__ __forceinline__ void gr_q8_tail_n(const GrMulti& m, int d0) {
@@ -6760,12 +6777,15 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
             cudaFuncSetAttribute(gr_down_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) down_smem);
         });
     }
+    const bool write_q8 = a.q8_mixed != nullptr;
     if (a.s_down != nullptr) {   // STRATA_HC_REQ8
         gr_down_kernel<true><<<DOWN_BLOCKS + 1, THREADS, down_smem, st>>>(a);
-        gr_up_kernel<true><<<UP_BLOCKS, THREADS, 0, st>>>(a);
+        if (write_q8) gr_up_kernel<true, true><<<UP_BLOCKS, THREADS, 0, st>>>(a);
+        else gr_up_kernel<true, false><<<UP_BLOCKS, THREADS, 0, st>>>(a);
     } else {
-        gr_down_kernel<<<DOWN_BLOCKS + 1, THREADS, down_smem, st>>>(a);
-        gr_up_kernel<<<UP_BLOCKS, THREADS, 0, st>>>(a);
+        gr_down_kernel<false><<<DOWN_BLOCKS + 1, THREADS, down_smem, st>>>(a);
+        if (write_q8) gr_up_kernel<false, true><<<UP_BLOCKS, THREADS, 0, st>>>(a);
+        else gr_up_kernel<false, false><<<UP_BLOCKS, THREADS, 0, st>>>(a);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -6807,8 +6827,11 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4], int* v70 = nullpt
     for (int v = 0; v < 4; ++v) { ok_variant[v] = v == 1; why[v].clear(); }
 
     const size_t n_set = (size_t) TM * (D + D + LR + HC + HC + N);   // R_out, xn, lo, rs, inject, mixed (floats)
+    const size_t q8_bytes = (size_t) (N / 32) * sizeof(GrQ81);
+    const size_t q8_cnt_bytes = (size_t) (N / 32) * sizeof(unsigned);
     const size_t bytes = h_down.size() * 2 + h_up.size() * 2 + h_inj.size() * 2 +
-                         (h_norm.size() + h_R.size() + h_bo.size() + h_ip.size() + nv * n_set) * 4 + 32 * 256;
+                         (h_norm.size() + h_R.size() + h_bo.size() + h_ip.size() + nv * n_set) * 4 +
+                         2 * q8_bytes + q8_cnt_bytes + 40 * 256;
     uint8_t* base = nullptr;
     if (cudaMalloc((void**) &base, bytes) != cudaSuccess) {
         cudaGetLastError();
@@ -6835,6 +6858,9 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4], int* v70 = nullpt
         x.lo = (float*) take((size_t) TM * LR * 4); x.rs = (float*) take((size_t) TM * HC * 4);
         x.inj = (float*) take((size_t) TM * HC * 4); x.mixed = (float*) take((size_t) TM * N * 4);
     }
+    uint8_t* d_q8_multi = (uint8_t*) take(q8_bytes);
+    uint8_t* d_q8_single = (uint8_t*) take(q8_bytes);
+    unsigned* d_q8_cnt = (unsigned*) take(q8_cnt_bytes);
     cudaStream_t st = nullptr;
     bool ok = off <= bytes && cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
               cudaMemcpyAsync(d_down, h_down.data(), h_down.size() * 2, cudaMemcpyHostToDevice, st) == cudaSuccess &&
@@ -6911,7 +6937,15 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4], int* v70 = nullpt
                 m.T = T;
                 launch_multi(m, v - 3, st, nullptr, 0, true);
             }
-            if (T == 1) fused_gr_read(a[3][0], st);
+            if (T == 1) {
+                ok = ok && cudaMemsetAsync(d_q8_multi, 0x5a, q8_bytes, st) == cudaSuccess &&
+                     cudaMemsetAsync(d_q8_single, 0x5a, q8_bytes, st) == cudaSuccess &&
+                     cudaMemsetAsync(d_q8_cnt, 0, q8_cnt_bytes, st) == cudaSuccess;
+                FusedGrArgs q_single = a[3][0];
+                q_single.q8_mixed = d_q8_single;
+                q_single.q8_cnt = nullptr;   // single-token fused write is counter-free
+                fused_gr_read(q_single, st);
+            }
             if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) {
                 why[0] = "a kernel of the check failed";
                 ok = false;
@@ -6920,6 +6954,28 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4], int* v70 = nullpt
             if (ok_variant[2] && !all_same(set[0], set[1], T, apply, why[2])) ok_variant[2] = false;
             if (ok && ok_variant[3] && !all_same(set[0], set[2], T, apply, why[3])) ok_variant[3] = false;
             if (ok && T == 1 && single_ok && !all_same(set[3], set[0], T, apply, why[1])) single_ok = false;
+            if (ok && T == 1 && single_ok) {
+                GrMulti mq;
+                mq.a[0] = a[0][0];
+                mq.a[0].q8_mixed = d_q8_multi;
+                mq.a[0].q8_cnt = d_q8_cnt;
+                mq.xn = set[0].xn;
+                mq.T = 1;
+                launch_multi(mq, kHcPlain, st, nullptr, 0, false);
+                std::vector<uint8_t> hqm(q8_bytes), hqs(q8_bytes);
+                if (cudaGetLastError() != cudaSuccess ||
+                    cudaMemcpyAsync(hqm.data(), d_q8_multi, q8_bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                    cudaMemcpyAsync(hqs.data(), d_q8_single, q8_bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                    cudaStreamSynchronize(st) != cudaSuccess) {
+                    why[0] = "reading back the T=1 q8_mixed check failed";
+                    ok = false;
+                    break;
+                }
+                if (std::memcmp(hqm.data(), hqs.data(), q8_bytes) != 0) {
+                    why[1] = std::string("q8_mixed differs for 1 token") + (apply ? " with the pending write" : "");
+                    single_ok = false;
+                }
+            }
             for (int v = 4; v < nv && ok && ok70; ++v)
                 if (!all_same(set[v - 4], set[v], T, apply, w70)) {
                     static const char* const vname[3] = {"plain", "split", "staged"};

@@ -790,6 +790,149 @@ __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
     }
 }
 
+#if !defined(__HIPCC__)
+// Zero-spill SMEM-cached Q6_K MMVQ (lm_head 248320x2048 & large Q6_K projections, B=1..6):
+// Stages x_q8_1 (swizzled qs + decoded float d) ONCE per CTA into bank-conflict-free shared memory, then each warp
+// evaluates one row with compile-time even/odd 32-bit coalesced ql/qh loads (__shfl_up_sync + __byte_perm, zero
+// divergence, zero OOB reads) and q6_q8_dot_fast in the EXACT 4-way acc[0..3] reduction order of
+// native_q6_k_mmvq_kernel / launch_multi<Q6KTraits> (bitwise identical, 0 B stack/local on sm_86 and sm_120).
+template <bool Aligned4, int NC>
+__device__ __forceinline__ void q6k_smem_block_dot(
+    const uint8_t* __restrict__ bp,
+    const int* __restrict__ s_xq,
+    const float* __restrict__ s_xd,
+    int nb8, int kbx, int lane, int scale_offset, int vh_shift, int qh_word_off,
+    float (&acc)[NC]) {
+    int vl, vh;
+    if constexpr (Aligned4) {
+        vl = __ldg(reinterpret_cast<const int*>(bp) + lane);
+        vh = __ldg(reinterpret_cast<const int*>(bp + 128) + qh_word_off) >> vh_shift;
+    } else {
+        const uint32_t w_ql = __ldg(reinterpret_cast<const uint32_t*>(bp + 2) + lane);
+        uint32_t w_ql_prev = __shfl_up_sync(0xffffffffu, w_ql, 1);
+        if (lane == 0) w_ql_prev = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(bp))) << 16;
+        vl = static_cast<int>(__byte_perm(w_ql_prev, w_ql, 0x5432u));
+
+        const uint8_t* qh_p = bp + 128 + ((lane >> 4) << 5);
+        const int t = lane & 7;
+        const uint32_t w_qh = __ldg(reinterpret_cast<const uint32_t*>(qh_p + 2) + t);
+        uint32_t w_qh_prev = __shfl_up_sync(0xffffffffu, w_qh, 1);
+        if (t == 0) w_qh_prev = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(qh_p))) << 16;
+        vh = static_cast<int>(__byte_perm(w_qh_prev, w_qh, 0x5432u)) >> vh_shift;
+    }
+    const int sc0 = static_cast<int>(__ldg(reinterpret_cast<const int8_t*>(bp + 192 + scale_offset)));
+    const int sc1 = static_cast<int>(__ldg(reinterpret_cast<const int8_t*>(bp + 192 + scale_offset + 4)));
+    const float d = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(bp + 208))));
+
+    const int vi0 = sub32_bytes((vl & 0x0f0f0f0f) | ((vh << 4) & 0x30303030));
+    const int vi1 = sub32_bytes(((vl >> 4) & 0x0f0f0f0f) | (((vh >> 4) << 4) & 0x30303030));
+    const int kby = kbx << 3;
+    const int d_lane = lane >> 3;
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const int blk_base = c * nb8 + kby;
+        const int q_base = blk_base * 8;
+        const int u0 = s_xq[q_base + lane];
+        const int u1 = s_xq[q_base + 32 + lane];
+        const int d_base = blk_base + d_lane;
+        const float d8_0 = s_xd[d_base];
+        const float d8_1 = s_xd[d_base + 4];
+        float sumf = 0.0f;
+        sumf += d8_0 * i2f_small(STRATA_DP4A(vi0, u0, 0) * sc0 + kI2fMagic);
+        sumf += d8_1 * i2f_small(STRATA_DP4A(vi1, u1, 0) * sc1 + kI2fMagic);
+        acc[c] += d * sumf;
+    }
+}
+
+template <int NC>
+__launch_bounds__(4 * WARP)
+__global__ void native_q6_k_smem_mmvq_kernel(
+    const Q6KBlock* __restrict__ w,
+    const Q81Block* __restrict__ x,
+    float* __restrict__ y,
+    int n_in, int n_out) {
+    extern __shared__ uint8_t smem[];
+    const int nb8 = n_in >> 5;
+    int* s_xq = reinterpret_cast<int*>(smem);
+    float* s_xd = reinterpret_cast<float*>(s_xq + NC * nb8 * 8);
+
+    const int tid = int(threadIdx.x);
+    const int total_words = NC * nb8 * 8;
+    for (int idx = tid; idx < total_words; idx += 4 * WARP) {
+        const int blk_all = idx >> 3;
+        const int p = idx & 7;
+        const int c = blk_all / nb8;
+        const int blk = blk_all - c * nb8;
+        // Swizzle local Q8_1 block bits 1 and 2 so Q6_K's (0,1,4,5) and (2,3,6,7) groups become contiguous
+        // 32-lane linear SMEM reads with zero bank conflicts.
+        const int dst_blk = (blk & ~7) | (((blk & 2) << 1) | ((blk & 4) >> 1) | (blk & 1));
+        const Q81Block& xb = x[blk_all];
+        s_xq[(c * nb8 + dst_blk) * 8 + p] = reinterpret_cast<const int*>(xb.qs)[p];
+        if (p == 0) s_xd[c * nb8 + dst_blk] = __low2float(xb.ds);
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row = int(blockIdx.x) * 4 + warp;
+    if (row >= n_out) return;
+
+    const int bpr = n_in >> 8;
+    const uint8_t* row_ptr = reinterpret_cast<const uint8_t*>(w) + std::size_t(row) * std::size_t(bpr) * sizeof(Q6KBlock);
+    const int scale_offset = 8 * (lane >> 4) + ((lane >> 2) & 3);
+    const int vh_shift = ((lane >> 3) & 1) << 1;
+    const int qh_word_off = ((lane >> 4) << 3) + (lane & 7);
+
+    float acc0[NC], acc1[NC], acc2[NC], acc3[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        acc0[c] = 0.0f;
+        acc1[c] = 0.0f;
+        acc2[c] = 0.0f;
+        acc3[c] = 0.0f;
+    }
+
+    int m0 = 0;
+    for (; m0 + 4 <= bpr; m0 += 4) {
+        q6k_smem_block_dot<true,  NC>(row_ptr + std::size_t(m0 + 0) * sizeof(Q6KBlock), s_xq, s_xd, nb8, m0 + 0, lane, scale_offset, vh_shift, qh_word_off, acc0);
+        q6k_smem_block_dot<false, NC>(row_ptr + std::size_t(m0 + 1) * sizeof(Q6KBlock), s_xq, s_xd, nb8, m0 + 1, lane, scale_offset, vh_shift, qh_word_off, acc1);
+        q6k_smem_block_dot<true,  NC>(row_ptr + std::size_t(m0 + 2) * sizeof(Q6KBlock), s_xq, s_xd, nb8, m0 + 2, lane, scale_offset, vh_shift, qh_word_off, acc2);
+        q6k_smem_block_dot<false, NC>(row_ptr + std::size_t(m0 + 3) * sizeof(Q6KBlock), s_xq, s_xd, nb8, m0 + 3, lane, scale_offset, vh_shift, qh_word_off, acc3);
+    }
+    if (m0 < bpr) {
+        q6k_smem_block_dot<true,  NC>(row_ptr + std::size_t(m0 + 0) * sizeof(Q6KBlock), s_xq, s_xd, nb8, m0 + 0, lane, scale_offset, vh_shift, qh_word_off, acc0);
+        q6k_smem_block_dot<false, NC>(row_ptr + std::size_t(m0 + 1) * sizeof(Q6KBlock), s_xq, s_xd, nb8, m0 + 1, lane, scale_offset, vh_shift, qh_word_off, acc1);
+    }
+
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        float s = acc0[c];
+        s += acc1[c];
+        s += acc2[c];
+        s += acc3[c];
+        s = warp_sum(s);
+        if (lane == 0) y[std::size_t(c) * n_out + row] = s;
+    }
+}
+
+static int q6k_smem_mode() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_Q6K_SMEM");
+        return (e != nullptr && e[0] != '\0') ? std::atoi(e) : 1;
+    }();
+    return v;
+}
+
+static bool q6k_smem_eligible(int n_in, int n_out, int ncols, const void* weights) {
+    if (q6k_smem_mode() == 0 || ncols < 1 || ncols > 6) return false;
+    if (n_in < 512 || (n_in % 512) != 0 || n_out < 256) return false;
+    if (weights != nullptr && (reinterpret_cast<std::uintptr_t>(weights) & 3u) != 0u) return false;
+    const std::size_t smem_bytes =
+        std::size_t(ncols) * std::size_t(n_in / 32) * (8 * sizeof(int) + sizeof(float));
+    return smem_bytes <= 40u * 1024u;
+}
+#endif
+
 // The four 32-element formats use native two-byte loads and VDR=2. The affine
 // Q4_0/Q5_0 correction consumes the original-input sum stored in Q8_1, exactly
 // as the pinned CUDA dot does; a signed-integer code substitution would differ.
@@ -3673,6 +3816,27 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_stream(stream);
     if (rdna_q6k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     STRATA_WAVE_MMVQ(Q6KTraits)
+#if !defined(__HIPCC__)
+    if (g_multi_exact && q6k_smem_eligible(n_in, n_out, ncols, weights)) {
+        const auto* w = static_cast<const Q6KBlock*>(weights);
+        const auto* x = static_cast<const Q81Block*>(x_q8_1);
+        const auto s = static_cast<cudaStream_t>(stream);
+        const std::size_t smem_bytes =
+            std::size_t(ncols) * std::size_t(n_in / 32) * (8 * sizeof(int) + sizeof(float));
+        const unsigned blocks = unsigned((std::size_t(n_out) + 3) / 4);
+        switch (ncols) {
+        case 1: native_q6_k_smem_mmvq_kernel<1><<<blocks, 4 * WARP, smem_bytes, s>>>(w, x, y, n_in, n_out); break;
+        case 2: native_q6_k_smem_mmvq_kernel<2><<<blocks, 4 * WARP, smem_bytes, s>>>(w, x, y, n_in, n_out); break;
+        case 3: native_q6_k_smem_mmvq_kernel<3><<<blocks, 4 * WARP, smem_bytes, s>>>(w, x, y, n_in, n_out); break;
+        case 4: native_q6_k_smem_mmvq_kernel<4><<<blocks, 4 * WARP, smem_bytes, s>>>(w, x, y, n_in, n_out); break;
+        case 5: native_q6_k_smem_mmvq_kernel<5><<<blocks, 4 * WARP, smem_bytes, s>>>(w, x, y, n_in, n_out); break;
+        case 6: native_q6_k_smem_mmvq_kernel<6><<<blocks, 4 * WARP, smem_bytes, s>>>(w, x, y, n_in, n_out); break;
+        default: break;
+        }
+        launch_check();
+        return;
+    }
+#endif
     if (ncols > 1) {
         launch_multi<Q6KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -4100,10 +4264,18 @@ constexpr IlRows58 kIlRows58_70[] = {   // V100-SXM2-16GB (200W/1020MHz, two run
     {14, {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q6_K
     {11, {{0, 1, 2, 1, 1}, {1, 2, 2, 2, 2}, {1, 2, 2, 2, 2}, {1, 2, 1, 1, 1}}},   // Q3_K
 };
+constexpr IlRows58 kIlRows58_86[] = {   // RTX 30-series (sm_86): DFlash2 spec=6 verify window (B=5..8); rows 4 runs as 2
+    {23, {{0, 0, 2, 2, 2}, {0, 0, 2, 2, 2}, {0, 0, 2, 1, 1}, {0, 0, 1, 1, 1}}},   // IQ4_XS
+    {12, {{0, 0, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q4_K (cls=1 at B=5 stays 0)
+    {13, {{0, 0, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q5_K
+    {14, {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q6_K
+    {11, {{0, 2, 2, 2, 2}, {0, 2, 2, 1, 2}, {0, 2, 1, 1, 1}, {1, 1, 1, 1, 1}}},   // Q3_K
+};
 struct Il58Arch { int cc; const IlRows58* t; size_t n; };
 constexpr Il58Arch kIl58Arch[] = {
     {70, kIlRows58_70, sizeof(kIlRows58_70) / sizeof(IlRows58)},
     {80, kIlRows58_80, sizeof(kIlRows58_80) / sizeof(IlRows58)},
+    {86, kIlRows58_86, sizeof(kIlRows58_86) / sizeof(IlRows58)},
     {120, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},
     {1201, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},   // a 12.0 card with 80+ SMs (il_cc)
 };
