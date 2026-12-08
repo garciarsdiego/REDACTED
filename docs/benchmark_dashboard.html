@@ -1,0 +1,535 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Strata v4 — Benchmark Interativo (Qwen4-35B-A3B em 6 GB VRAM)</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    /* Fallback theme tokens when opened standalone in a browser / GitHub Pages */
+    html[data-standalone="dark"] {
+      --background: #0d1117;
+      --card: #161b22;
+      --border: #30363d;
+      --foreground: #e6edf3;
+      --muted-foreground: #8b949e;
+      --placeholder: #6e7681;
+      --code-foreground: #79c0ff;
+      --primary: #2f81f7;
+      --primary-foreground: #ffffff;
+      --success: #3fb950;
+      --warning: #d29922;
+      --error: #f85149;
+      --chart-1: #58a6ff;
+      --chart-2: #a371f7;
+    }
+    html[data-standalone="light"] {
+      --background: #f6f8fa;
+      --card: #ffffff;
+      --border: #d0d7de;
+      --foreground: #1f2328;
+      --muted-foreground: #59636e;
+      --placeholder: #8c959f;
+      --code-foreground: #0969da;
+      --primary: #0969da;
+      --primary-foreground: #ffffff;
+      --success: #1a7f37;
+      --warning: #9a6700;
+      --error: #cf222e;
+      --chart-1: #0969da;
+      --chart-2: #8250df;
+    }
+    body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+    .heat-best {
+      background: color-mix(in srgb, var(--success) 22%, transparent);
+      color: var(--foreground);
+      font-weight: 700;
+    }
+    .heat-good { background: color-mix(in srgb, var(--success) 11%, transparent); }
+    .heat-mid  { background: color-mix(in srgb, var(--warning) 13%, transparent); }
+    .heat-low  { background: color-mix(in srgb, var(--error) 16%, transparent); }
+    .heat-worst {
+      background: color-mix(in srgb, var(--error) 26%, transparent);
+      font-weight: 600;
+    }
+    .badge-measured {
+      background: color-mix(in srgb, var(--success) 16%, transparent);
+      color: var(--success);
+      border: 1px solid color-mix(in srgb, var(--success) 35%, transparent);
+    }
+    .badge-sim {
+      background: color-mix(in srgb, var(--chart-2) 16%, transparent);
+      color: var(--chart-2);
+      border: 1px solid color-mix(in srgb, var(--chart-2) 35%, transparent);
+    }
+    .badge-doc {
+      background: color-mix(in srgb, var(--warning) 16%, transparent);
+      color: var(--warning);
+      border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
+    }
+    .badge-oom {
+      background: color-mix(in srgb, var(--error) 18%, transparent);
+      color: var(--error);
+      border: 1px solid color-mix(in srgb, var(--error) 35%, transparent);
+    }
+    .tab-active {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+    .tab-inactive {
+      background: var(--card);
+      color: var(--muted-foreground);
+      border-color: var(--border);
+    }
+    .tab-inactive:hover {
+      color: var(--foreground);
+      border-color: var(--primary);
+    }
+    .bar-fill { transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1); }
+    th.sortable { cursor: pointer; user-select: none; }
+    th.sortable:hover { color: var(--foreground); }
+  </style>
+  <script>
+    (function () {
+      const root = document.documentElement;
+      if (!getComputedStyle(root).getPropertyValue("--background").trim()) {
+        const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        root.setAttribute("data-standalone", prefersDark ? "dark" : "light");
+      }
+    })();
+  </script>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0">
+  <div class="max-w-7xl mx-auto px-3 sm:px-6 py-5 space-y-5 min-w-0">
+
+    <!-- Header -->
+    <header class="flex flex-col md:flex-row md:items-end justify-between gap-3 pb-4 border-b border-[var(--border)]">
+      <div class="space-y-1 min-w-0">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="px-2 py-0.5 rounded-full text-xs font-semibold badge-measured">RTX 3060 Laptop 6 GB Real</span>
+          <span class="px-2 py-0.5 rounded-full text-xs font-medium bg-[var(--card)] border border-[var(--border)] text-[var(--muted-foreground)]">i7-11800H · 64 GB DDR4-3200 · SSD SATA</span>
+        </div>
+        <h1 class="text-xl sm:text-2xl font-bold tracking-tight">Qwen4-35B-A3B (+20B Engram) — Comparativo Interativo de Engines</h1>
+        <p class="text-xs sm:text-sm text-[var(--muted-foreground)]">
+          Strata v1→v4 (<code class="text-[var(--code-foreground)]">garciarsdiego/Strata</code>) vs. <code class="text-[var(--code-foreground)]">qwen4-bare</code> (from-zero) vs. engines públicas documentadas em 6–8 GB VRAM e referências de escala.
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-2 text-xs">
+        <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[var(--card)] border border-[var(--border)]">
+          <span class="w-2.5 h-2.5 rounded-sm" style="background: var(--success);"></span> Melhor
+        </span>
+        <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[var(--card)] border border-[var(--border)]">
+          <span class="w-2.5 h-2.5 rounded-sm" style="background: var(--warning);"></span> Intermediário
+        </span>
+        <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[var(--card)] border border-[var(--border)]">
+          <span class="w-2.5 h-2.5 rounded-sm" style="background: var(--error);"></span> Pior / Gargalo
+        </span>
+        <button id="theme-toggle" class="hidden px-2.5 py-1 rounded-md bg-[var(--card)] border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)]">
+          Alternar Tema
+        </button>
+      </div>
+    </header>
+
+    <!-- Top KPI Strip -->
+    <section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-1">
+        <div class="flex items-center justify-between text-xs text-[var(--muted-foreground)]">
+          <span>Líder Decode Código (6 GB real)</span>
+          <span class="px-1.5 py-0.5 rounded text-xs font-semibold badge-measured">#1</span>
+        </div>
+        <div class="text-2xl font-bold tabular-nums" style="color: var(--success);">91,4 tok/s</div>
+        <div class="text-xs text-[var(--muted-foreground)]">Strata v4 <code class="text-[var(--code-foreground)]">IQ3_XXS</code> + DF2 · <strong>2,88×</strong> vs qwen4-bare 4.1 · <strong>~7,6×</strong> vs llama.cpp</div>
+      </div>
+
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-1">
+        <div class="flex items-center justify-between text-xs text-[var(--muted-foreground)]">
+          <span>Líder Prefill ~1K (6 GB real)</span>
+          <span class="px-1.5 py-0.5 rounded text-xs font-semibold badge-measured">#1</span>
+        </div>
+        <div class="text-2xl font-bold tabular-nums" style="color: var(--success);">701,9 tok/s</div>
+        <div class="text-xs text-[var(--muted-foreground)]">Strata v4 WMMA sem cuBLAS (1,48 s) · <strong>2,30×</strong> vs qwen4-bare 4.1 · <strong>92×</strong> vs baseline</div>
+      </div>
+
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-1">
+        <div class="flex items-center justify-between text-xs text-[var(--muted-foreground)]">
+          <span>Líder Slots VRAM + 128K (6 GB)</span>
+          <span class="px-1.5 py-0.5 rounded text-xs font-semibold badge-measured">#1</span>
+        </div>
+        <div class="text-2xl font-bold tabular-nums" style="color: var(--chart-1);">2.964 / 2.895</div>
+        <div class="text-xs text-[var(--muted-foreground)]">MTP 0 MB shortlist / 128K <code class="text-[var(--code-foreground)]">MFlashKV</code> (1,27 MiB KV · <strong>0 evictions</strong>)</div>
+      </div>
+
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-1">
+        <div class="flex items-center justify-between text-xs text-[var(--muted-foreground)]">
+          <span>Líder Binário Zero-Deps</span>
+          <span class="px-1.5 py-0.5 rounded text-xs font-semibold badge-sim">From-Zero</span>
+        </div>
+        <div class="text-2xl font-bold tabular-nums" style="color: var(--chart-2);">19,5 MB</div>
+        <div class="text-xs text-[var(--muted-foreground)]"><code class="text-[var(--code-foreground)]">qwen4-bare</code> 4.1 · 0 DLLs · 0 Python · 784/784 kernels 0 spills</div>
+      </div>
+    </section>
+
+    <!-- Navigation Tabs -->
+    <nav class="flex items-center gap-2 overflow-x-auto whitespace-nowrap pb-1" role="tablist">
+      <button data-tab="bars" class="tab-btn tab-active px-3.5 py-2 rounded-lg border text-xs sm:text-sm font-medium transition">Ranking por Cenário</button>
+      <button data-tab="heatmap" class="tab-btn tab-inactive px-3.5 py-2 rounded-lg border text-xs sm:text-sm font-medium transition">Matriz Heatmap (Melhor ↔ Pior)</button>
+      <button data-tab="h2h" class="tab-btn tab-inactive px-3.5 py-2 rounded-lg border text-xs sm:text-sm font-medium transition">Comparador 1-contra-1</button>
+      <button data-tab="evolution" class="tab-btn tab-inactive px-3.5 py-2 rounded-lg border text-xs sm:text-sm font-medium transition">Evolução v1→v4 &amp; Intercâmbio</button>
+    </nav>
+
+    <!-- TAB 1: Interactive Ranked Bars -->
+    <section id="tab-bars" class="tab-panel bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
+      <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-[var(--border)]">
+        <div class="space-y-1">
+          <div class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">Escolha a métrica para ranquear</div>
+          <div id="metric-pills" class="flex flex-wrap gap-1.5"></div>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <label class="text-[var(--muted-foreground)]">Escopo:</label>
+          <select id="bar-scope" class="bg-[var(--background)] text-[var(--foreground)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-xs">
+            <option value="all-6g">6–8 GB VRAM (Medido + Documentado)</option>
+            <option value="measured-3060">Apenas Medido na RTX 3060 6 GB Real</option>
+            <option value="all-with-refs">Tudo (incl. RTX 3090/4090 &amp; Mac Studio)</option>
+            <option value="desktop-sim">Simulação Desktop GPU 1 (5,5–5,75 GB)</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="bar-summary" class="text-xs text-[var(--muted-foreground)] flex flex-wrap items-center justify-between gap-2"></div>
+      <div id="bar-list" class="space-y-2.5"></div>
+    </section>
+
+    <!-- TAB 2: Sortable Heatmap Matrix -->
+    <section id="tab-heatmap" class="tab-panel hidden bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
+      <div class="flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-2">
+          <input id="table-search" type="text" placeholder="Filtrar engine, quant ou hardware..." class="bg-[var(--background)] text-[var(--foreground)] border border-[var(--border)] rounded-lg px-3 py-1.5 text-xs w-56 sm:w-64 placeholder:text-[var(--placeholder)]" />
+          <select id="table-group" class="bg-[var(--background)] text-[var(--foreground)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-xs">
+            <option value="all">Todas as categorias</option>
+            <option value="strata-fork">Nosso Fork Strata (v1→v4)</option>
+            <option value="qwen4-bare">qwen4-bare (from-zero)</option>
+            <option value="public-6g">Engines Públicas (6–8 GB)</option>
+            <option value="scale-ref">Referências &gt;6 GB (3090/Mac/Desktop)</option>
+          </select>
+        </div>
+        <label class="inline-flex items-center gap-2 text-xs text-[var(--muted-foreground)] cursor-pointer select-none">
+          <input id="extremes-only" type="checkbox" class="accent-[var(--primary)]" />
+          Destacar apenas Melhor (#1) e Pior de cada coluna
+        </label>
+      </div>
+
+      <div class="overflow-x-auto border border-[var(--border)] rounded-lg">
+        <table class="w-full text-left border-collapse text-xs">
+          <thead>
+            <tr class="bg-[var(--background)] text-[var(--muted-foreground)] border-b border-[var(--border)]">
+              <th class="sortable p-2.5 font-semibold whitespace-nowrap" data-sort="name">Engine / Versão</th>
+              <th class="sortable p-2.5 font-semibold whitespace-nowrap" data-sort="origin">Fonte / Hardware</th>
+              <th class="sortable p-2.5 font-semibold text-right whitespace-nowrap" data-sort="ctxK">Ctx Máx</th>
+              <th class="sortable p-2.5 font-semibold text-right whitespace-nowrap" data-sort="slots">Slots VRAM</th>
+              <th class="sortable p-2.5 font-semibold text-right whitespace-nowrap" data-sort="pp1k">Prefill ~1K</th>
+              <th class="sortable p-2.5 font-semibold text-right whitespace-nowrap" data-sort="decPt">Decode Geral</th>
+              <th class="sortable p-2.5 font-semibold text-right whitespace-nowrap" data-sort="decCode">Decode Código</th>
+              <th class="sortable p-2.5 font-semibold text-right whitespace-nowrap" data-sort="dec128k">Decode 128K</th>
+              <th class="sortable p-2.5 font-semibold text-right whitespace-nowrap" data-sort="binMb">Binário (MB)</th>
+            </tr>
+          </thead>
+          <tbody id="heatmap-body" class="divide-y divide-[var(--border)]"></tbody>
+        </table>
+      </div>
+      <p class="text-xs text-[var(--muted-foreground)]">
+        Clique em qualquer cabeçalho para ordenar. Nas colunas numéricas (exceto <em>Binário</em>, onde menor é melhor), verde indica o topo do grupo filtrado e vermelho indica o pior desempenho. Valores com <code class="text-[var(--code-foreground)]">~</code> representam ponto médio de faixas documentadas publicamente (passe o mouse para ver a faixa exata).
+      </p>
+    </section>
+
+    <!-- TAB 3: Head-to-Head Comparator -->
+    <section id="tab-h2h" class="tab-panel hidden bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-5">
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div class="p-3 rounded-lg bg-[var(--background)] border border-[var(--border)] space-y-1.5">
+          <label class="text-xs font-semibold" style="color: var(--chart-1);">Engine A</label>
+          <select id="h2h-a" class="w-full bg-[var(--card)] text-[var(--foreground)] border border-[var(--border)] rounded-lg px-2.5 py-2 text-xs"></select>
+          <div id="h2h-a-meta" class="text-xs text-[var(--muted-foreground)]"></div>
+        </div>
+        <div class="p-3 rounded-lg bg-[var(--background)] border border-[var(--border)] space-y-1.5">
+          <label class="text-xs font-semibold" style="color: var(--chart-2);">Engine B</label>
+          <select id="h2h-b" class="w-full bg-[var(--card)] text-[var(--foreground)] border border-[var(--border)] rounded-lg px-2.5 py-2 text-xs"></select>
+          <div id="h2h-b-meta" class="text-xs text-[var(--muted-foreground)]"></div>
+        </div>
+      </div>
+
+      <div id="h2h-scoreboard" class="grid grid-cols-3 gap-3 text-center"></div>
+      <div id="h2h-rows" class="space-y-3"></div>
+      <div id="h2h-notes" class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs"></div>
+    </section>
+
+    <!-- TAB 4: Evolution Timeline & Cross-Pollination -->
+    <section id="tab-evolution" class="tab-panel hidden space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h2 class="text-sm sm:text-base font-bold">Escalada Real na RTX 3060 Laptop 6 GB (Baseline → v4)</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">Ganhos cumulativos medidos no mesmo Notebook físico, alternando entre Decode de Código, Slots VRAM e Prefill.</p>
+          </div>
+          <div class="flex gap-1.5">
+            <button data-evo="decode" class="evo-btn tab-active px-3 py-1.5 rounded-lg border text-xs font-medium">Decode (tok/s)</button>
+            <button data-evo="slots" class="evo-btn tab-inactive px-3 py-1.5 rounded-lg border text-xs font-medium">Slots VRAM</button>
+            <button data-evo="prefill" class="evo-btn tab-inactive px-3 py-1.5 rounded-lg border text-xs font-medium">Prefill (tok/s)</button>
+          </div>
+        </div>
+        <div id="evo-chart" class="w-full overflow-x-auto"></div>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-2.5">
+          <div class="flex items-center justify-between">
+            <h3 class="text-sm font-bold">O que o Strata v4 levou do <code class="text-[var(--code-foreground)]">qwen4-bare</code></h3>
+            <span class="px-2 py-0.5 rounded-full text-xs badge-measured">+1.657 slots / +32% código</span>
+          </div>
+          <ul class="space-y-1.5 text-xs text-[var(--muted-foreground)] list-disc pl-4">
+            <li><strong class="text-[var(--foreground)]">Arenas contíguas NativeDense + HC_Q8:</strong> eliminou 410 <code class="text-[var(--code-foreground)]">cudaMalloc</code> e o arredondamento 2 MiB do WDDM (<strong>+554 MiB</strong>).</li>
+            <li><strong class="text-[var(--foreground)]">NVML WDDM physical guard:</strong> venceu o teto artificial de <code class="text-[var(--code-foreground)]">cudaMemGetInfo</code> (256 MiB reais).</li>
+            <li><strong class="text-[var(--foreground)]">MFlashKV (1,27 MiB @ 128K) + idx_pooled FP16 + RoPE on-the-fly:</strong> 0 evictions até 128K e +56/+112 MiB livres.</li>
+            <li><strong class="text-[var(--foreground)]">MTP Shortlist 65536+33 (0 MB):</strong> +171 MiB salvos no modo <code class="text-[var(--code-foreground)]">-UseMtp</code> (2.964 slots!).</li>
+            <li><strong class="text-[var(--foreground)]">CPU Pool 1-dispatch + 50 ms hot-spin + Q6_K SMEM:</strong> +21% BW CPU 8c e 1,96× no <code class="text-[var(--code-foreground)]">lm_head</code> B=5..8.</li>
+            <li><strong class="text-[var(--foreground)]">Perfil SPRO calibrado + zero cuBLAS via WMMA:</strong> -248 MiB VRAM e 6,36× prefill frio.</li>
+          </ul>
+        </div>
+
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-2.5">
+          <div class="flex items-center justify-between">
+            <h3 class="text-sm font-bold">O que o <code class="text-[var(--code-foreground)]">qwen4-bare</code> 4.1 levou do Strata v3</h3>
+            <span class="px-2 py-0.5 rounded-full text-xs badge-sim">2,3× código / 6× prefill</span>
+          </div>
+          <ul class="space-y-1.5 text-xs text-[var(--muted-foreground)] list-disc pl-4">
+            <li><strong class="text-[var(--foreground)]">DFlash 2 nativo em 163,7 MiB:</strong> codebooks Q4_0 em RAM mapeada + staging <code class="text-[var(--code-foreground)]">uint4</code> em SMEM + head compartilhado.</li>
+            <li><strong class="text-[var(--foreground)]">CUDA VMM Head-Alias (37,5 ms) + Layer-Major chunk=1024:</strong> levou o prefill 1K no Notebook de 50,7 → <strong>304,9 tok/s</strong>.</li>
+            <li><strong class="text-[var(--foreground)]">CPU multi-token <code class="text-[var(--code-foreground)]">iq512x</code> + fix IQ1_M -128:</strong> 2,24×–4,46× em banda DDR4 fria para verify B=2..6.</li>
+            <li><strong class="text-[var(--foreground)]">L2 Persistence 2,25 MiB (GA106) + DeltaNet 1-wave + 0 spills:</strong> 784/784 funções com STACK=0.</li>
+            <li><strong class="text-[var(--foreground)]">Onde o <code class="text-[var(--code-foreground)]">qwen4-bare</code> segue líder absoluto:</strong> executável único <strong>19,5 MB</strong> zero-deps (0 Python, 0 DLLs cuBLAS) + Zero-Copy DMA <code class="text-[var(--code-foreground)]">cudaHostRegister</code> + perfil SPRO misto PT-BR/código.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <footer class="text-xs text-[var(--muted-foreground)] pt-2 border-t border-[var(--border)] flex flex-wrap justify-between gap-2">
+      <span>Nota de honestidade: valores marcados como <strong>Medido</strong> vêm dos logs reais deste projeto; valores <strong>Documentado</strong> refletem faixas publicadas em docs oficiais/comunidade para hardware equivalente.</span>
+      <span>Fork: <code class="text-[var(--code-foreground)]">garciarsdiego/Strata @ v4.0-rtx3060</code></span>
+    </footer>
+  </div>
+
+  <script>
+    if (document.documentElement.hasAttribute("data-standalone")) {
+      const tbtn = document.getElementById("theme-toggle");
+      tbtn.classList.remove("hidden");
+      tbtn.addEventListener("click", () => {
+        const cur = document.documentElement.getAttribute("data-standalone");
+        document.documentElement.setAttribute("data-standalone", cur === "dark" ? "light" : "dark");
+      });
+    }
+
+    const DATA = [
+      { id: "strata-v4-iq3-64k", name: "Strata v4 (IQ3_XXS 64K + DF2)", short: "Strata v4 IQ3 64K", group: "strata-fork", scope: ["measured-3060", "all-6g", "all-with-refs"], origin: "Medido · RTX 3060 6 GB", badge: "measured", quant: "IQ3_XXS + DFlash 2", ctxK: 64, slots: 2887, pp1k: 701.9, decPt: 71.2, decPtRange: "65,2 – 77,1 tok/s", decCode: 91.4, dec128k: null, binMb: 47.3, pros: "Líder geral na RTX 3060 6 GB: 91,4 tok/s em código, 701,9 tok/s PP (1,48 s), 0 cuBLAS em runtime, API OpenAI/Anthropic.", cons: "Usa 5.963/6.144 MiB VRAM no headroom 256 MiB (use -VramHeadroomMiB 384 se abrir apps pesados de GPU juntos)." },
+      { id: "strata-v4-iq3-128k", name: "Strata v4 (IQ3_XXS 128K MFlashKV)", short: "Strata v4 IQ3 128K", group: "strata-fork", scope: ["measured-3060", "all-6g", "all-with-refs"], origin: "Medido · RTX 3060 6 GB", badge: "measured", quant: "IQ3_XXS + DF2 + MFlashKV", ctxK: 128, slots: 2895, pp1k: 653.6, decPt: 62.5, decPtRange: "59,3 – 65,7 tok/s", decCode: null, dec128k: 65.7, binMb: 47.3, pros: "Contexto 128K completo com apenas 1,27 MiB de KV VRAM e 0 evictions do ExpertCache, mantendo 653,6 tok/s PP e 65,7 tok/s decode.", cons: "KV em RAM mapeada custa ~10–15% sobre o 64K VRAM residente em prompts curtos." },
+      { id: "strata-v4-iq3-mtp", name: "Strata v4 (IQ3_XXS 64K + MTP 0MB)", short: "Strata v4 IQ3 MTP", group: "strata-fork", scope: ["measured-3060", "all-6g", "all-with-refs"], origin: "Medido · RTX 3060 6 GB", badge: "measured", quant: "IQ3_XXS + MTP Shortlist", ctxK: 64, slots: 2964, pp1k: 639.0, decPt: 60.3, decPtRange: "52,8 – 67,8 tok/s", decCode: null, dec128k: null, binMb: 47.3, pros: "Recorde de slots em 6 GB (2.964 slots = 3.382 MiB de experts!) graças ao shortlist compartilhado 65536+33 sem copiar head.", cons: "Em código e respostas longas, DFlash 2 (spec=6 paralelo) entrega teto maior que MTP." },
+      { id: "strata-v4-q4-64k", name: "Strata v4 (UD-Q4_K_XL 64K + DF2)", short: "Strata v4 Q4_K_XL", group: "strata-fork", scope: ["measured-3060", "all-6g", "all-with-refs"], origin: "Medido · RTX 3060 6 GB", badge: "measured", quant: "UD-Q4_K_XL + DFlash 2", ctxK: 64, slots: 1409, pp1k: 567.5, decPt: 58.8, decPtRange: "50,5 – 67,0 tok/s", decCode: null, dec128k: null, binMb: 47.3, pros: "Qualidade máxima UD-Q4_K_XL com 3,09× mais slots que na v3 (456→1.409) e até 67,0 tok/s no Teste 9.", cons: "Consome ~8 GiB a mais de RAM (~40 GiB) e metade dos slots do IQ3_XXS." },
+      { id: "strata-v3-iq3", name: "Strata v3 (IQ3_XXS 64K/128K)", short: "Strata v3 IQ3", group: "strata-fork", scope: ["measured-3060", "all-6g", "all-with-refs"], origin: "Medido · RTX 3060 6 GB", badge: "measured", quant: "IQ3_XXS + DFlash 2", ctxK: 128, slots: 1230, pp1k: 484.3, decPt: 49.0, decPtRange: "44,5 – 53,4 tok/s", decCode: 69.2, dec128k: 38.9, binMb: 46.3, pros: "Primeiro binário puro sm_86-only com 100% AVX-512 IQ _x4 e L2 persistence; já batia 69,2 tok/s em código.", cons: "Perdia ~1,5 GiB de VRAM em 410 cudaMalloc separados, cuBLAS, taps vazados e WDDM/late_mib." },
+      { id: "strata-v2-q4", name: "Strata v2 (UD-Q4_K_XL 64K)", short: "Strata v2 Q4", group: "strata-fork", scope: ["measured-3060", "all-with-refs"], origin: "Medido · RTX 3060 6 GB", badge: "measured", quant: "UD-Q4_K_XL + DFlash 2", ctxK: 64, slots: 490, pp1k: 807.2, pp1kNote: "Medido em 3K (807) e 18,5K (941)", decPt: 45.5, decPtRange: "45,5 tok/s (18,5K ctx)", decCode: 61.5, dec128k: null, binMb: 134.6, pros: "Trouxe DFlash 2 host-mapped e Elastic 64K KV (agulha em 18,5K tok a 941 tok/s PP).", cons: "Binário dual-arch grande (134,6 MB) e apenas 490 slots VRAM." },
+      { id: "qwen4-bare-41-iq3", name: "qwen4-bare Fase 4.1 (IQ3_XXS + DF2)", short: "qwen4-bare 4.1 IQ3", group: "qwen4-bare", scope: ["measured-3060", "all-6g", "all-with-refs"], origin: "Medido · RTX 3060 6 GB (from-zero)", badge: "measured", quant: "IQ3_XXS + DF2 + ZeroCopy", ctxK: 128, slots: 2798, pp1k: 304.9, decPt: 34.8, decPtRange: "27,1 – 37,3 tok/s", decCode: 31.75, dec128k: 34.75, binMb: 19.5, pros: "Engine 100% from-zero em 19,5 MB (0 deps, 0 Python, 784/784 kernels 0 spills), 1,1 MB KV VRAM em 128K, perfil SPRO misto.", cons: "Sem Whole-Model TokenGraph/Verifier overlap do Strata, ficando 2,3× atrás no prefill e 2,88× atrás no decode de código real." },
+      { id: "qwen4-bare-41-q4", name: "qwen4-bare Fase 4.1 (UD-Q4_K_XL 128K)", short: "qwen4-bare 4.1 Q4", group: "qwen4-bare", scope: ["measured-3060", "all-6g", "all-with-refs"], origin: "Medido · RTX 3060 6 GB (from-zero)", badge: "measured", quant: "UD-Q4_K_XL + DF2 + 128K", ctxK: 128, slots: 1363, pp1k: null, decPt: 36.18, decPtRange: "36,18 tok/s (256t PT-BR)", decCode: null, dec128k: 36.18, binMb: 19.5, pros: "Roda UD-Q4_K_XL em 128K com 20,4 GB Zero-Copy DMA e 1,1 MB KV VRAM em binário único de 19,5 MB.", cons: "Sem API OpenAI/Anthropic integrada e ~1,5×–1,8× abaixo do Strata v4 Q4_K_XL." },
+      { id: "qwen4-bare-3-pure", name: "qwen4-bare Fase 3 (IQ3_XXS Puro, sem DF2)", short: "qwen4-bare F3 Puro", group: "qwen4-bare", scope: ["measured-3060", "all-with-refs"], origin: "Medido · RTX 3060 6 GB (from-zero)", badge: "measured", quant: "IQ3_XXS (--mtp 0)", ctxK: 64, slots: 2572, pp1k: 89.9, decPt: 38.18, decPtRange: "38,18 tok/s puro", decCode: null, dec128k: null, binMb: 11.5, pros: "Impressionantes 38,18 tok/s puros sem nenhum drafter especulativo em apenas 11,5 MB.", cons: "Prefill chunk=128 (89,9 tok/s) e MTP K=2 regredia na Fase 3." },
+      { id: "strata-upstream-win", name: "Strata Upstream Baseline (Windows mmap)", short: "Strata Baseline (#9)", group: "strata-fork", scope: ["measured-3060", "all-6g", "all-with-refs"], origin: "Medido · Baseline pré-fork", badge: "measured", quant: "UD-Q4_K_XL padrão", ctxK: 32, slots: 0, pp1k: 7.6, decPt: 5.8, decPtRange: "5,8 tok/s", decCode: 5.8, dec128k: null, binMb: 135.0, pros: "Ponto de partida que motivou o fork; compatibilidade ampla.", cons: "Gargalo VirtualLock (~20 MB/s no SSD SATA), AVX-512 off em builds CUDA, OOM em contexto longo." },
+      { id: "strata-upstream-8g", name: "Strata Upstream (Docs/Comunidade 8 GB)", short: "Strata Upstream 8 GB", group: "public-6g", scope: ["all-6g", "all-with-refs"], origin: "Documentado · RTX 3070 8 GB", badge: "doc", quant: "Compact / Q2", ctxK: 32, slots: null, pp1k: null, decPt: 31.0, decPtRange: "~20 – 42 tok/s (<20 em 6 GB)", decCode: null, dec128k: null, binMb: 135.0, pros: "Instalação simples oficial; 20–42 tok/s em 8 GB VRAM.", cons: "Em 6 GB cai frequentemente abaixo de 20 tok/s; sem otimizações v1–v4." },
+      { id: "ik-llama-8g", name: "ik_llama.cpp (-fa -rtr -fmoe · 8 GB DDR5)", short: "ik_llama.cpp 8 GB DDR5", group: "public-6g", scope: ["all-6g", "all-with-refs"], origin: "Documentado · RTX 4060/4070M 8 GB + DDR5", badge: "doc", quant: "Q4_K_M / IQ4 (30B–35B-A3B)", ctxK: 32, slots: null, pp1k: 700.0, pp1kNote: "~700 tok/s com 8 GB + DDR5", decPt: 23.0, decPtRange: "~21 – 25 tok/s (~3–17 em 6 GB DDR4)", decCode: null, dec128k: null, binMb: 60.0, pros: "Ótimo prefill (~700 tok/s em 8 GB DDR5) e forte suporte GGUF/IQ.", cons: "Sem DFlash 2, sem MFlashKV 128K; em 6 GB DDR4 documentado em ~3–17 tok/s." },
+      { id: "llama-cpp-6g", name: "llama.cpp (--cpu-moe · 6 GB DDR4)", short: "llama.cpp 6 GB DDR4", group: "public-6g", scope: ["all-6g", "all-with-refs"], origin: "Documentado · RTX 3060 6 GB + DDR4", badge: "doc", quant: "Q4_K_M / UD-Q4_K_XL", ctxK: 8, slots: null, pp1k: 175.0, pp1kNote: "~100 – 250 tok/s típico", decPt: 11.5, decPtRange: "~8 – 15 tok/s", decCode: 12.0, dec128k: null, binMb: 55.0, pros: "Padrão universal da indústria, excelente suporte a modelos e quantizações.", cons: "Preso à banda DDR4 (~8–15 tok/s), contexto recomendado ≤8K em 6 GB, sem DFlash 2." },
+      { id: "vllm-sglang-6g", name: "vLLM / SGLang (6 GB WDDM)", short: "vLLM / SGLang 6 GB", group: "public-6g", scope: ["all-6g", "all-with-refs"], origin: "Documentado · Inviável em 6 GB", badge: "oom", quant: "55B MoE + Engram", ctxK: 0, slots: 0, pp1k: 0, decPt: 0, decPtRange: "OOM / Não suporta 6 GB WDDM", decCode: 0, dec128k: 0, binMb: null, pros: "Excelentes em clusters datacenter multi-GPU / H100 com pesos residentes.", cons: "Não suportam Qwen4 35B+20B GGUF IQ3_XXS híbrido em 6 GB Windows WDDM." },
+      { id: "llama-cpp-24g", name: "llama.cpp em RTX 3090/4090 24 GB (Ref.)", short: "llama.cpp 24 GB (Ref.)", group: "scale-ref", scope: ["all-with-refs"], origin: "Documentado · 24 GB VRAM (4× VRAM)", badge: "doc", quant: "UD-Q4_K_XL hybrid -ot", ctxK: 32, slots: null, pp1k: 750.0, pp1kNote: "~500 – 1.000+ tok/s", decPt: 55.0, decPtRange: "~40 – 70 tok/s", decCode: 60.0, dec128k: null, binMb: 55.0, pros: "Referência de GPU topo de linha 24 GB; ótimo throughput sem precisar de 6 GB.", cons: "Mesmo com 4× mais VRAM que nossa RTX 3060 6 GB, fica abaixo do Strata v4 (65–91 tok/s)!" },
+      { id: "apple-silicon-ref", name: "Mac Studio / Pro M2–M5 (Ref. Unified)", short: "Mac Studio/Pro (Ref.)", group: "scale-ref", scope: ["all-with-refs"], origin: "Documentado · Unified Memory 400–800 GB/s", badge: "doc", quant: "Q4_K_M / UD-IQ4_XS", ctxK: 64, slots: null, pp1k: null, decPt: 72.5, decPtRange: "~50 – 95 tok/s", decCode: 75.0, dec128k: null, binMb: 55.0, pros: "Memória unificada de altíssima largura de banda mantém o modelo inteiro acessível à GPU.", cons: "Hardware muito mais caro — e nossa RTX 3060 6 GB entrou na mesma faixa (65–91 tok/s)!" },
+      { id: "desktop-sim-strata-v4", name: "Strata v4 — Desktop GPU 1 (Sim 5,75 GB)", short: "Strata v4 (GPU 1 Sim)", group: "scale-ref", scope: ["desktop-sim", "all-with-refs"], origin: "Medido · RTX 5060 Ti cap 5,75 GB + 9950X", badge: "sim", quant: "IQ3_XXS + DFlash 2 (8c/15w)", ctxK: 128, slots: 2796, pp1k: 1624.4, decPt: 165.1, decPtRange: "158,5 – 171,8 tok/s", decCode: 232.1, dec128k: 117.9, binMb: 137.2, pros: "Mesma limitação de 6 GB no Desktop: 232,1 tok/s em código (200 tok/s em 8c) e 1.624 tok/s PP.", cons: "Banda DDR5 + RTX 5060 Ti (448 GB/s) — serve para A/B limpo contra qwen4-bare no mesmo host." },
+      { id: "desktop-sim-bare-41", name: "qwen4-bare 4.1 — Desktop GPU 1 (Sim 5,5 GB)", short: "qwen4-bare 4.1 (GPU 1 Sim)", group: "scale-ref", scope: ["desktop-sim", "all-with-refs"], origin: "Medido · RTX 5060 Ti cap 5,5 GB + 9950X", badge: "sim", quant: "IQ3_XXS + DF2 + Perfil Misto", ctxK: 128, slots: 2798, pp1k: 669.1, decPt: 84.3, decPtRange: "79,6 – 84,3 tok/s", decCode: 92.98, dec128k: 79.59, binMb: 39.8, pros: "Excelente salto na Fase 4.1 (+48,1% em Python no Desktop sim) em motor 100% from-zero.", cons: "Na mesma GPU 1 com cap 6 GB, Strata v4 ainda abre 2,4× em PP e 2,5× em decode de código." }
+    ];
+
+    const METRICS = [
+      { key: "decCode", label: "Decode Código (512t)", unit: "tok/s", lowerBetter: false },
+      { key: "pp1k",    label: "Prefill ~1K tok",      unit: "tok/s", lowerBetter: false },
+      { key: "decPt",   label: "Decode Geral / PT-BR", unit: "tok/s", lowerBetter: false },
+      { key: "dec128k", label: "Decode 128K",          unit: "tok/s", lowerBetter: false },
+      { key: "slots",   label: "Slots VRAM (6 GB)",    unit: "slots", lowerBetter: false },
+      { key: "binMb",   label: "Binário (menor=melhor)", unit: "MB",  lowerBetter: true }
+    ];
+
+    let activeMetric = "decCode", sortKey = "decPt", sortDir = "desc", activeEvo = "decode";
+
+    function fmt(val, unit = "") {
+      if (val === null || val === undefined) return "—";
+      if (val === 0 && unit !== "slots") return "OOM";
+      const s = Number.isInteger(val) ? val.toLocaleString("pt-BR") : val.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+      return unit ? `${s} ${unit}` : s;
+    }
+
+    function badgeHtml(row) {
+      if (row.badge === "measured") return `<span class="px-1.5 py-0.5 rounded text-xs font-medium badge-measured">Medido</span>`;
+      if (row.badge === "sim") return `<span class="px-1.5 py-0.5 rounded text-xs font-medium badge-sim">Sim GPU 1</span>`;
+      if (row.badge === "oom") return `<span class="px-1.5 py-0.5 rounded text-xs font-medium badge-oom">OOM</span>`;
+      return `<span class="px-1.5 py-0.5 rounded text-xs font-medium badge-doc">Doc</span>`;
+    }
+
+    document.querySelectorAll(".tab-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const target = btn.dataset.tab;
+        document.querySelectorAll(".tab-btn").forEach(b => {
+          b.classList.toggle("tab-active", b === btn);
+          b.classList.toggle("tab-inactive", b !== btn);
+        });
+        document.querySelectorAll(".tab-panel").forEach(p => p.classList.toggle("hidden", p.id !== `tab-${target}`));
+        if (target === "evolution") renderEvolution();
+      });
+    });
+
+    function renderMetricPills() {
+      const container = document.getElementById("metric-pills");
+      container.innerHTML = METRICS.map(m => `<button data-metric="${m.key}" class="px-2.5 py-1 rounded-lg border text-xs font-medium transition ${m.key === activeMetric ? "tab-active" : "tab-inactive"}">${m.label}</button>`).join("");
+      container.querySelectorAll("button").forEach(b => b.addEventListener("click", () => { activeMetric = b.dataset.metric; renderMetricPills(); renderBars(); }));
+    }
+
+    function renderBars() {
+      const scope = document.getElementById("bar-scope").value;
+      const metric = METRICS.find(m => m.key === activeMetric);
+      let rows = DATA.filter(r => r.scope.includes(scope) && r[activeMetric] !== null && r[activeMetric] !== undefined);
+      rows = metric.lowerBetter ? rows.filter(r => r[activeMetric] > 0).sort((a, b) => a[activeMetric] - b[activeMetric]) : rows.sort((a, b) => b[activeMetric] - a[activeMetric]);
+      const list = document.getElementById("bar-list"), summary = document.getElementById("bar-summary");
+      if (!rows.length) { summary.innerHTML = ""; list.innerHTML = `<div class="p-4 text-xs text-[var(--muted-foreground)] border border-[var(--border)] rounded-lg">Nenhum registro com essa métrica no escopo selecionado.</div>`; return; }
+      const bestVal = rows[0][activeMetric], maxVal = Math.max(...rows.map(r => r[activeMetric]), 1);
+      const validNonZero = rows.filter(r => r[activeMetric] > 0);
+      const worstRow = validNonZero[validNonZero.length - 1] || rows[rows.length - 1];
+      summary.innerHTML = `<span><strong class="text-[var(--foreground)]">Líder:</strong> ${rows[0].name} (${fmt(bestVal, metric.unit)})</span><span><strong class="text-[var(--foreground)]">Menor no escopo:</strong> ${worstRow.name} (${fmt(worstRow[activeMetric], metric.unit)})</span>`;
+      list.innerHTML = rows.map((r, idx) => {
+        const val = r[activeMetric], pct = val === 0 ? 2 : Math.max(4, Math.round((val / maxVal) * 100));
+        let barColor = "var(--chart-1)";
+        if (idx === 0) barColor = "var(--success)";
+        else if (val === 0 || idx === rows.length - 1) barColor = "var(--error)";
+        else if (metric.lowerBetter ? val <= bestVal * 2.5 : val >= bestVal * 0.65) barColor = "var(--chart-2)";
+        else barColor = "var(--warning)";
+        let rel = idx === 0 ? "Líder" : (val === 0 ? "OOM" : (metric.lowerBetter ? `${(val / bestVal).toFixed(2)}× maior` : `${(bestVal / val).toFixed(2)}× abaixo`));
+        const extraNote = activeMetric === "decPt" && r.decPtRange ? ` · ${r.decPtRange}` : (activeMetric === "pp1k" && r.pp1kNote ? ` · ${r.pp1kNote}` : "");
+        return `<div class="p-3 rounded-lg bg-[var(--background)] border border-[var(--border)] space-y-1.5"><div class="flex flex-wrap items-center justify-between gap-2 text-xs"><div class="flex items-center gap-2 min-w-0"><span class="w-5 text-center font-mono font-bold text-[var(--muted-foreground)]">#${idx + 1}</span><span class="font-semibold truncate">${r.name}</span>${badgeHtml(r)}</div><div class="flex items-center gap-2.5 tabular-nums"><span class="text-[var(--muted-foreground)] hidden sm:inline">${rel}</span><span class="font-mono font-bold text-sm">${fmt(val, metric.unit)}</span></div></div><div class="w-full h-2.5 rounded-full overflow-hidden" style="background: color-mix(in srgb, var(--border) 60%, transparent);"><div class="bar-fill h-full rounded-full" style="width: ${pct}%; background: ${barColor};"></div></div><div class="flex flex-wrap justify-between gap-1 text-xs text-[var(--muted-foreground)]"><span>${r.origin}${extraNote}</span><span class="sm:hidden font-medium">${rel}</span></div></div>`;
+      }).join("");
+    }
+    document.getElementById("bar-scope").addEventListener("change", renderBars);
+
+    const HEAT_COLS = [
+      { key: "ctxK", lowerBetter: false }, { key: "slots", lowerBetter: false }, { key: "pp1k", lowerBetter: false },
+      { key: "decPt", lowerBetter: false }, { key: "decCode", lowerBetter: false }, { key: "dec128k", lowerBetter: false }, { key: "binMb", lowerBetter: true }
+    ];
+    function heatClass(val, min, max, lowerBetter, extremesOnly) {
+      if (val === null || val === undefined) return "text-[var(--muted-foreground)]";
+      if (max === min) return "heat-good";
+      const ratio = lowerBetter ? (max - val) / (max - min) : (val - min) / (max - min);
+      if (ratio >= 0.999) return "heat-best";
+      if (ratio <= 0.001) return "heat-worst";
+      if (extremesOnly) return "";
+      if (ratio >= 0.65) return "heat-good";
+      if (ratio >= 0.30) return "heat-mid";
+      return "heat-low";
+    }
+    function renderHeatmap() {
+      const q = document.getElementById("table-search").value.trim().toLowerCase(), grp = document.getElementById("table-group").value, extremesOnly = document.getElementById("extremes-only").checked;
+      let rows = DATA.filter(r => (grp === "all" || r.group === grp) && (!q || r.name.toLowerCase().includes(q) || r.origin.toLowerCase().includes(q) || r.quant.toLowerCase().includes(q)));
+      const stats = {};
+      HEAT_COLS.forEach(c => {
+        const vals = rows.map(r => r[c.key]).filter(v => v !== null && v !== undefined && !(c.lowerBetter && v === 0));
+        stats[c.key] = vals.length ? { min: Math.min(...vals), max: Math.max(...vals) } : { min: 0, max: 0 };
+      });
+      rows.sort((a, b) => {
+        const va = a[sortKey], vb = b[sortKey];
+        if (typeof va === "string" || typeof vb === "string") return sortDir === "asc" ? String(va).localeCompare(String(vb)) : String(vb).localeCompare(String(va));
+        const na = (va === null || va === undefined) ? -1e9 : va, nb = (vb === null || vb === undefined) ? -1e9 : vb;
+        return sortDir === "asc" ? na - nb : nb - na;
+      });
+      document.getElementById("heatmap-body").innerHTML = rows.map(r => {
+        const cells = HEAT_COLS.map(c => {
+          const val = r[c.key], st = stats[c.key], cls = heatClass(val, st.min, st.max, c.lowerBetter, extremesOnly);
+          const isBest = val !== null && val !== undefined && st.max !== st.min && (c.lowerBetter ? val === st.min : val === st.max);
+          let disp = "—";
+          if (val !== null && val !== undefined) disp = (val === 0 && c.key !== "slots") ? "OOM" : (c.key === "ctxK" ? `${val}K` : `${r.badge === "doc" && ["pp1k","decPt","decCode"].includes(c.key) ? "~" : ""}${fmt(val)}`);
+          const title = (c.key === "decPt" && r.decPtRange) ? r.decPtRange : (c.key === "pp1k" && r.pp1kNote ? r.pp1kNote : "");
+          return `<td class="p-2.5 text-right font-mono tabular-nums whitespace-nowrap ${cls}" title="${title}">${isBest ? "★ " : ""}${disp}</td>`;
+        }).join("");
+        return `<tr class="hover:bg-[var(--background)] transition"><td class="p-2.5 font-medium whitespace-nowrap"><div>${r.name}</div><div class="text-xs text-[var(--muted-foreground)] font-normal">${r.quant}</div></td><td class="p-2.5 whitespace-nowrap"><div class="flex items-center gap-1.5">${badgeHtml(r)} <span class="text-[var(--muted-foreground)]">${r.origin.replace(/^Medido · |^Documentado · /, "")}</span></div></td>${cells}</tr>`;
+      }).join("");
+    }
+    document.querySelectorAll("th.sortable").forEach(th => th.addEventListener("click", () => {
+      const key = th.dataset.sort;
+      if (sortKey === key) sortDir = sortDir === "desc" ? "asc" : "desc";
+      else { sortKey = key; sortDir = (key === "binMb" || key === "name") ? "asc" : "desc"; }
+      renderHeatmap();
+    }));
+    document.getElementById("table-search").addEventListener("input", renderHeatmap);
+    document.getElementById("table-group").addEventListener("change", renderHeatmap);
+    document.getElementById("extremes-only").addEventListener("change", renderHeatmap);
+
+    function initH2H() {
+      const selA = document.getElementById("h2h-a"), selB = document.getElementById("h2h-b");
+      const opts = DATA.map(r => `<option value="${r.id}">${r.name} [${r.origin}]</option>`).join("");
+      selA.innerHTML = opts; selB.innerHTML = opts;
+      selA.value = "strata-v4-iq3-64k"; selB.value = "qwen4-bare-41-iq3";
+      selA.addEventListener("change", renderH2H); selB.addEventListener("change", renderH2H);
+      renderH2H();
+    }
+    function renderH2H() {
+      const a = DATA.find(r => r.id === document.getElementById("h2h-a").value), b = DATA.find(r => r.id === document.getElementById("h2h-b").value);
+      document.getElementById("h2h-a-meta").innerHTML = `${badgeHtml(a)} <span class="ml-1">${a.origin} · ${a.quant}</span>`;
+      document.getElementById("h2h-b-meta").innerHTML = `${badgeHtml(b)} <span class="ml-1">${b.origin} · ${b.quant}</span>`;
+      const dims = [
+        { key: "pp1k", label: "Prefill ~1K tok", unit: "tok/s", lowerBetter: false },
+        { key: "decPt", label: "Decode Geral / PT-BR", unit: "tok/s", lowerBetter: false },
+        { key: "decCode", label: "Decode Código (512t)", unit: "tok/s", lowerBetter: false },
+        { key: "dec128k", label: "Decode 128K", unit: "tok/s", lowerBetter: false },
+        { key: "slots", label: "Slots VRAM", unit: "slots", lowerBetter: false },
+        { key: "ctxK", label: "Contexto Máx", unit: "K", lowerBetter: false },
+        { key: "binMb", label: "Binário (menor=melhor)", unit: "MB", lowerBetter: true }
+      ];
+      let winsA = 0, winsB = 0, ties = 0;
+      const rowsHtml = dims.map(d => {
+        const va = a[d.key], vb = b[d.key], hasBoth = va !== null && vb !== null && va !== undefined && vb !== undefined;
+        let winner = "none", ratioTxt = "Comparação indisponível";
+        if (hasBoth) {
+          if (va === vb) { winner = "tie"; ties++; ratioTxt = "Empate"; }
+          else {
+            const aWins = d.lowerBetter ? (va < vb) : (va > vb);
+            if (aWins) { winner = "a"; winsA++; const f = d.lowerBetter ? (va > 0 ? vb / va : 0) : (vb > 0 ? va / vb : 0); ratioTxt = f > 0 ? `A vence (${f.toFixed(2)}×)` : "A vence"; }
+            else { winner = "b"; winsB++; const f = d.lowerBetter ? (vb > 0 ? va / vb : 0) : (va > 0 ? vb / va : 0); ratioTxt = f > 0 ? `B vence (${f.toFixed(2)}×)` : "B vence"; }
+          }
+        }
+        const maxV = Math.max(va || 0, vb || 0, 1), pctA = va ? Math.max(4, Math.round((va / maxV) * 100)) : 0, pctB = vb ? Math.max(4, Math.round((vb / maxV) * 100)) : 0;
+        return `<div class="p-3 rounded-lg bg-[var(--background)] border border-[var(--border)] space-y-2"><div class="flex items-center justify-between text-xs"><span class="font-semibold">${d.label}</span><span class="px-2 py-0.5 rounded font-semibold ${winner === "a" ? "badge-measured" : winner === "b" ? "badge-sim" : "bg-[var(--card)] text-[var(--muted-foreground)] border border-[var(--border)]"}">${ratioTxt}</span></div><div class="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs"><div class="space-y-1"><div class="flex justify-between font-mono tabular-nums"><span class="text-[var(--muted-foreground)] truncate mr-2">A: ${a.short}</span><span class="${winner === "a" ? "font-bold" : ""}">${fmt(va, d.unit)}</span></div><div class="h-2 rounded-full overflow-hidden" style="background: color-mix(in srgb, var(--border) 60%, transparent);"><div class="bar-fill h-full rounded-full" style="width:${pctA}%; background:${winner === "a" ? "var(--success)" : "var(--chart-1)"};"></div></div></div><div class="space-y-1"><div class="flex justify-between font-mono tabular-nums"><span class="text-[var(--muted-foreground)] truncate mr-2">B: ${b.short}</span><span class="${winner === "b" ? "font-bold" : ""}">${fmt(vb, d.unit)}</span></div><div class="h-2 rounded-full overflow-hidden" style="background: color-mix(in srgb, var(--border) 60%, transparent);"><div class="bar-fill h-full rounded-full" style="width:${pctB}%; background:${winner === "b" ? "var(--success)" : "var(--chart-2)"};"></div></div></div></div></div>`;
+      }).join("");
+      document.getElementById("h2h-scoreboard").innerHTML = `<div class="p-3 rounded-lg bg-[var(--background)] border border-[var(--border)]"><div class="text-xs text-[var(--muted-foreground)] truncate">${a.short}</div><div class="text-2xl font-bold tabular-nums" style="color: var(--success);">${winsA}</div><div class="text-xs text-[var(--muted-foreground)]">vitórias</div></div><div class="p-3 rounded-lg bg-[var(--background)] border border-[var(--border)]"><div class="text-xs text-[var(--muted-foreground)]">Empates</div><div class="text-2xl font-bold tabular-nums">${ties}</div><div class="text-xs text-[var(--muted-foreground)]">métricas</div></div><div class="p-3 rounded-lg bg-[var(--background)] border border-[var(--border)]"><div class="text-xs text-[var(--muted-foreground)] truncate">${b.short}</div><div class="text-2xl font-bold tabular-nums" style="color: var(--chart-2);">${winsB}</div><div class="text-xs text-[var(--muted-foreground)]">vitórias</div></div>`;
+      document.getElementById("h2h-rows").innerHTML = rowsHtml;
+      document.getElementById("h2h-notes").innerHTML = `<div class="p-3 rounded-lg bg-[var(--background)] border border-[var(--border)] space-y-1"><div class="font-semibold">${a.name}</div><div class="text-[var(--muted-foreground)]"><strong style="color:var(--success);">Onde brilha:</strong> ${a.pros}</div><div class="text-[var(--muted-foreground)]"><strong style="color:var(--warning);">Trade-off:</strong> ${a.cons}</div></div><div class="p-3 rounded-lg bg-[var(--background)] border border-[var(--border)] space-y-1"><div class="font-semibold">${b.name}</div><div class="text-[var(--muted-foreground)]"><strong style="color:var(--success);">Onde brilha:</strong> ${b.pros}</div><div class="text-[var(--muted-foreground)]"><strong style="color:var(--warning);">Trade-off:</strong> ${b.cons}</div></div>`;
+    }
+
+    const EVO_SERIES = {
+      decode: { points: [{ label: "Baseline", val: 5.8, sub: "mmap + AVX-512 off" }, { label: "v1 (8K)", val: 60.2, sub: "PLE RAM + AVX-512 + MTP" }, { label: "v2 (64K)", val: 61.5, sub: "DFlash 2 + Elastic 64K" }, { label: "v3 (IQ3)", val: 69.2, sub: "sm_86-only + IQ3_XXS" }, { label: "v4 (T1+T2)", val: 91.4, sub: "2.887 slots + WMMA + 1-disp" }] },
+      slots:  { points: [{ label: "Baseline", val: 0, sub: "0 slots úteis" }, { label: "v1 (8K)", val: 559, sub: "MTP host-mapped" }, { label: "v2 (64K)", val: 490, sub: "DFlash 2 + 64K" }, { label: "v3 (IQ3)", val: 1230, sub: "3-class DP IQ3_XXS" }, { label: "v4 (T1+T2)", val: 2887, sub: "Arenas + NVML + 0 cuBLAS" }] },
+      prefill:{ points: [{ label: "Baseline", val: 7.6, sub: "mmap cold" }, { label: "v1 (3K)", val: 600.4, sub: "PLE RAM 58×" }, { label: "v2 (18K)", val: 940.8, sub: "Head-alias + chunk 2048" }, { label: "v3 (1K)", val: 484.3, sub: "1.038 tok (2,14 s)" }, { label: "v4 (1K)", val: 701.9, sub: "WMMA sem cuBLAS (1,48 s)" }] }
+    };
+    function renderEvolution() {
+      const ser = EVO_SERIES[activeEvo], W = 740, H = 260, padL = 56, padR = 30, padT = 32, padB = 54;
+      const maxV = Math.max(...ser.points.map(p => p.val), 1) * 1.15, plotW = W - padL - padR, plotH = H - padT - padB, stepX = plotW / (ser.points.length - 1);
+      const coords = ser.points.map((p, i) => ({ x: padL + i * stepX, y: padT + plotH - (p.val / maxV) * plotH, ...p }));
+      const pathD = coords.map((c, i) => `${i === 0 ? "M" : "L"} ${c.x.toFixed(1)} ${c.y.toFixed(1)}`).join(" ");
+      const areaD = `${pathD} L ${coords[coords.length - 1].x.toFixed(1)} ${(padT + plotH).toFixed(1)} L ${coords[0].x.toFixed(1)} ${(padT + plotH).toFixed(1)} Z`;
+      const gridLines = [0, 0.25, 0.5, 0.75, 1].map(f => { const y = padT + plotH * (1 - f), v = Math.round(maxV * f); return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--border)" stroke-dasharray="3 3" /><text x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="var(--muted-foreground)" font-size="12">${v}</text>`; }).join("");
+      const nodes = coords.map((c, i) => { const isLast = i === coords.length - 1; return `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="${isLast ? 7 : 5}" fill="${isLast ? "var(--success)" : "var(--chart-1)"}" stroke="var(--card)" stroke-width="2" /><text x="${c.x.toFixed(1)}" y="${(c.y - 12).toFixed(1)}" text-anchor="middle" fill="${isLast ? "var(--success)" : "var(--foreground)"}" font-size="12" font-weight="700">${fmt(c.val)}</text><text x="${c.x.toFixed(1)}" y="${H - 28}" text-anchor="middle" fill="var(--foreground)" font-size="12" font-weight="600">${c.label}</text><text x="${c.x.toFixed(1)}" y="${H - 12}" text-anchor="middle" fill="var(--muted-foreground)" font-size="12">${c.sub}</text>`; }).join("");
+      document.getElementById("evo-chart").innerHTML = `<svg viewBox="0 0 ${W} ${H}" class="w-full min-w-[640px] h-auto"><defs><linearGradient id="evoGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="var(--success)" stop-opacity="0.28" /><stop offset="100%" stop-color="var(--success)" stop-opacity="0.02" /></linearGradient></defs>${gridLines}<path d="${areaD}" fill="url(#evoGrad)" /><path d="${pathD}" fill="none" stroke="var(--success)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />${nodes}</svg>`;
+    }
+    document.querySelectorAll(".evo-btn").forEach(btn => btn.addEventListener("click", () => {
+      activeEvo = btn.dataset.evo;
+      document.querySelectorAll(".evo-btn").forEach(b => { b.classList.toggle("tab-active", b === btn); b.classList.toggle("tab-inactive", b !== btn); });
+      renderEvolution();
+    }));
+
+    renderMetricPills(); renderBars(); renderHeatmap(); initH2H(); renderEvolution();
+  </script>
+</body>
+</html>
