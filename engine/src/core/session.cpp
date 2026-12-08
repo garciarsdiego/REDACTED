@@ -30,6 +30,12 @@
 #define STRATA_SPIN_PAUSE() strata_cpu_pause()
 
 namespace strata::core {
+
+// Defined in device.cu (STRATA_L2_PERSIST: GA106 3 MB L2 persistence pinning).
+bool l2_persist_pin_stream(void* stream, void* base_ptr, size_t num_bytes, int device);
+void l2_persist_reset_stream(void* stream, int device, bool reset_ctx_cache = true);
+void l2_persist_teardown_device(int device);
+
 namespace {
 
 constexpr uint64_t SESSION_STATE_ALIGN = 256;
@@ -43,6 +49,26 @@ uint64_t gdn_state_floats(const ModelGeometry& g) {
     return (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
            (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
 }
+
+// Hot reusable activation/residual scratch span inside SessionState:
+// [moe_arena .. ple_hist + ple_hist_bytes) holds moe buffers (q8_1/router), block buffers (R/mixed/block_out/gr),
+// and ple_hist, reused across all 40 layers per token (~414 KiB on q4_lite, 100% inside GA106's 2.25 MiB L2 set-aside).
+struct SessionL2PinGuard {
+    void* stream = nullptr;
+    bool reset_ctx = false;
+    bool active = false;
+    SessionL2PinGuard(const SessionState& s, void* st, size_t ple_bytes, bool reset_ctx_on_exit)
+        : stream(st), reset_ctx(reset_ctx_on_exit) {
+        if (s.moe_arena != nullptr && s.ple_hist != nullptr) {
+            const uintptr_t lo = (uintptr_t) s.moe_arena;
+            const uintptr_t hi = (uintptr_t) ((const uint8_t*) s.ple_hist + ple_bytes);
+            if (hi > lo) active = l2_persist_pin_stream(st, s.moe_arena, (size_t) (hi - lo), -1);
+        }
+    }
+    ~SessionL2PinGuard() {
+        if (active) l2_persist_reset_stream(stream, -1, reset_ctx);
+    }
+};
 
 }  // namespace
 
@@ -226,6 +252,7 @@ bool SessionState::reset_gdn_deferred(void* stream) const {
 
 
 void session_release(SessionState& s) {
+    l2_persist_teardown_device(-1);
     s.gdn_defer = nullptr;
     s.gdn_defer_owner.reset();
     s.gdn_defer_heads = 0;
@@ -258,6 +285,8 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     return;
 #endif
     cudaStream_t cs = (cudaStream_t) stream;
+    // Reset any decode L2 persistence window & persisting cache lines before a fresh sequence / prefill starts.
+    l2_persist_reset_stream(stream, -1, true);
     // the residual: `hc` copies of the one vector a caller hands in.  A real sequence's first token is the
     // embedding broadcast to every stream, which is the reference's own initial condition.
     if (R_init != nullptr) {
@@ -395,6 +424,7 @@ bool session_replay(const ModelGeometry& g, int64_t pos, int32_t pos_base, Sessi
                     void* stream, std::string& err) {
     if (!gr.captured || gr.n != g.n_layers) { err = "session_replay: not captured"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;
+    SessionL2PinGuard l2_guard(s, stream, (size_t) ple_hist_bytes(), /*reset_ctx_on_exit=*/false);
     s.flush_gdn_deferred(stream);
     stage_token(g, pos, pos_base, s);
     for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -414,6 +444,7 @@ bool session_replay_full(const ModelGeometry& g, int64_t pos, int32_t pos_base, 
         return false;
     }
     cudaStream_t cs = (cudaStream_t) stream;
+    SessionL2PinGuard l2_guard(s, stream, (size_t) ple_hist_bytes(), /*reset_ctx_on_exit=*/false);
     s.flush_gdn_deferred(stream);
     stage_token(g, pos, pos_base, s);
     for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -704,6 +735,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
     if (s.db == nullptr) { err = "session_loop: no doorbell; the loop has nothing to poll"; return false; }
 
     cudaStream_t cs = (cudaStream_t) stream;
+    SessionL2PinGuard l2_guard(s, stream, (size_t) ple_hist_bytes(), /*reset_ctx_on_exit=*/true);
     s.flush_gdn_deferred(stream);
     const int64_t k = s.k;
     const size_t parts_bytes = (size_t) k * g.n_embd * 4;
@@ -915,6 +947,7 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
                    SessionState& s, const float* parts, void* stream, bool sync_every_layer,
                    std::string& err) {
     cudaStream_t cs = (cudaStream_t) stream;
+    SessionL2PinGuard l2_guard(s, stream, (size_t) ple_hist_bytes(), /*reset_ctx_on_exit=*/false);
     s.flush_gdn_deferred(stream);
     int64_t qsa_index = 0;
     int64_t gdn_index = 0;
@@ -1039,6 +1072,7 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
     if (!tg.captured) { err = "session_run_token: not captured"; return false; }
     if (y_miss_host != tg.y_src) { err = "session_run_token: the staging buffer is not the captured one"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;
+    SessionL2PinGuard l2_guard(s, stream, (size_t) ple_hist_bytes(), /*reset_ctx_on_exit=*/true);
     s.flush_gdn_deferred(stream);
     ++tg.calls;
     stage_token(g, pos, pos_base, s);

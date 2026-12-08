@@ -18,18 +18,21 @@ constexpr int RPG = S / RG;     // 32 rows per thread
 
 // SILU: the output gate is SiLU(z) (Qwen3.6, qwen35moe) instead of sigmoid(z) (Flash-Next); a compile-time flag, so
 // the sigmoid instantiation is the kernel it was.
-template <bool SILU>
-__global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict__ state, const float* __restrict__ q,
-                                                               const float* __restrict__ k, const float* __restrict__ v,
-                                                               const float* __restrict__ gate,
-                                                               const float* __restrict__ beta,
-                                                               const float* __restrict__ z,
-                                                               const float* __restrict__ gamma, float eps,
-                                                               float* __restrict__ y, int h_k, int h_v) {
+// COMPILED_HV: when h_v matches kCompiledGeometry.ssm_v_heads (32 on q4_lite, 48 on flash_next), row_stride is a
+// compile-time constant so base + r * row_stride folds into immediate offsets instead of 32 live 64-bit pointers.
+template <bool SILU, int COMPILED_HV = 0>
+__global__ void __launch_bounds__(S * RG, COMPILED_HV > 0 ? 2 : 1) gdn_step_norm_kernel(float* __restrict__ state, const float* __restrict__ q,
+                                                                  const float* __restrict__ k, const float* __restrict__ v,
+                                                                  const float* __restrict__ gate,
+                                                                  const float* __restrict__ beta,
+                                                                  const float* __restrict__ z,
+                                                                  const float* __restrict__ gamma, float eps,
+                                                                  float* __restrict__ y, int h_k, int h_v_arg) {
     __shared__ float sk[S], sq[S];
     __shared__ float red_kv[RG][S];
     __shared__ float red_o[RG][S];
     __shared__ float wsum[S * RG / 32];
+    const int h_v = COMPILED_HV > 0 ? COMPILED_HV : h_v_arg;
     const int head = blockIdx.x;
     const int col = threadIdx.x;          // 0..127
     const int rg = threadIdx.y;           // 0..3
@@ -37,10 +40,10 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
     const int qh = STRATA_GDN_QH(head, h_k, h_v);
     if (tid < S) { sk[tid] = k[qh * S + tid]; sq[tid] = q[qh * S + tid]; }
     float s[RPG];
-    float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
     const size_t row_stride = (size_t) h_v * S;
+    float* p = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
 #pragma unroll
-    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    for (int r = 0; r < RPG; ++r) { s[r] = *p; p += row_stride; }
     __syncthreads();
     const float g = __expf(gate[head]);
     float kv = 0.0f;
@@ -51,11 +54,13 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
     const float kv_col = red_kv[0][col] + red_kv[1][col] + red_kv[2][col] + red_kv[3][col];
     const float delta = (v[head * S + col] - g * kv_col) * beta[head];
     float o = 0.0f;
+    p = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
 #pragma unroll
     for (int r = 0; r < RPG; ++r) {
         s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
         o = fmaf(s[r], sq[rg * RPG + r], o);
-        base[r * row_stride] = s[r];
+        *p = s[r];
+        p += row_stride;
     }
     red_o[rg][col] = o;
     __syncthreads();
@@ -99,11 +104,13 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_kernel(float* __restrict__ hist
     h[c] = y;
 }
 
-__global__ void __launch_bounds__(256) gdn_ab_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
+// 2 warps (64 threads) per block: for h_v=32 (2*h_v=64 rows), launches 32 blocks instead of 8 so all 30 SMs of
+// GA106 (and 32/36 SMs on RTX 5060 Ti) read w_alpha/w_beta concurrently with identical warp-level reduction order.
+__global__ void __launch_bounds__(64) gdn_ab_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
                                                      const uint16_t* __restrict__ wb, const float* __restrict__ dt,
                                                      const float* __restrict__ ssm_a, float* __restrict__ gate,
                                                      float* __restrict__ beta, int n, int h_v) {
-    const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 2 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (row >= 2 * h_v) return;
     const bool is_beta = row >= h_v;
     const int r = is_beta ? row - h_v : row;
@@ -148,7 +155,7 @@ void fused_gdn_ab(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
         std::fprintf(stderr, "fused_gdn_ab: invalid arguments\n");
         std::exit(1);
     }
-    gdn_ab_kernel<<<(unsigned) ((2 * h_v + 7) / 8), 256, 0, (cudaStream_t) stream>>>(x, w_alpha, w_beta, dt, ssm_a, gate,
+    gdn_ab_kernel<<<(unsigned) ((2 * h_v + 1) / 2), 64, 0, (cudaStream_t) stream>>>(x, w_alpha, w_beta, dt, ssm_a, gate,
                                                                                      beta, n_embd, h_v);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "fused_gdn_ab: %s\n", cudaGetErrorString(e)); std::exit(1); }
@@ -162,8 +169,14 @@ void step_norm(float* state, const float* q, const float* k, const float* v, con
         std::fprintf(stderr, "fused_gdn_step_norm: invalid arguments\n");
         std::exit(1);
     }
-    gdn_step_norm_kernel<SILU><<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(state, q, k, v, gate, beta,
-                                                                                         z, gamma, eps, y, h_k, h_v);
+    constexpr int kCompiledHv = (int) strata::core::kCompiledGeometry.ssm_v_heads;
+    if (h_v == kCompiledHv) {
+        gdn_step_norm_kernel<SILU, kCompiledHv><<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(
+            state, q, k, v, gate, beta, z, gamma, eps, y, h_k, h_v);
+    } else {
+        gdn_step_norm_kernel<SILU, 0><<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(
+            state, q, k, v, gate, beta, z, gamma, eps, y, h_k, h_v);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "fused_gdn_step_norm: %s\n", cudaGetErrorString(e));

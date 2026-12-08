@@ -50,7 +50,35 @@
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
 #include "strata/core/nv8211.hpp"
 #endif
+namespace strata::core {
+// Defined in device.cu (STRATA_L2_PERSIST: GA106 3 MB L2 persistence pinning).
+bool l2_persist_pin_stream(void* stream, void* base_ptr, size_t num_bytes, int device);
+void l2_persist_reset_stream(void* stream, int device, bool reset_ctx_cache = true);
+void l2_persist_teardown_device(int device);
+}  // namespace strata::core
 namespace {
+static inline size_t verify_l2_hot_bytes(const void* r_ptr, const void* end_ptr) {
+    if (r_ptr == nullptr || end_ptr == nullptr || (uintptr_t) end_ptr <= (uintptr_t) r_ptr) return 0;
+    return (size_t) ((const uint8_t*) end_ptr - (const uint8_t*) r_ptr);
+}
+static inline void verify_l2_pin(cudaStream_t cs, cudaStream_t sh_cs, cudaStream_t side, cudaStream_t side2,
+                                 const void* r_ptr, const void* end_ptr, int device) {
+    const size_t bytes = verify_l2_hot_bytes(r_ptr, end_ptr);
+    if (bytes == 0) return;
+    void* base = const_cast<void*>(r_ptr);
+    for (cudaStream_t s : {cs, sh_cs, side, side2})
+        if (s != nullptr) (void) strata::core::l2_persist_pin_stream((void*) s, base, bytes, device);
+}
+static inline void verify_l2_reset(cudaStream_t cs, cudaStream_t sh_cs, cudaStream_t side, cudaStream_t side2,
+                                   int device, bool reset_ctx) {
+    bool did_reset = false;
+    for (cudaStream_t s : {cs, sh_cs, side, side2}) {
+        if (s != nullptr) {
+            strata::core::l2_persist_reset_stream((void*) s, device, reset_ctx && !did_reset);
+            did_reset = true;
+        }
+    }
+}
 // REVIEW-NV M3: the #8211 batch-window widths (grouped GDN recurrences of any width up to kVerifyMaxT slot runs, attention rows up to
 // kAttnRowsMax = 16 in one launch) only on a CUDA card of the strata/core/nv8211.hpp table; HIP (gfx1100 / gfx1151 set
 // STRATA_BATCH_GDN_GROUPS / STRATA_BATCH_ATTN_ROWS by default), Metal and SYCL keep the 0.1.75.1 limits (8 rows; the commit groups one-row
@@ -878,7 +906,9 @@ Verifier::~Verifier() {
     if (logit_bias_device_) cudaFree(logit_bias_device_);
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
     if (slot_hist_d_) cudaFree(slot_hist_d_);
+    verify_l2_reset(cs_, sh_cs_, side_, side2_, device_, true);
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
+    l2_persist_teardown_device(device_);
     if (sh_cs_) cudaStreamDestroy(sh_cs_);
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
     if (side_) cudaStreamDestroy(side_);
@@ -1337,6 +1367,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, qcols));
         sh_xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, qcols));
         xil_ = b.take<uint8_t>(strata::kernels::native_q8_1_il_bytes(max_in, std::max(4, qcols)));   // 147-verify: 5-8 columns too
+        // Keep hot per-layer activation/residual/router scratch contiguous in [R_, qkv_L_) for GA106 L2 persistence pinning.
+        nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
+        hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
+        nat_xr_ = had_gu_any ? b.take<float>(T * N) : nullptr;
+        shared_ = b.take<float>(T * N);
+        logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
         qkv_L_ = b.take<float>(nG * T * C); h_L_ = b.take<float>(nG * T * C);
         gate_L_ = b.take<float>(nG * T * HV); beta_L_ = b.take<float>(nG * T * HV);
         z_ = b.take<float>(T * ZV); y_ = b.take<float>(T * ZV); y_dummy_ = b.take<float>(T * ZV);
@@ -1349,14 +1385,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
         attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
         tail_snap_ = b.take<float>(nQ * TS);
-        logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
-        shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
+        parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
         staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * strata::kernels::cpu::expert_layout().max_blob);
-        hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
-        nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
-        nat_xr_ = had_gu_any ? b.take<float>(T * N) : nullptr;
         hit_scratch_ = b.take<uint8_t>(std::max<uint64_t>(
             strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
             strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)));
@@ -1500,6 +1532,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: stream create failed";
         return false;
     }
+    verify_l2_pin(cs_, sh_cs_, side_, side2_, R_, qkv_L_, device_);
     if (cudaEventCreateWithFlags(&commit_done_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
@@ -1556,6 +1589,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: the mixer branch's stream / events could not be created";
         return false;
     }
+    verify_l2_pin(cs_, sh_cs_, side_, side2_, R_, qkv_L_, device_);
     // E-6: a layer whose routed experts are all resident is planned on the device (STRATA_VERIFY_DEVICE_PLAN=1 or
     // STRATA_VERIFY_DEVICE_HITS=1: bitwise exact, off by default unless arch defaults opt in).  STRATA_VERIFY_DEVICE_HITS=1
     // also plans every layer's resident hit groups on-device when --pcie-frac 0 (set_no_pcie_share), avoiding host flag spins.
@@ -4228,6 +4262,7 @@ bool Verifier::capture(int T, std::string& err) {
     // (copy_i32_from_mapped: "invalid argument" on sm_70 / sm_75) reads it and ends the engine as if that launch had failed
     (void) strata::core::take_pending_cuda_error("the verify window's capture");
 #endif
+    verify_l2_pin(cs_, sh_cs_, side_, side2_, R_, qkv_L_, device_);
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin capture failed";
         return false;
@@ -4871,6 +4906,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
     using namespace strata::kernels;
     const OnDevice on_device(device_);
+    verify_l2_pin(cs_, sh_cs_, side_, side2_, R_, qkv_L_, device_);
     last_batch_ = false;
     split_logits_materialized_ = false;
 #ifdef STRATA_WITH_LOOP
@@ -5979,6 +6015,9 @@ bool Verifier::wait_commit(std::string& err) {
         const cudaError_t se = cudaEventSynchronize(commit_done_);
         if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
     }
+    // wait_commit() is the documented boundary before prefill / new turn / checkpoint / teardown:
+    // release the decode L2 persistence window and reset persisting cache lines so prefill GEMMs get full L2.
+    verify_l2_reset(cs_, sh_cs_, side_, side2_, device_, true);
     return next_ == nullptr || next_->wait_commit(err);
 }
 
@@ -6398,6 +6437,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
 bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
                                  std::string& err) {
     const OnDevice on_device(device_);
+    verify_l2_pin(cs_, sh_cs_, side_, side2_, R_, qkv_L_, device_);
     if (dc_rows_ < 1) { err = "verify: batch_launch_rows without init_deferred_commit"; return false; }
     if (b_running_) { err = "verify: batch_launch_rows while this stage is busy"; return false; }
     if (S < 1 || hbase < 0 || hbase + S > dc_rows_) { err = "verify: a pipelined window outside the saved rows"; return false; }
@@ -6491,6 +6531,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
         err = "verify: synchronizing before dropping the window graphs failed";
         return false;
     }
+    verify_l2_reset(cs_, sh_cs_, side_, side2_, device_, true);
 #ifdef STRATA_WITH_LOOP
     const bool was_bypass = bypass_loaded_;
     if (was_bypass) select_loop_bypass(false);
@@ -6843,6 +6884,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     using namespace strata::kernels;
     if (batch_commit_pending_ && !commit_slot_prefixes_wait(err)) return false;
     const OnDevice on_device(device_);
+    verify_l2_pin(cs_, sh_cs_, side_, side2_, R_, qkv_L_, device_);
     split_logits_materialized_ = false;
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
@@ -6979,6 +7021,7 @@ bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
 #endif
     if (batch_commit_pending_ && !commit_slot_prefixes_wait(err)) return false;
     const OnDevice on_device(device_);
+    verify_l2_pin(cs_, sh_cs_, side_, side2_, R_, qkv_L_, device_);
     if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
     const int S = last_t_;
     batch_commit_t0_ = Clock::now();
@@ -7196,6 +7239,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
 
 bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err) {
     const OnDevice on_device(device_);
+    verify_l2_pin(cs_, sh_cs_, side_, side2_, R_, qkv_L_, device_);
     split_logits_materialized_ = false;
     if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; }
     int rows[strata::kernels::kVerifyMaxT] = {};
@@ -7511,6 +7555,7 @@ bool Verifier::prestage(int T, const int32_t* tokens, int64_t pos0, const int32_
 
 bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
     const OnDevice on_device(device_);
+    verify_l2_pin(cs_, sh_cs_, side_, side2_, R_, qkv_L_, device_);
     if (fl_active_) { err = "verify: a window is already in flight on this verifier"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     if (T < 1 || T > max_t_ || T > strata::kernels::kVerifyMaxT) { err = "verify: window size out of range"; return false; }
