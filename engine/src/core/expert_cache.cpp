@@ -41,12 +41,12 @@ namespace strata::core {
 #if defined(STRATA_EC_NVML_FREE)
 namespace {
 
-// STRATA_VRAM_FREE=device (opt-in, Windows + NVIDIA).  Under WDDM cudaMemGetInfo answers for THIS process: memory
-// another process holds on the card (the image encoder, a browser, another engine) is not in its free figure.
-// Measured on an RTX 5090, driver 610.88: with 6 GiB written by another process, cudaMemGetInfo in a second process
-// still read 30,994 MiB free where NVML read 24,348.  NVML (nvml.dll, installed with every driver) counts the whole
-// card.  The library is loaded from the system directory only, at first use; false when it cannot answer.
-bool nvml_device_free(size_t& out) {
+// STRATA_VRAM_FREE=device (auto under --vram-profile 6g on Windows WDDM; STRATA_VRAM_FREE=cuda opts out).
+// Under WDDM cudaMemGetInfo reports DXGI.Budget - CurrentUsage (~760-930 MiB below DedicatedVideoMemory on an idle
+// card, and blind to other processes until the OS cuts budget). NVML (nvml.dll, installed with every NVIDIA driver)
+// reads the card's true physical total/used/free VRAM across all processes. Loaded dynamically at first use with
+// safe fallback to cudaMemGetInfo if unavailable.
+bool nvml_device_mem(size_t& free_out, size_t& total_out) {
     struct Memory { unsigned long long total, free, used; };
     typedef int (*InitFn)(void);
     typedef int (*ByBusFn)(const char*, void**);
@@ -56,6 +56,7 @@ bool nvml_device_free(size_t& out) {
         MemFn mem = nullptr;
         Lib() {
             HMODULE h = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if (h == nullptr) h = LoadLibraryA("nvml.dll");
             if (h == nullptr) return;
             const auto init = (InitFn) (void*) GetProcAddress(h, "nvmlInit_v2");
             const auto bus = (ByBusFn) (void*) GetProcAddress(h, "nvmlDeviceGetHandleByPciBusId_v2");
@@ -68,15 +69,20 @@ bool nvml_device_free(size_t& out) {
     static const Lib lib;
     if (lib.mem == nullptr) return false;
     int dev = 0;
-    cudaDeviceProp prop{};
-    if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return false;
-    char bus[32];
-    std::snprintf(bus, sizeof bus, "%08X:%02X:%02X.0", (unsigned) prop.pciDomainID, (unsigned) prop.pciBusID,
-                  (unsigned) prop.pciDeviceID);
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    char bus[32] = {};
+    if (cudaDeviceGetPCIBusId(bus, (int) sizeof bus, dev) != cudaSuccess || bus[0] == '\0') {
+        (void) cudaGetLastError();
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return false;
+        std::snprintf(bus, sizeof bus, "%08X:%02X:%02X.0", (unsigned) prop.pciDomainID, (unsigned) prop.pciBusID,
+                      (unsigned) prop.pciDeviceID);
+    }
     void* handle = nullptr;
     Memory m{};
     if (lib.by_bus(bus, &handle) != 0 || lib.mem(handle, &m) != 0) return false;
-    out = (size_t) m.free;
+    free_out = (size_t) m.free;
+    total_out = (size_t) m.total;
     return true;
 }
 
@@ -94,12 +100,23 @@ namespace {
 }
 }  // namespace
 
+bool device_nvml_mem_info(size_t& free_b, size_t& total_b) {
+#if defined(STRATA_EC_NVML_FREE)
+    return nvml_device_mem(free_b, total_b);
+#else
+    free_b = 0;
+    total_b = 0;
+    return false;
+#endif
+}
+
 // See the header.  NVIDIA's DGX Spark Porting Guide (section 5.5, "Memory reporting on UMA systems") recommends the same:
 // not to rely on cudaMemGetInfo alone but to count the memory the OS can reclaim.  Swap is not counted here (unlike
 // NVIDIA's reference snippet): an expert cache that pushes the system into swap would be far slower than a smaller one.
 size_t device_free_bytes() {
     size_t free_b = 0, total_b = 0;
-    if (const cudaError_t e = cudaMemGetInfo(&free_b, &total_b); e != cudaSuccess) {
+    const cudaError_t e = cudaMemGetInfo(&free_b, &total_b);
+    if (e != cudaSuccess) {
         // #5708: a failed query is not a full card.  It still counts as nothing free (the callers size from it), but the
         // engine says why, once per kind of error, so a "0.00 GiB free" after it is not read as a measurement; the error
         // is taken off the thread's last-error state so a later check does not report it as its own.
@@ -112,6 +129,7 @@ size_t device_free_bytes() {
             std::fprintf(stderr, "strata: the free graphics memory could not be read (%s, error %d); the expert cache "
                                  "counts it as none free, so it may start with no GPU slots. If this repeats, restart "
                                  "the computer.\n", cudaGetErrorString(e), (int) e);
+        return 0;
     }
 #if defined(__linux__) && !defined(STRATA_HIP_GFX906)   // (the gfx906 compat layer has no cudaDevAttrIntegrated; that GPU is discrete)
     // per device: a box can mix an integrated GPU (an APU) with a discrete one, and the answer is the CURRENT device's
@@ -152,24 +170,28 @@ size_t device_free_bytes() {
     }
 #endif
 #if defined(STRATA_EC_NVML_FREE)
-    static const bool device_wide = [] {
-        const char* v = std::getenv("STRATA_VRAM_FREE");
-        return v != nullptr && std::strcmp(v, "device") == 0;
-    }();
-    if (device_wide) {
-        size_t nvml_b = 0;
-        const bool got = nvml_device_free(nvml_b);
+    // Read STRATA_VRAM_FREE dynamically so --vram-profile 6g can enable "device" after early CUDA init while
+    // explicit STRATA_VRAM_FREE=cuda always wins.
+    const char* vf_env = std::getenv("STRATA_VRAM_FREE");
+    const bool use_nvml_physical = vf_env != nullptr &&
+                                   (std::strcmp(vf_env, "device") == 0 || std::strcmp(vf_env, "nvml") == 0 ||
+                                    std::strcmp(vf_env, "physical") == 0);
+    const bool use_nvml_min = vf_env != nullptr && std::strcmp(vf_env, "min") == 0;
+    if (use_nvml_physical || use_nvml_min) {
+        size_t nvml_free = 0, nvml_total = 0;
+        const bool got = nvml_device_mem(nvml_free, nvml_total);
         static std::atomic<bool> said{false};
         if (!said.exchange(true)) {
             if (got)
-                std::fprintf(stderr, "strata generate: STRATA_VRAM_FREE=device: free VRAM is read for the whole card "
-                                     "(NVML: %lld MiB now; CUDA's figure for this process alone: %lld MiB)\n",
-                             (long long) (nvml_b >> 20), (long long) (free_b >> 20));
+                std::fprintf(stderr, "strata generate: STRATA_VRAM_FREE=%s: NVML physical free VRAM %lld / %lld MiB "
+                                     "(CUDA WDDM budget free: %lld MiB; STRATA_VRAM_FREE=cuda opts out)\n",
+                             vf_env, (long long) (nvml_free >> 20), (long long) (nvml_total >> 20),
+                             (long long) (free_b >> 20));
             else
-                std::fprintf(stderr, "strata generate: STRATA_VRAM_FREE=device: NVML did not answer (nvml.dll); free "
-                                     "VRAM stays CUDA's figure for this process\n");
+                std::fprintf(stderr, "strata generate: STRATA_VRAM_FREE=%s: NVML did not answer (nvml.dll); free "
+                                     "VRAM stays CUDA's figure for this process\n", vf_env);
         }
-        if (got) free_b = std::min(free_b, nvml_b);
+        if (got) free_b = use_nvml_min ? std::min(free_b, nvml_free) : nvml_free;
     }
 #endif
     return free_b;
@@ -747,11 +769,12 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         free_b = device_free_bytes();   // unified memory: what the OS can give back counts (see the header)
         if ((uint64_t) free_b < want) {
             char buf[320];
+            const size_t used_b = total_b > free_b ? (total_b - free_b) : 0;
             std::snprintf(buf, sizeof buf,
                           "ExpertCache: %lld slots x %lld B = %.2f GiB, but only %.2f GiB of VRAM is free "
                           "(%.2f GiB of %.2f GiB total). Lower --expert-cache.",
                           (long long) n_slots, (long long) blob_bytes, (double) want / 1073741824.0,
-                          (double) free_b / 1073741824.0, (double) (total_b - free_b) / 1073741824.0,
+                          (double) free_b / 1073741824.0, (double) used_b / 1073741824.0,
                           (double) total_b / 1073741824.0);
             err = buf;
             return false;

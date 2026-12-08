@@ -49,6 +49,15 @@ constexpr int kWddmFloor4GMib      = 448;
 // laptop of #6836, whose 0.1.62 ran at 336 MiB free and whose forced 250 MiB free paged (the engine's own line: below ~256 MiB a later allocation
 // pages GPU memory).  192 leaves the 50-80 MiB margin of a wider window and ends at about the reserve.
 constexpr int64_t kWddmLateAllocMib = 192;
+// v4 (RTX 3060 Max-Residency Edition):
+//   - Approved default physical VRAM headroom for --vram-profile 6g: 256 MiB (192/256/320 WDDM guard band,
+//     configurable via --vram-headroom-mb <128..4096>).
+//   - When native Ampere WMMA GEMM is active (STRATA_NATIVE_WMMA_GEMM, auto on cc==86), cuBLAS is never
+//     initialized (0 MiB drop on sp.init()), prefill taps are lazy/ephemeral (0 MiB pinned), and the shrunk
+//     Verifier arena is ~30.6 MiB (+ ~22-42 MiB CUDA graphs = ~60-75 MiB real post-cache overhead). Reserving
+//     96 MiB avoids double-reserving 384 MiB while keeping post-load free VRAM right at the requested headroom.
+constexpr int kLowVram6gDefaultHeadroomMib = 256;
+constexpr int64_t kNativeWmmaLateAllocMib = 96;
 
 /// True on Windows WDDM discrete GPUs (excludes Linux, integrated APUs/UMA, and Windows TCC compute-only GPUs).
 inline bool is_wddm_discrete(bool windows, bool integrated, bool tcc_driver) noexcept {
@@ -85,6 +94,23 @@ inline int wddm_effective_reserve_mib(bool wddm_discrete, bool reserve_given, bo
 inline int64_t wddm_late_alloc_mib(bool wddm_discrete, bool defaults026, int64_t base_late_mib = 256) noexcept {
     if (defaults026) return 0;
     return wddm_discrete ? kWddmLateAllocMib : base_late_mib;
+}
+
+/// Calibrated post-cache late-allocation allowance (MiB) accounting for native WMMA GEMM (0 MiB cuBLAS)
+/// vs legacy cuBLAS (+192 MiB when STRATA_PREFILL_WARM=0 defers cuBLAS initialization past cache sizing).
+inline int64_t post_cache_late_alloc_mib(bool wddm_discrete, bool defaults026, bool native_wmma,
+                                         bool prefill_warm_off, int64_t base_late_mib = 256) noexcept {
+    if (defaults026) return 0;
+    if (native_wmma) return kNativeWmmaLateAllocMib;
+    int64_t mib = wddm_late_alloc_mib(wddm_discrete, false, base_late_mib);
+    if (prefill_warm_off) mib += 192;
+    return mib;
+}
+
+/// Effective target VRAM headroom (MiB) for --vram-profile 6g (default 256 MiB, clamped 128..4096).
+inline int low_vram_6g_headroom_mib(int explicit_headroom_mib) noexcept {
+    if (explicit_headroom_mib > 0) return std::clamp(explicit_headroom_mib, 128, 4096);
+    return kLowVram6gDefaultHeadroomMib;
 }
 
 /// Automatic non-vision VRAM reserve (MiB) for discrete <= 12.5 GiB GPUs.

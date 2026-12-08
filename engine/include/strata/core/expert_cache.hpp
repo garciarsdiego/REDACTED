@@ -75,10 +75,16 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
 /// Free device memory for the expert cache.  On a unified memory system - one memory for the CPU and the GPU, such as
 /// the DGX Spark (GB10); CUDA reports it as cudaDevAttrIntegrated - cudaMemGetInfo counts only MemFree, not the page cache - which, with the experts read from the GGUF in place, is mostly those
 /// files' clean pages and gives way to a device allocation.  There the figure is MemAvailable less 6 GiB for the OS
-/// and the engine's host side (STRATA_UMA_HEADROOM_GIB).  Elsewhere it is cudaMemGetInfo's.  On Windows with an NVIDIA
-/// card STRATA_VRAM_FREE=device (opt-in) takes the smaller of that and NVML's figure for the whole card: under WDDM
-/// cudaMemGetInfo does not count what other processes hold.  It can only make the figure smaller.
+/// and the engine's host side (STRATA_UMA_HEADROOM_GIB).  Elsewhere it is cudaMemGetInfo's.  On Windows WDDM with an
+/// NVIDIA card STRATA_VRAM_FREE=device (auto-enabled under --vram-profile 6g; STRATA_VRAM_FREE=cuda opts out) queries
+/// NVML (nvml.dll) for true physical free VRAM across the whole card (recovering the ~760-930 MiB WDDM cudaMemGetInfo
+/// reserve while also accounting for VRAM held by other processes); falls back safely to cudaMemGetInfo if NVML is
+/// unavailable.  STRATA_VRAM_FREE=min takes min(cuda, nvml).
 size_t device_free_bytes();
+
+/// Queries NVML (nvml.dll) on Windows NVIDIA for the current CUDA device's true physical free and total VRAM bytes.
+/// Returns false on non-Windows, HIP/Metal/SYCL builds, or when nvml.dll is unavailable.
+bool device_nvml_mem_info(size_t& free_b, size_t& total_b);
 
 /// One piece of an expert blob that lives contiguously in a source's own memory: `n` bytes at `p`, to land `at` bytes into the blob.
 struct BlobPart { const uint8_t* p; uint64_t n; uint64_t at; };

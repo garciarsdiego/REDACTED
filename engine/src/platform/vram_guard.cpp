@@ -288,14 +288,15 @@ bool VramGuard::init(const VramGuardConfig& in) {
     bool uma = false;
     m.open_dxgi(&uma);
     if (uma) { m.release(); m.status = "off (integrated GPU on shared memory: no VRAM to shed)"; return false; }
-    // 6 GB WDDM discrete cards (<= 6.5 GiB, e.g. RTX 3060 Laptop 6 GB): keep a safer WDDM headroom band
-    // (384 / 512 / 640 MiB) when the caller left the generic defaults and no env override was supplied,
-    // preventing Windows WDDM from silently paging GPU allocations to Shared GPU Memory.
+    // 6 GB WDDM discrete cards (<= 6.5 GiB, e.g. RTX 3060 Laptop 6 GB): default to the approved v4 256 MiB
+    // WDDM physical headroom band (192 / 256 / 320 MiB) when the caller left the generic defaults and no env
+    // override (STRATA_VRAM_HEADROOM_MIB / STRATA_INK_VRAM_LOW_MIB) was supplied, keeping 1.6x safety margin
+    // above paging while maximizing ExpertCache residency.
     if (!env_moved && m.adapter_total > 0 && m.adapter_total <= ((6ull << 30) + (512ull << 20)) &&
         c.low_mib == 192 && c.high_mib == 512) {
-        c.low_mib = 384;
-        c.target_mib = 512;
-        c.high_mib = 640;
+        c.low_mib = 192;
+        c.target_mib = 256;
+        c.high_mib = 320;
     }
 #endif
     VramPolicyConfig pc;

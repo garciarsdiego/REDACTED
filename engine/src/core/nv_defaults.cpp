@@ -101,6 +101,9 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_Q80_ROWS1", "1"},
             {"STRATA_EXP_MODE", "8"},
             {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
+            // v4 sm_86 (RTX 3060 GA106 Max-Residency): native Ampere WMMA GEMM (0 MiB cuBLAS) & 3 MB L2 pinning
+            {"STRATA_NATIVE_WMMA_GEMM", "1"},
+            {"STRATA_L2_PERSIST", "1"},
         };
 #ifdef STRATA_Q4_OPT
         // Qwen4-35B-A3B (the q4_lite build only; alesha-pro/Strata qwen4-opt 0d42d69f1a, RTX 3090: decode 165.6 -> 181.4 tok/s, pp8192 1638 -> 3006).  These stay opt-in
@@ -115,11 +118,13 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
 #endif
         if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
-        // 6 GB sm_86 laptop/consumer cards (<= 6.5 GiB, e.g. RTX 3060 Laptop 6 GB): enable cost-aware MTP draft depth
-        // so speculative windows adapt to the hybrid VRAM/RAM decode & draft latency profile, and auto-enable C0.1
+        // 6 GB sm_86 laptop/consumer cards (<= 6.5 GiB, e.g. RTX 3060 Laptop 6 GB): enable cost-aware MTP draft depth,
+        // shared 0-MiB MTP shortlist & 2-slot HC scratch (explicit env/CLI opt-out always wins), and auto-enable C0.1
         // WAITPKG UMWAIT on Intel WAITPKG laptops (CPUID-guarded; explicit STRATA_POOL_UMWAIT=0 always wins).
         if (!defaults026 && main_vram_bytes > 0 && main_vram_bytes <= ((6ull << 30) + (512ull << 20))) {
             t.push_back({"STRATA_SPEC_COST", "1"});
+            t.push_back({"STRATA_MTP_SHORTLIST_SHARED", "1"});
+            t.push_back({"STRATA_HC_SCRATCH_SHARED", "1"});
             if (cpu_has_waitpkg()) t.push_back({"STRATA_POOL_UMWAIT", "1"});
         }
     } else if (mj == 8 && mn == 9) {
