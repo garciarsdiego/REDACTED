@@ -12,18 +12,18 @@ namespace strata::spec {
 namespace {
 
 // The shape of a round's cost by window size, relative to one token, used only for sizes not measured yet (the
-// measured round times replace it). Between the RTX 5070's measured curves: +10 ms per token with every missed expert
-// on the CPU (bench/results/2026-09-27-spec/window-cost), flatter with the default CPU/DMA split.
-// (sizes 9-16, above the measured curves: +0.4 a token)
+// measured round times replace it). Calibrated for hybrid CPU+GPU decode (where fixed dense + sync overhead
+// dominates T1 and each extra verify row adds ~0.22-0.26x T1 rather than +0.35-0.40x), keeping T=5..7 and
+// lookup T=8..12 fairly priced while still rejecting low-confidence over-drafting.
 constexpr double kShape[DraftPolicy::kMaxT + 1] = {
-    0.00, 1.00, 1.35, 1.70, 2.05, 2.45, 2.85, 3.25, 3.60,
-    4.00, 4.40, 4.80, 5.20, 5.60, 6.00, 6.40, 6.80, 6.90,
-    7.00, 7.10, 7.20, 7.30, 7.40, 7.50, 7.60, 7.70, 7.80,
-    7.90, 8.00, 8.10, 8.20, 8.30, 8.40, 8.50, 8.60, 8.70,
-    8.80, 8.90, 9.00, 9.10, 9.20, 9.30, 9.40, 9.50, 9.60,
-    9.70, 9.80, 9.90, 10.00, 10.10, 10.20, 10.30, 10.40, 10.50,
-    10.60, 10.70, 10.80, 10.90, 11.00, 11.10, 11.20, 11.30, 11.40,
-    11.50, 11.60};
+    0.00, 1.00, 1.22, 1.44, 1.66, 1.92, 2.20, 2.46, 2.72,
+    2.98, 3.24, 3.50, 3.76, 4.02, 4.28, 4.54, 4.80, 4.90,
+    5.00, 5.10, 5.20, 5.30, 5.40, 5.50, 5.60, 5.70, 5.80,
+    5.90, 6.00, 6.10, 6.20, 6.30, 6.40, 6.50, 6.60, 6.70,
+    6.80, 6.90, 7.00, 7.10, 7.20, 7.30, 7.40, 7.50, 7.60,
+    7.70, 7.80, 7.90, 8.00, 8.10, 8.20, 8.30, 8.40, 8.50,
+    8.60, 8.70, 8.80, 8.90, 9.00, 9.10, 9.20, 9.30, 9.40,
+    9.50, 9.60};
 constexpr double kCostAlpha = 0.1;    // EMA weight of a new round time
 constexpr double kTokAlpha = 0.05;    // EMA weight of a new MTP window outcome
 constexpr double kCalDecay = 0.995;   // the MTP probability -> acceptance table fades slowly
@@ -521,9 +521,11 @@ double DraftPolicy::clamp_sample(int t, double ms) const {
     if (!robust_) return ms;
     const double known = cost_ms(t);           // the measured value, or the scaled guess from the other widths
     if (cost_n_[bk_][t] == 0) {
-        // the first use of a width captures its graph: that round says nothing about its cost, the guess from the other widths stands in
+        // If this width's first round actually triggered a cold CUDA graph capture (> 2x the scaled guess),
+        // substitute the guess so capture latency cannot poison the table; otherwise (e.g. pre-warmed --serve
+        // window graphs) keep the real measured time immediately instead of baking kShape into cost_.
         for (int u = 1; u <= kMaxT; ++u)
-            if (cost_n_[bk_][u] > 0) return known;
+            if (cost_n_[bk_][u] > 0) return ms > 2.0 * known ? known : ms;
         return ms;
     }
     return std::min(ms, 2.0 * known);
@@ -960,9 +962,17 @@ void DraftPolicy::apply_costs(int64_t committed) {
 }
 
 namespace {
+// Concentrate the 8 calibration buckets in the active decision range [0.50..1.00] so 0.98+ deterministic
+// code/syntax tokens stay cleanly separated from 0.88 uncertain tokens instead of being averaged in one bucket.
 int p_bucket(double p) {
-    const int b = (int) (p * 8.0);
-    return b < 0 ? 0 : b > 7 ? 7 : b;
+    if (p < 0.30) return 0;
+    if (p < 0.50) return 1;
+    if (p < 0.65) return 2;
+    if (p < 0.78) return 3;
+    if (p < 0.86) return 4;
+    if (p < 0.92) return 5;
+    if (p < 0.97) return 6;
+    return 7;
 }
 }  // namespace
 
@@ -999,15 +1009,19 @@ bool DraftPolicy::keep_draft(ChainState& st, int idx, float p, int cap) const {
             st.best_v = v;
             st.best_rows = rows;
         }
-        // a width not measured yet is tried a few times when the chain is likely to hold that far
-        if (!fixed_ && cost_n_[bk_][rows] < kProbes && st.q >= 0.15) st.best_rows = rows;
+        // a width not measured yet is tried a few times when the chain is likely to hold that far;
+        // guard wide windows (T >= 4) behind a stricter confidence floor so low-confidence stretches
+        // do not waste CPU expert work probing wide windows.
+        const double probe_q = rows >= 4 ? 0.35 : 0.25;
+        if (!fixed_ && cost_n_[bk_][rows] < kProbes && st.q >= probe_q) st.best_rows = rows;
     }
     st.kept = st.best_rows - 1;
     if (rows + 1 > cap) return false;                       // no row left for another draft
     // one or two more drafts, each as likely to hold as this one did, could they beat the best width so far?
     const double v1 = (st.e + st.q * a) / cost_ms(rows + 1);
     const double v2 = rows + 2 <= cap ? (st.e + st.q * a + st.q * a * a) / cost_ms(rows + 2) : 0.0;
-    return std::max(v1, v2) > st.best_v * (1.0 + margin_ / 3.0) || (!fixed_ && cost_n_[bk_][rows + 1] < kProbes && st.q * a >= 0.15);
+    const double next_probe_q = (rows + 1) >= 4 ? 0.35 : 0.25;
+    return std::max(v1, v2) > st.best_v * (1.0 + margin_ / 3.0) || (!fixed_ && cost_n_[bk_][rows + 1] < kProbes && st.q * a >= next_probe_q);
 }
 
 double DraftPolicy::chain_rate(int match) const {

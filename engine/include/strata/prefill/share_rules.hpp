@@ -50,6 +50,8 @@ struct LinkRuleIn {
     int64_t resident = -1;       ///< expert slots on the card
     int64_t total = 0;           ///< layers x experts
     double blob_mb = 0.0;        ///< mean expert blob of the cache, MB
+    int n_expert = 0;            ///< routed experts per layer (0 = default 512-expert Flash-Next assumptions)
+    int k_used = 0;              ///< active routed experts per token (0 = default)
 };
 struct LinkRule {
     bool arm = false;
@@ -84,7 +86,40 @@ inline LinkRule link_rule_floor(double f, int pool_workers) {
 }
 inline LinkRule link_rule(const LinkRuleIn& in) {
     if (!(in.link_gbps > 0.0) || in.total <= 0 || in.resident < 0 || in.resident >= in.total || !(in.blob_mb > 0.0)) return LinkRule{};
-    return link_rule_floor((double) (in.total - in.resident) * in.blob_mb / in.link_gbps, in.pool_workers);
+    LinkRule r = link_rule_floor((double) (in.total - in.resident) * in.blob_mb / in.link_gbps, in.pool_workers);
+    // Compact MoE geometries (e.g. q4_lite: 256 experts/layer, K=8) route 1.6x more rows per expert at the same T
+    // than 512-expert packs (mean 16 rows at T=512, 32 at T=1024). On low-VRAM cards (< 25% resident) where most
+    // experts stream, keeping nt=8 starves the CPU pool on 512..2048 chunks; widen nt to kLinkNt (32).
+    if (r.arm && r.nt == 0 && in.n_expert > 0 && in.n_expert <= 256 && in.resident * 4 < in.total) {
+        r.nt = kLinkNt;
+    }
+    return r;
+}
+
+// ---- chunk-size bucketed auto-balancer priors (short follow-up vs medium vs large chunks) ----
+// A 37-token follow-up (~1.1 rows/expert, pure bandwidth bound) has a very different CPU-vs-PCIe balance than a
+// 1024-2048 token chunk (~32-64 rows/expert, compute heavy). Keeping separate balancer buckets prevents large
+// Turn-1 prefill chunks from poisoning Turn-2 follow-up CPU share, and lets slow-link Ampere laptops start near
+// their balanced CPU/PCIe split on layer 0 instead of 0.50.
+constexpr int kShareBuckets = 3;
+constexpr int share_bucket(int64_t chunk_tokens) {
+    return chunk_tokens <= 128 ? 0 : chunk_tokens <= 512 ? 1 : 2;
+}
+constexpr double share_max_cap(int64_t chunk_tokens) {
+    return chunk_tokens <= 128 ? 0.95 : 0.90;
+}
+inline double initial_cpu_share(double link_gbps, int pool_workers, double blob_mb, int64_t chunk_tokens,
+                                int n_expert = 256, int k_used = 8) {
+    if (!(link_gbps > 0.0) || pool_workers <= 0 || !(blob_mb > 0.0)) return 0.50;
+    const double ne = n_expert > 0 ? (double) n_expert : 256.0;
+    const double ku = k_used > 0 ? (double) k_used : 8.0;
+    const double rows_per_exp = std::max(1.0, (double) std::max<int64_t>(chunk_tokens, 1) * ku / ne);
+    // Conservative DDR4/DDR5 CPU pool expert bandwidth (~3.2 GB/s per physical worker, capped at 42 GB/s DRAM)
+    const double cpu_gbps = std::min(42.0, std::max(14.0, (double) pool_workers * 3.2));
+    // Per-expert ms: streaming bandwidth + modest per-row compute (CPU scales slightly steeper with rows than GPU)
+    const double g_ms = blob_mb / link_gbps + 0.0005 * rows_per_exp;
+    const double c_ms = blob_mb / cpu_gbps + 0.0014 * rows_per_exp;
+    return std::clamp(g_ms / (c_ms + g_ms), 0.35, 0.80);
 }
 /// STRATA_PREFILL_CPU_SHARE_AUTO as the engine reads it: -1 unset (or empty), 1 for exactly "1", 0 for any other value.
 inline int env_state(const char* v) {
