@@ -55,7 +55,10 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (h_logq_) cudaFreeHost(h_logq_);
     if (h_logd_) cudaFreeHost(h_logd_);
     fr(rb_q_); fr(rb_d_); fr(rb_pos_);
-    if (!blob_shared_) fr(blob_);
+    if (!blob_shared_) {
+        fr(blob_);
+        if (cb_host_) cudaFreeHost(cb_host_);
+    }
     fr(landing_); if (dpend_) cudaFreeHost(dpend_); fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
     for (int l = 0; l < kMaxLayers; ++l) { fr(kring_[l]); fr(vring_[l]); }
     fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
@@ -185,6 +188,38 @@ void Dflash2Drafter::prof_report() const {
     std::fputc(10, stderr);
 }
 
+bool Dflash2Drafter::host_codebooks_enabled() {
+    if (const char* v = std::getenv("STRATA_DF2_HOST_CODEBOOKS"); v != nullptr && v[0] != '\0')
+        return v[0] != '0';
+#if defined(STRATA_USE_HIP)
+    return false;
+#else
+    const char* low6g = std::getenv("STRATA_LOW_VRAM_6G");
+    return low6g != nullptr && low6g[0] != '\0' && low6g[0] != '0';
+#endif
+}
+
+bool Dflash2Drafter::rebind_native_head(const void* head_w, int* graphs_dropped) {
+    if (graphs_dropped) *graphs_dropped = 0;
+    if (!bound_ || dhead_ != nullptr) return true;
+    if (head_w == nullptr || launched_) return false;
+    if (head_w == head_w_) return true;
+    const OnDevice on_device(device_);
+    std::string ignored_err;
+    if (ctx_pending_) (void) context_wait(ignored_err);
+    if (cs_) cudaStreamSynchronize(cs_);
+    if (cs2_) cudaStreamSynchronize(cs2_);
+    int dropped = 0;
+    for (auto& e : exec_)
+        if (e) { cudaGraphExecDestroy(e); e = nullptr; ++dropped; }
+    for (auto& e : exec_tree_)
+        if (e) { cudaGraphExecDestroy(e); e = nullptr; ++dropped; }
+    graph_taps_ = nullptr;
+    head_w_ = head_w;
+    if (graphs_dropped) *graphs_dropped = dropped;
+    return true;
+}
+
 const Dflash2Drafter::Tensor& Dflash2Drafter::find(const std::string& name) const {
     for (const Tensor& t : tensors_)
         if (t.name == name) return t;
@@ -239,9 +274,9 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
                 return false;
             }
             Tensor t;
-            t.name = a; t.dtype = b; t.rows = v1; t.cols = v2; t.off = (uint64_t) v3; t.bytes = (uint64_t) v4;
+            t.name = a; t.dtype = b; t.rows = v1; t.cols = v2; t.file_off = (uint64_t) v3; t.off = (uint64_t) v3; t.bytes = (uint64_t) v4;
             tensors_.push_back(t);
-            total = std::max(total, t.off + t.bytes);
+            total = std::max(total, t.file_off + t.bytes);
         }
     }
     auto sorted_taps = taps_;
@@ -316,20 +351,72 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
         err = e.what();
         return false;
     }
-    if (cudaMalloc((void**) &blob_, total) != cudaSuccess) { err = "dflash2: the pack does not fit in VRAM (" + std::to_string(total >> 20) + " MiB)"; return false; }
-    vram_ += total;
-    uint64_t max_bytes = 0;
-    for (const Tensor& t : tensors_) max_bytes = std::max(max_bytes, t.bytes);
-    std::vector<uint8_t> stage(max_bytes);
+    auto is_selector_cb = [](const Tensor& t) {
+        return t.name == "candidate_selector.predecessor_codebook" || t.name == "candidate_selector.successor_codebook";
+    };
+    auto align256 = [](uint64_t x) -> uint64_t { return (x + 255ull) & ~255ull; };
+    uint64_t vram_total = total;
+    host_codebooks_ = false;
+    cb_host_bytes_ = 0;
+    if (host_codebooks_enabled()) {
+        uint64_t cb_alloc = 0, cb_payload = 0, packed_vram = 0;
+        for (Tensor& t : tensors_) {
+            if (is_selector_cb(t)) {
+                t.host = true;
+                t.off = cb_alloc;
+                cb_alloc = align256(cb_alloc + t.bytes);
+                cb_payload += t.bytes;
+            } else {
+                t.host = false;
+                t.off = packed_vram;
+                packed_vram = align256(packed_vram + t.bytes);
+            }
+        }
+        void* h_cb = nullptr;
+        void* d_cb = nullptr;
+        if (cb_alloc > 0 && cudaHostAlloc(&h_cb, (size_t) cb_alloc, cudaHostAllocMapped) == cudaSuccess) {
+            if (cudaHostGetDevicePointer(&d_cb, h_cb, 0) == cudaSuccess) {
+                cb_host_ = static_cast<uint8_t*>(h_cb);
+                cb_dev_ = static_cast<uint8_t*>(d_cb);
+                host_codebooks_ = true;
+                cb_host_bytes_ = cb_payload;
+                vram_total = packed_vram;
+            } else {
+                cudaFreeHost(h_cb);
+                (void) cudaGetLastError();
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+        if (!host_codebooks_) {
+            std::fprintf(stderr, "strata dflash2: mapped host memory unavailable for selector codebooks, falling back to VRAM\n");
+            for (Tensor& t : tensors_) { t.host = false; t.off = t.file_off; }
+            vram_total = total;
+        }
+    }
+    if (cudaMalloc((void**) &blob_, vram_total) != cudaSuccess) { err = "dflash2: the pack does not fit in VRAM (" + std::to_string(vram_total >> 20) + " MiB)"; return false; }
+    vram_ += vram_total;
+    uint64_t max_stage_bytes = 0, max_tmp_bytes = 0;
+    for (const Tensor& t : tensors_) {
+        if (t.host) continue;
+        max_stage_bytes = std::max(max_stage_bytes, t.bytes);
+        if (t.dtype == "q8_0" || (t.dtype == "q4_0" && t.name.find("_codebook") == std::string::npos))
+            max_tmp_bytes = std::max(max_tmp_bytes, t.bytes);
+    }
+    std::vector<uint8_t> stage(max_stage_bytes);
     uint8_t* tmp = nullptr;
-    if (cudaMalloc((void**) &tmp, max_bytes) != cudaSuccess) { err = "dflash2: upload scratch"; return false; }
-    struct TmpFree { uint8_t* p; ~TmpFree() { cudaFree(p); } } tmp_free{tmp};
+    if (max_tmp_bytes > 0 && cudaMalloc((void**) &tmp, max_tmp_bytes) != cudaSuccess) { err = "dflash2: upload scratch"; return false; }
+    struct TmpFree { uint8_t* p; ~TmpFree() { if (p) cudaFree(p); } } tmp_free{tmp};
     for (const Tensor& t : tensors_) {
 #if defined(_WIN32)
-        _fseeki64(f, data_off + (long long) t.off, SEEK_SET);
+        _fseeki64(f, data_off + (long long) t.file_off, SEEK_SET);
 #else
-        fseeko(f, data_off + (off_t) t.off, SEEK_SET);
+        fseeko(f, data_off + (off_t) t.file_off, SEEK_SET);
 #endif
+        if (t.host) {
+            if (std::fread(cb_host_ + t.off, 1, t.bytes, f) != t.bytes) { err = "dflash2: the pack is shorter than its index"; return false; }
+            continue;
+        }
         if (std::fread(stage.data(), 1, t.bytes, f) != t.bytes) { err = "dflash2: the pack is shorter than its index"; return false; }
         if (t.dtype == "q8_0") {   // GGUF blocks -> the tiled qs plane at the tensor's offset, then the d plane (same total bytes)
             if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
@@ -346,6 +433,12 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             err = "dflash2: weight upload failed";
             return false;
         }
+    }
+    {
+        const Tensor& pred = find("candidate_selector.predecessor_codebook");
+        const Tensor& succ = find("candidate_selector.successor_codebook");
+        pred_cb_dev_ = reinterpret_cast<const uint16_t*>((pred.host ? cb_dev_ : blob_) + pred.off);
+        succ_cb_dev_ = reinterpret_cast<const uint16_t*>((succ.host ? cb_dev_ : blob_) + succ.off);
     }
     if (!make_streams(err)) return false;
     return alloc(err);
@@ -574,6 +667,9 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     // the pack's selector codebooks as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; strata_control/drafting.py reads this text from the program to know it can use that pack)
     if (find("candidate_selector.predecessor_codebook").dtype == "q4_0")
         std::fprintf(stderr, "strata dflash2: selector codebooks: Q4_0 rows (about 174 MiB less than bf16)\n");
+    if (host_codebooks_)
+        std::fprintf(stderr, "strata dflash2: selector codebooks in mapped host RAM (%.1f MiB VRAM saved)\n",
+                     (double) cb_host_bytes_ / 1048576.0);
     return true;
 }
 
@@ -722,7 +818,6 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         else gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs, xqp_, xdp_);
         stamp("gemm:candidate_selector.hidden_projection");
         const auto& pred_t = find("candidate_selector.predecessor_codebook");
-        const auto& succ_t = find("candidate_selector.successor_codebook");
         const bool cb_q4 = pred_t.dtype == "q4_0";
         // Overlap tree tail-sink + df2_select_tree on cs2_ concurrently with linear df2_select on cs
         // (fn_ is dead after line 699 and disjoint from topscratch_; out_tok_[32..79] is disjoint from out_tok_[0..31]).
@@ -732,8 +827,8 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             cudaStreamWaitEvent(cs2_, ev_hs_[0], 0);
         }
         df2_select(hsel_, topval_, toptok_,
-                   reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
-                   reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
+                   pred_cb_dev_,
+                   succ_cb_dev_,
                    rank_, ndraft_, d_meta_ + 16, out_tok_, out_prob_, cs, cb_q4,
                    reinterpret_cast<float*>(topscratch_));
         if (tree_mode_) {
@@ -745,8 +840,8 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
                                      tree_fork ? fn_ : reinterpret_cast<float*>(topscratch_));
             }
             df2_select_tree(hsel_, topval_, toptok_,
-                            reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
-                            reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
+                            pred_cb_dev_,
+                            succ_cb_dev_,
                             rank_, ndraft_, d_meta_ + 16,
                             out_tok_ + 32, out_tok_ + 40, out_tok_ + 48,
                             reinterpret_cast<uint32_t*>(out_tok_ + 56),
@@ -825,6 +920,8 @@ bool Dflash2Drafter::clone_alloc(const Dflash2Drafter& parent, std::string& err)
     group_ = parent.group_; rank_ = parent.rank_; mask_token_ = parent.mask_token_; theta_ = parent.theta_; eps_ = parent.eps_;
     taps_ = parent.taps_; vocab_ = parent.vocab_; q4_ = parent.q4_; tensors_ = parent.tensors_;
     blob_ = parent.blob_; blob_shared_ = true;
+    pred_cb_dev_ = parent.pred_cb_dev_; succ_cb_dev_ = parent.succ_cb_dev_;
+    host_codebooks_ = parent.host_codebooks_; cb_host_bytes_ = parent.cb_host_bytes_;
     return make_streams(err) && alloc(err);
 }
 

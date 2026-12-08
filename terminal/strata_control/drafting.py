@@ -307,6 +307,7 @@ SPEC_WINDOW = 6              # --spec with DFlash2: the widest window of drafted
 WIDE_WINDOW = 8              # --spec on the two card classes whose engine cap (include/strata/core/draft_cap.hpp dflash2_auto_cap) is 8: Strix Halo and Blackwell cc 12.0 with >= 48 GB (window_for). The engine only ever lowers --spec to its cap, so every other card keeps SPEC_WINDOW
 MTP_WINDOW = 4               # the MTP's usual --spec: the window it runs when DFlash2 falls back to it, unless the config names another
 DRAFT_CONF = 0.35            # --draft-conf with DFlash2: the window ends where the chance that every draft so far holds falls below this (the card holds most experts)
+Q4_LITE_DRAFT_CONF = 0.5     # --draft-conf default for Qwen4-35B-A3B (q4_lite): measured +40-44% decode over 0.00 on 6 GB hybrid CPU+GPU by trimming wasted CPU expert rounds
 
 # --draft-conf by how many expert slots the card holds once the drafter is on.  THE UNIT IS THE ENGINE'S SLOT (the "expert cache N slots" line of its log, one slot
 # averaging 1.95 MiB of IQ3_S): an explicit --expert-cache N is a budget of N x the largest blob (2.54 MiB), which the engine turns into about 1.3 N slots
@@ -1161,7 +1162,7 @@ def _read_form(path: Path) -> str | None:
 
 
 def engine_flags(pack: str | Path, vocab: str | Path | None = None, form: str | None = None,
-                 tap: str | None = None) -> tuple[str, ...]:
+                 tap: str | None = None, conf: float | None = None) -> tuple[str, ...]:
     """The engine arguments of a DFlash2 start: the drafter, its file, no MTP layer, the draft vocabulary, the window and the confidence. The vocabulary is
     `--mtp-draft-vocab FILE`, or for an engine that only knows `--mtp DIR` (`form` FORM_DIR) the folder that holds it: the MTP layer is still not loaded.
     `tap`: which tensor of each target layer the pack reads (TAP_STYLES); None or ``output`` is the pinned packs' tap and adds no flag, ``block-input``
@@ -1170,7 +1171,8 @@ def engine_flags(pack: str | Path, vocab: str | Path | None = None, form: str | 
     if vocab:
         where = ("--mtp", str(Path(vocab).parent)) if form == FORM_DIR else ("--mtp-draft-vocab", str(vocab))
     extra: tuple[str, ...] = ("--draft-tap", tap) if tap in TAP_STYLES and tap != "output" else ()
-    return ("--draft", "dflash2", "--draft-model", str(pack), "--draft-fallback", "none", *where, "--spec", str(SPEC_WINDOW), "--draft-conf", f"{DRAFT_CONF:g}", *extra)
+    draft_conf = DRAFT_CONF if conf is None else conf
+    return ("--draft", "dflash2", "--draft-model", str(pack), "--draft-fallback", "none", *where, "--spec", str(SPEC_WINDOW), "--draft-conf", f"{draft_conf:g}", *extra)
 
 
 def blackwell_w8(backend: str | None, archs: Any = None, vram_mib: float | None = None, slots: int | float | None = None) -> bool:
@@ -1935,6 +1937,17 @@ def _pack_target(path: Path) -> dict[str, Any] | None:
     return facts
 
 
+def _is_explicit_q4_lite(cfg: dict[str, Any], family: str | None = None) -> bool:
+    if any(str(value or "").lower() in ("q4_lite", "qwen4exp_q4_lite") for value in
+           (family, cfg.get("family"), cfg.get("geometry"), cfg.get("arch"), cfg.get("model_name"))):
+        return True
+    return cfg.get("exe") == "component:strata-q4-lite"
+
+
+def _is_q4_lite_name(model_name: Any) -> bool:
+    return bool(re.search(r"(?:^|/)qwen4-35b-a3b(?:$|[-_.])", str(model_name or ""), re.I))
+
+
 def q4_lite_draft_mode(cfg: dict[str, Any], family: str | None = None) -> str | None:
     """An explicit DFlash2 pack for a Qwen4-35B target. Stock Flash-Next packs do not apply to this geometry."""
     mine = cfg.get("user_args") or []
@@ -1945,14 +1958,16 @@ def q4_lite_draft_mode(cfg: dict[str, Any], family: str | None = None) -> str | 
 
     mode = normalize(cfg.get("drafting"))
     pack = option("--draft-model")
-    if not pack or (mode == "auto" and option("--draft") != "dflash2"):
+    if not pack:
+        cfg_pack = custom_pack(cfg)
+        if cfg_pack is not None and _is_explicit_q4_lite(cfg, family):
+            return "dflash2" if mode == "auto" else mode
+        return None
+    if mode == "auto" and option("--draft") != "dflash2":
         return None
     if mode == "auto":  # --draft dflash2 was given explicitly
         mode = "dflash2"
-    if any(str(value or "").lower() in ("q4_lite", "qwen4exp_q4_lite") for value in
-           (family, cfg.get("family"), cfg.get("geometry"), cfg.get("arch"), cfg.get("model_name"))):
-        return mode
-    if cfg.get("exe") == "component:strata-q4-lite" or re.search(r"(?:^|/)qwen4-35b-a3b(?:$|[-_.])", str(cfg.get("model_name") or ""), re.I):
+    if _is_explicit_q4_lite(cfg, family) or _is_q4_lite_name(cfg.get("model_name")):
         return mode
     native = option("--native")
     directory = Path(cfg.get("cwd") or ".")
@@ -2005,15 +2020,34 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         if backend != "cuda" or form == FORM_NONE:
             cfg["args"] = strip_draft_flags(args)
             return Decision("dflash2", "mtp", NOT_THIS_CARD if backend != "cuda" else NOT_SERVED)
-        pack = _flag_value(args, "--draft-model")
-        head = (cfg.get("env") or {}).get("STRATA_DF2_HEAD", os.getenv("STRATA_DF2_HEAD", ""))
+        pack = _flag_value(args, "--draft-model") or (str(custom_pack(cfg)) if custom_pack(cfg) is not None else "")
+        raw_head = (cfg.get("env") or {}).get("STRATA_DF2_HEAD")
+        if raw_head is None:
+            raw_head = os.getenv("STRATA_DF2_HEAD", "")
+        head_str = str(raw_head).strip()
+        explicit_vocab = bool(_flag_value(args, "--mtp-draft-vocab") or _flag_value(args, "--mtp") or cfg.get("draft_vocab"))
         vocab = None
-        if not str(head).startswith("n") and not (_flag_value(args, "--mtp-draft-vocab") or _flag_value(args, "--mtp")):
+        vocab_line = ""
+        if explicit_vocab:
+            if not (_flag_value(args, "--mtp-draft-vocab") or _flag_value(args, "--mtp")):
+                saved = str(cfg.get("draft_vocab") or "").strip()
+                cand = shipped_vocab(saved) if saved in VOCAB_FILES else Path(saved)
+                vocab = cand if cand.is_file() else vocab_path(args, data_dir)
+        elif head_str and not head_str.lower().startswith("n"):
             vocab = vocab_path(args, data_dir)
-        tap = custom_tap(cfg) or (_flag_value(mine, "--draft-tap") or _flag_value(args, "--draft-tap") or None)
-        flags = engine_flags(pack, vocab, form, tap=tap)
+        else:
+            if not head_str:
+                env = cfg.get("env")
+                if not isinstance(env, dict):
+                    env = {}
+                    cfg["env"] = env
+                env["STRATA_DF2_HEAD"] = "native"
+            vocab_line = "draft vocabulary: native head (STRATA_DF2_HEAD=native)"
+        raw_tap = custom_tap(cfg) or _flag_value(mine, "--draft-tap") or _flag_value(args, "--draft-tap")
+        tap = raw_tap if raw_tap in TAP_STYLES else "block-input"
+        flags = engine_flags(pack, vocab, form, tap=tap, conf=Q4_LITE_DRAFT_CONF)
         cfg["args"] = user_args.merge(list(flags), _without_flag(args, "--draft"))
-        return Decision("dflash2", "dflash2", flags=flags)
+        return Decision("dflash2", "dflash2", flags=flags, vocab=vocab_line)
     pinned_pack = _flag_value(mine, "--draft-model")     # the person's own drafter file, in either place: the config's keys or --draft-model in user_args
     name = cfg.get("model_name")
     named_pack = custom_pack(cfg) or (Path(pinned_pack) if pinned_pack else None)     # a named pack is the person's assertion: the family gate does not apply
@@ -2041,7 +2075,15 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
             return Decision(asked, "off", QWEN4_PLAIN)
         return Decision(asked, "mtp")
     mtp_here = mtp_ready(args)
-    vocab = vocab_path(args, data_dir)
+    q4_custom = named_pack is not None and (_is_explicit_q4_lite(cfg, family) or _is_q4_lite_name(name))
+    raw_head = (cfg.get("env") or {}).get("STRATA_DF2_HEAD")
+    if raw_head is None:
+        raw_head = os.getenv("STRATA_DF2_HEAD", "")
+    head_str = str(raw_head).strip()
+    q4_native_head = (q4_custom and str(backend or "").strip().lower() == "cuda"
+                      and not (_flag_value(args, "--mtp-draft-vocab") or _flag_value(args, "--mtp") or cfg.get("draft_vocab"))
+                      and (not head_str or head_str.lower().startswith("n")))
+    vocab = None if q4_native_head else vocab_path(args, data_dir)
     form = engine_form(engine)
     if form == FORM_DIR and vocab is not None and vocab.name != VOCAB_NAME:
         vocab = None                                          # `--mtp DIR` can only name DIR/draft_vocab.bin
@@ -2049,11 +2091,12 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     if cfg.get("mtp") is False and normalize(mode) == "auto":
         mode = "off"                                          # "Draft layer (MTP)" turned off by the person, and no drafter chosen since: no drafter
     tap = custom_tap(cfg) or (_flag_value(mine, "--draft-tap") or None)     # which tensor of each target layer the pack reads (block-input for a Qwen4-style checkpoint)
+    vocab_ok = vocab is not None or q4_native_head
     slot_drafts = slot_drafts_by_default(mode, backend=backend, archs=archs, vram_mib=vram_mib, args=args, slots=slots, split=split,
-                                         drafter_here=vocab is not None and form != FORM_NONE and (pack_ready(None, named_pack) if named_pack is not None else drafter_ready(data_dir, name, backend)))
+                                         drafter_here=vocab_ok and form != FORM_NONE and (pack_ready(None, named_pack) if named_pack is not None else drafter_ready(data_dir, name, backend)))
     decision = decide(mode, model_name=name, family=family, data_dir=data_dir, backend=backend, archs=archs,
                       mtp_here=mtp_here, blocked=blocked_by(strip_draft_flags(args), split=split, slots=slots, named=normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts) or form == FORM_NONE,
-                      vocab_here=vocab is not None, args=strip_mtp_flags(strip_draft_flags(args)), vram_mib=vram_mib,
+                      vocab_here=vocab_ok, args=strip_mtp_flags(strip_draft_flags(args)), vram_mib=vram_mib,
                       slots_none=slots_draft_nothing(args, slots), pack=named_pack, tap=tap,     # request slots with no --batch-mtp draft nothing: say that, not "DFlash2 isn't available in this mode" (MTP slot drafts keep that line)
                       mtp_dropped=batch_mtp_dropped(args, slots, stages))                # --batch-mtp on a layer split with pipelined groups: the engine drops it, same line
     pack = None
@@ -2078,15 +2121,25 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
             cfg["mtp"] = True                                 # an explicit drafter choice overrides an older "mtp": false
     else:
         base = strip_mtp_flags(strip_draft_flags(args))
-        vocab, vocab_line = auto_vocab(cfg, args, vocab, form, data_dir, pack=named_pack)         # the person's own choice, else the computer's language, else the default
+        if q4_native_head:
+            if not head_str:
+                env = cfg.get("env")
+                if not isinstance(env, dict):
+                    env = {}
+                    cfg["env"] = env
+                env["STRATA_DF2_HEAD"] = "native"
+            vocab, vocab_line = None, "draft vocabulary: native head (STRATA_DF2_HEAD=native)"
+        else:
+            vocab, vocab_line = auto_vocab(cfg, args, vocab, form, data_dir, pack=named_pack)         # the person's own choice, else the computer's language, else the default
         decision.vocab = vocab_line
-        flags = list(engine_flags(pack, vocab, form, tap=tap))
+        flags = list(engine_flags(pack, vocab, form, tap=tap, conf=Q4_LITE_DRAFT_CONF if q4_custom else None))
         kept_conf = _flag_value(mine, "--draft-conf")
-        tuned_conf = tuned_conf_for(backend, name) if Path(pack) == tuned_path(data_dir, tuned_variant(backend, name)) and not fallback_tuned else None     # Metal: the conf the tuned pack was measured with; CUDA / HIP: None, the backend's own conf stays
+        tuned_here = data_dir is not None and named_pack is None and Path(pack) == tuned_path(data_dir, tuned_variant(backend, name)) and not fallback_tuned
+        tuned_conf = tuned_conf_for(backend, name) if tuned_here else None     # Metal: the conf the tuned pack was measured with; CUDA / HIP: None, the backend's own conf stays
         held = slots_of(base, vram_mib)
-        tuned_here = Path(pack) == tuned_path(data_dir, tuned_variant(backend, name)) and not fallback_tuned
         card_conf = big_blackwell_conf_for(backend, name, archs, vram_mib, held) if tuned_here else None      # large-VRAM Blackwell, IQ3_S, tuned pack: the measured 0.55; Strix keeps 0.35 and only widens the window
-        flags[flags.index("--draft-conf") + 1] = kept_conf if kept_conf is not None else f"{tuned_conf if tuned_conf is not None else card_conf if card_conf is not None else conf_for(backend, held):g}"
+        default_conf = Q4_LITE_DRAFT_CONF if q4_custom else (tuned_conf if tuned_conf is not None else card_conf if card_conf is not None else conf_for(backend, held))
+        flags[flags.index("--draft-conf") + 1] = kept_conf if kept_conf is not None else f"{default_conf:g}"
         flags[flags.index("--spec") + 1] = str(window_for(backend, archs, vram_mib, held))
         if _flag_value(mine, "--spec") is None:
             base = _without_flag(base, "--spec")              # the DFlash2 window; the person's own --spec stays
