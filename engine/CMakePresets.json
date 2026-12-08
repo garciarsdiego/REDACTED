@@ -63,6 +63,29 @@
       }
     },
     {
+      "name": "windows-sm86-only",
+      "displayName": "Windows CUDA sm_86-only (RTX 3060 Laptop, Qwen4-35B-A3B q4_lite, Release)",
+      "description": "Builds the strata engine CLI/API server for Qwen4-35B-A3B (q4_lite geometry) targeting RTX 3060 Laptop (sm_86-real only, no Blackwell sm_120/sm_120a/MXFP8 dead code) with static CUDA/MSVC runtimes and Tiger Lake-safe x86 ISA tiers.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "cl",
+        "CMAKE_CXX_COMPILER": "cl",
+        "CMAKE_LINKER": "link",
+        "STRATA_GEOMETRY": "q4_lite",
+        "STRATA_ENABLE_CUDA": "ON",
+        "STRATA_BUILD_TESTS": "OFF",
+        "STRATA_NATIVE_EXPERTS": "ON",
+        "STRATA_PORTABLE": "ON",
+        "STRATA_Q6K_EXPERTS": "ON",
+        "STRATA_BUILD_HY4_FLASH": "OFF",
+        "STRATA_EXPERIMENTAL_SM60": "OFF",
+        "CMAKE_CUDA_ARCHITECTURES": "86-real",
+        "CMAKE_CUDA_RUNTIME_LIBRARY": "Static"
+      }
+    },
+    {
       "name": "hip-compile",
       "displayName": "HIP compile-only (the release flags of packaging/build_hip_linux.sh, no tests)",
       "description": "Builds the strata target for gfx1100 and gfx1201 with ROCm's hipcc. A release build links no ggml; if hipcc is not on PATH pass -DCMAKE_HIP_COMPILER=<rocm>/llvm/bin/clang++.",
@@ -83,6 +106,7 @@
     { "name": "cpu-check-native", "configurePreset": "cpu-check-native", "jobs": 0 },
     { "name": "cuda-compile", "configurePreset": "cuda-compile", "targets": ["strata"], "jobs": 0 },
     { "name": "windows-dual-86-120", "configurePreset": "windows-dual-86-120", "targets": ["strata"], "jobs": 0 },
+    { "name": "windows-sm86-only", "configurePreset": "windows-sm86-only", "targets": ["strata"], "jobs": 0 },
     { "name": "hip-compile", "configurePreset": "hip-compile", "targets": ["strata"], "jobs": 0 }
   ],
   "testPresets": [
