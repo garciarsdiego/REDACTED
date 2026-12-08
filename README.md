@@ -17,7 +17,8 @@
 | 3 | [How to Build (Windows + CUDA 13.3)](#en-build) | [Como Compilar (Windows + CUDA 13.3)](#pt-compilar) |
 | 4 | [Running the OpenAI / Anthropic API](#en-api) | [Como Subir a API OpenAI / Anthropic](#pt-api) |
 | 5 | [Repository Branches & Tags](#en-branches) | [Branches e Tags do Repositório](#pt-branches) |
-| 6 | [Credits & License](#en-credits) | [Créditos e Licença](#pt-creditos) |
+| 6 | [AI Engineering Effort, Tokens & API Cost](#en-cost) | [Esforço de Engenharia IA, Tokens e Custo API](#pt-custo) |
+| 7 | [Credits & License](#en-credits) | [Créditos e Licença](#pt-creditos) |
 | — | [Full Benchmark Report (EN/PT)](docs/RTX3060_6GB_BENCHMARKS.md#english) · [Interactive Dashboard](docs/benchmark_dashboard.html) | [Relatório Completo (PT-BR)](docs/RTX3060_6GB_BENCHMARKS.md#portugues) · [README Original (Upstream)](docs/UPSTREAM_README.md) |
 
 ---
@@ -144,8 +145,27 @@ powershell -ExecutionPolicy Bypass -File ".\scripts\portable\run-laptop-6gb-api.
 
 ---
 
+<a id="en-cost"></a>
+## 6. AI Engineering Effort, Token Usage & Equivalent API Cost (`v1 → v4`)
+
+[🇧🇷 Ler esta seção em Português](#pt-custo) · [↑ Top Menu](#top)
+
+Measured directly from the local execution logs (`transcript.jsonl`) across all **27 agents** of this fork (1 Coordinator + 1 Stall Monitor + 3 Research Subagents + 22 Swarm Workers across `v1 → v4`):
+
+| Metric | Measured / Estimated Value | Notes |
+| :--- | :--- | :--- |
+| **Calendar Span / Active Wall-Clock** | **24.5 h** span · **11.8 h** active (`708.5 min`) | `07/12 19:04 → 08/12 19:33` (excl. idle gaps > 5 min) |
+| **Total Parallel Compute** | **20.6 agent-hours** (`19.6 h` eng. + `0.96 h` monitor) | `1.66×` average parallelism across 27 agents |
+| **Total LLM Calls & Tokens** | **3,122 calls** · **742.12 M total tokens** | `28.19 M` uncached in · `710.18 M` cached in (**96.18%** hit rate) · `3.76 M` out+think |
+| **Equivalent Official Gemini 4 API Cost** | **USD 240.24** *(with 95% cache read)* | Input: USD 80.47 · Cache: USD 104.65 · Output+Think: USD 55.12 |
+| **Without Prompt Caching** | **USD 2,228.52** | Context caching saved **USD 1,988.28 (89.2%)** |
+
+> Full breakdown by phase (`v1`–`v4`), model (`gemini-4-neon` / `gemini-4-hydrogen`), and top workers: [docs/RTX3060_6GB_BENCHMARKS.md#en-cost](docs/RTX3060_6GB_BENCHMARKS.md#en-cost).
+
+---
+
 <a id="en-credits"></a>
-## 6. Credits & License
+## 7. Credits & License
 
 [🇧🇷 Ler esta seção em Português](#pt-creditos) · [↑ Top Menu](#top)
 
@@ -159,7 +179,7 @@ Built on top of the outstanding open-source project **[Niko1221/Strata](https://
 
 > Fork pessoal de engenharia de **[Niko1221/Strata](https://github.com/Niko1221/Strata)** focado em rodar **Qwen4-35B-A3B (`GSQ-RCO-IQ3_XXS` / `UD-Q4_K_XL`) + 20B Engram + DFlash 2** em velocidade máxima e até **128K de contexto** em um **Notebook com RTX 3060 Laptop 6 GB (`sm_86`) + Intel i7-11800H (Tiger Lake AVX-512) + 64 GB DDR4 + SSD SATA**, com binário enxuto (`47,3 MB`, 0 cuBLAS em runtime) e API OpenAI / Anthropic / Responses compatível.
 
-> **Ir rapidamente / Quick Jump:** [🇺🇸 Voltar para English](#english) · [1. Resultados](#pt-resultados) · [2. Evolução v1→v4](#pt-evolucao) · [3. Compilar](#pt-compilar) · [4. API](#pt-api) · [5. Branches](#pt-branches) · [6. Créditos](#pt-creditos) · [↑ Menu Principal](#top)
+> **Ir rapidamente / Quick Jump:** [🇺🇸 Voltar para English](#english) · [1. Resultados](#pt-resultados) · [2. Evolução v1→v4](#pt-evolucao) · [3. Compilar](#pt-compilar) · [4. API](#pt-api) · [5. Branches](#pt-branches) · [6. Esforço & Custo IA](#pt-custo) · [7. Créditos](#pt-creditos) · [↑ Menu Principal](#top)
 
 ---
 
@@ -278,8 +298,27 @@ powershell -ExecutionPolicy Bypass -File ".\scripts\portable\run-laptop-6gb-api.
 
 ---
 
+<a id="pt-custo"></a>
+## 6. Esforço de Engenharia IA, Uso de Tokens e Custo Equivalente na API (`v1 → v4`)
+
+[🇺🇸 Read this section in English](#en-cost) · [↑ Menu Principal](#top)
+
+Medido diretamente nos logs locais de execução (`transcript.jsonl`) de todos os **27 agentes** deste fork (1 Coordenador + 1 Monitor de Stall + 3 Subagentes de Pesquisa + 22 Workers de Swarm nas fases `v1 → v4`):
+
+| Métrica | Valor Medido / Estimado | Observação |
+| :--- | :--- | :--- |
+| **Janela / Tempo Ativo (*Wall-Clock*)** | **24,5 h** totais · **11,8 h** ativos (`708,5 min`) | `07/12 19:04 → 08/12 19:33` (descontando pausas > 5 min) |
+| **Esforço Paralelo Total** | **20,6 horas-agente** (`19,6 h` eng. + `0,96 h` monitor) | `1,66×` paralelismo médio em 27 agentes |
+| **Chamadas de LLM & Tokens** | **3.122 chamadas** · **742,12 M tokens totais** | `28,19 M` input novo · `710,18 M` cache (**96,18%** *hit rate*) · `3,76 M` output+think |
+| **Custo Equivalente API Gemini 4** | **USD 240,24** *(com leitura de cache 95%)* | Input: USD 80,47 · Cache: USD 104,65 · Output+Think: USD 55,12 |
+| **Sem Prompt Caching** | **USD 2.228,52** | O cache de contexto economizou **USD 1.988,28 (89,2%)** |
+
+> Detalhamento completo por fase (`v1`–`v4`), modelo (`gemini-4-neon` / `gemini-4-hydrogen`) e maiores workers: [docs/RTX3060_6GB_BENCHMARKS.md#pt-custo](docs/RTX3060_6GB_BENCHMARKS.md#pt-custo).
+
+---
+
 <a id="pt-creditos"></a>
-## 6. Créditos e Licença
+## 7. Créditos e Licença
 
 [🇺🇸 Read this section in English](#en-credits) · [↑ Menu Principal](#top)
 

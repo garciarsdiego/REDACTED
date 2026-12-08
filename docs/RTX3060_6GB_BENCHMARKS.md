@@ -13,6 +13,7 @@
 | 4 | [Comparison: Strata v4 vs. `qwen4-bare` vs. Public Engines](#en-comparison) ([4.1](#en-direct-hw) · [4.2](#en-exchange) · [4.3](#en-public-engines)) | [Comparativo: Strata v4 vs. `qwen4-bare` vs. Engines Públicas](#pt-comparativo) ([4.1](#pt-mesmo-hw) · [4.2](#pt-intercambio) · [4.3](#pt-engines-publicas)) |
 | 5 | [Automated v4 Audits (`88ece975f`)](#en-audits) | [Auditorias Automatizadas da v4 (`88ece975f`)](#pt-auditorias) |
 | 6 | [Portability Note for Pascal GPUs (`GTX 1060 6 GB`, `sm_61`)](#en-pascal) | [Nota sobre Portabilidade para GPUs Pascal (`GTX 1060 6 GB`, `sm_61`)](#pt-pascal) |
+| 7 | [AI Engineering Effort, Token Usage & API Cost (`v1 → v4`)](#en-cost) | [Esforço de Engenharia IA, Tokens e Custo API (`v1 → v4`)](#pt-custo) |
 | — | [Interactive HTML Dashboard](benchmark_dashboard.html) | [Painel HTML Interativo](benchmark_dashboard.html) |
 
 ---
@@ -172,6 +173,64 @@ The v4 codebase already includes the `STRATA_EXPERIMENTAL_SM60=ON` foundation in
 3. Run `IQ3_XXS` with `--ple-io direct` (leveraging NVMe to save 10.73 GiB inside 32 GB RAM), `--conversation-cache-mib 2048`, and `--pool-workers 5`.
 
 ---
+
+<a id="en-cost"></a>
+## 7. AI Engineering Effort, Token Usage & Equivalent API Cost (`v1 → v4`)
+
+[🇧🇷 Ler esta seção em Português](#pt-custo) · [↑ Top Menu](#top)
+
+To preserve a transparent engineering record of building, optimizing, auditing, and documenting `v1 → v4` (`+12,663 / -2,199` lines across 67 files), every timestamp and token count below was measured directly from the local `transcript.jsonl` logs of all **27 agents** belonging strictly to this fork tree (excluding sibling projects such as `qwen4-bare`).
+
+### 7.1 Executive Summary
+
+| Metric | Measured / Estimated Value | Notes |
+| :--- | :--- | :--- |
+| **Total Agents** | **27 agents** | 1 Coordinator, 1 Stall Monitor, 3 Research Subagents, 22 Swarm Workers |
+| **Total LLM Calls** | **3,122 calls** | Includes 18 context-compaction checkpoints (~512K context) |
+| **Calendar Span** | **24.49 hours** | `2026-12-07 19:04 → 2026-12-08 19:33` (BRT, incl. pauses/sleep) |
+| **Active Wall-Clock Time** | **11.81 hours** (`708.5 min`) | Merged across coordinator + parallel workers, excluding idle gaps > 5 min |
+| **Total Parallel Compute** | **20.57 agent-hours** | `19.62 h` engineering + `0.96 h` active monitor turns (`1.66×` average parallelism) |
+| **Uncached Input Tokens** | **28.19 M tokens** | 3.82% of total prompt tokens |
+| **Cached Input Tokens (Read)** | **710.18 M tokens** | **96.18% prefix cache hit rate** |
+| **Output + Thinking Tokens** | **3.76 M tokens** | Code, responses, tool calls, and internal reasoning |
+| **Grand Total Tokens** | **742.12 M tokens** | Total input (`738.37 M`) + output/thinking (`3.76 M`) |
+| **Equivalent Official API Cost** | **USD 240.24** *(with 95% cache read)* | Uncached In: USD 80.47 · Cache Read: USD 104.65 · Output+Think: USD 55.12 |
+| **Hypothetical Cost Without Caching** | **USD 2,228.52** | Prompt caching saved **USD 1,988.28 (89.2%)** |
+
+### 7.2 Breakdown by Project Phase
+
+| Phase | Agents | LLM Calls | Wall-Clock | Agent-Hours | Uncached In | Cached In | Output + Think | Est. API Cost |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **v1** (`sm_86` + SATA + AVX-512) | 5 | 342 | 1.40 h | 2.40 h | 2.84 M | 65.15 M | 0.26 M | **USD 22.26** |
+| **v2** (DFlash 2 + 64K Elastic + TTFT) | 5 | 669 | 3.27 h | 5.09 h | 5.61 M | 162.11 M | 0.83 M | **USD 53.65** |
+| **v3** (`sm_86-only` + `IQ3_XXS` + L2) | 5 | 535 | 1.77 h | 3.37 h | 3.38 M | 119.73 M | 0.77 M | **USD 39.71** |
+| **v4 — Parallel Research** | 3 | 115 | 0.19 h | 0.33 h | 2.72 M | 25.08 M | 0.16 M | **USD 7.18** |
+| **v4 — Swarm Max-Residency** | 7 | 704 | 2.79 h | 5.03 h | 6.25 M | 188.65 M | 1.15 M | **USD 64.34** |
+| **Coordinator** (v1→v4 + bench + docs) | 1 | 338 | 3.39 h | 3.39 h | 5.30 M | 81.09 M | 0.53 M | **USD 35.97** |
+| **Stall Monitor** (`@monitor`) | 1 | 419 | 0.96 h* | 0.96 h* | 2.08 M | 68.38 M | 0.04 M | **USD 17.12** |
+| **TOTAL** | **27** | **3,122** | **11.81 h*** | **20.57 h** | **28.19 M** | **710.18 M** | **3.76 M** | **USD 240.24** |
+
+*\*Note: `@monitor` active duration excludes schedule timer sleep intervals; total active wall-clock (`11.81 h`) merges overlapping coordinator and parallel worker intervals.*
+
+### 7.3 Breakdown by Model & Official API Pricing Used
+
+Pricing rates use official published **Gemini 4 Global API** rates (flat across the full 1M context window, no >200K surcharge):
+- **`gemini-4-neon`** (`xhigh` / `medium`): **USD 3.00**/1M uncached input · **USD 0.15**/1M cache read · **USD 15.00**/1M output+thinking
+- **`gemini-4-hydrogen`** (`tiered-high`): **USD 1.50**/1M uncached input · **USD 0.075**/1M cache read · **USD 7.50**/1M output+thinking
+
+| Model | LLM Calls | Uncached In | Cached In | Output + Think | Est. API Cost |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `gemini-4-neon-xhigh` | 2,260 | 20.14 M | 551.19 M | 3.18 M | **USD 190.81** |
+| `gemini-4-neon-medium` | 732 | 5.17 M | 126.29 M | 0.29 M | **USD 38.82** |
+| `gemini-4-hydrogen-tiered-high` | 112 | 2.62 M | 23.55 M | 0.13 M | **USD 6.64** |
+| Context compaction checkpoints (`neon` + `hydrogen`) | 18 | 0.27 M | 9.15 M | 0.16 M | **USD 3.97** |
+| **Total** | **3,122** | **28.19 M** | **710.18 M** | **3.76 M** | **USD 240.24** |
+
+**Methodological notes:**
+- **Measured vs. Estimated:** Call counts, token buckets (uncached input, cache read, output+thinking), and active timestamps are exact measurements from local transcripts; USD figures are projections using Global API rates (regional endpoints add +10%, ~USD 264; implicit prefix caching assumed with no separate explicit cache storage fee).
+- **Largest individual workers:** `kv-mflash-idx` (v4, 246 calls, USD 23.50), `elastic-kv` (v2, 242 calls, USD 18.53), `ttft-spec` (v2, 195 calls, USD 18.21), `@monitor` (All, 419 checks, USD 17.12 — ~7.1% of total cost), and `cpu-iq-tigerlake` (v3, 144 calls, USD 14.16).
+
+---
 ---
 
 <a id="portugues"></a>
@@ -179,7 +238,7 @@ The v4 codebase already includes the `STRATA_EXPERIMENTAL_SM60=ON` foundation in
 
 Este documento registra com transparência metodológica toda a evolução de engenharia do fork **`garciarsdiego/Strata`**, separando estritamente **medições reais em hardware físico** de **faixas documentadas** para outras engines, incluindo o comparativo direto com o motor *from-zero* **`qwen4-bare`**.
 
-> **Ir rapidamente / Quick Jump:** [🇺🇸 Voltar para English](#english) · [1. Hardware](#pt-hardware) · [2. Evolução v1→v4](#pt-evolucao) · [3. Raio-X VRAM](#pt-vram) · [4. Comparativos](#pt-comparativo) · [5. Auditorias](#pt-auditorias) · [6. Pascal `sm_61`](#pt-pascal) · [↑ Menu Principal](#top)
+> **Ir rapidamente / Quick Jump:** [🇺🇸 Voltar para English](#english) · [1. Hardware](#pt-hardware) · [2. Evolução v1→v4](#pt-evolucao) · [3. Raio-X VRAM](#pt-vram) · [4. Comparativos](#pt-comparativo) · [5. Auditorias](#pt-auditorias) · [6. Pascal `sm_61`](#pt-pascal) · [7. Esforço & Custo IA](#pt-custo) · [↑ Menu Principal](#top)
 
 > Para visualização interativa (gráficos, tabela heatmap ordenável e comparador 1-contra-1), abra [`docs/benchmark_dashboard.html`](benchmark_dashboard.html).
 
@@ -329,3 +388,61 @@ O código v4 já contém a base `STRATA_EXPERIMENTAL_SM60=ON` em `engine/cmake/b
 1. Instalar **CUDA Toolkit 12.8/12.9** (CUDA 13.x removeu `sm_61`);
 2. Proteger 1 chamada `__match_any_sync` em `qsa_select.cu:2639` com `#if __CUDA_ARCH__ >= 700` e habilitar `native_q6_k_smem_mmvq_kernel` em `sm_61`;
 3. Rodar `IQ3_XXS` com `--ple-io direct` (aproveitando o NVMe e economizando 10,73 GiB de RAM nos 32 GB), `--conversation-cache-mib 2048` e `--pool-workers 5`.
+
+---
+
+<a id="pt-custo"></a>
+## 7. Esforço de Engenharia IA, Uso de Tokens e Custo Equivalente na API (`v1 → v4`)
+
+[🇺🇸 Read this section in English](#en-cost) · [↑ Menu Principal](#top)
+
+Para manter um histórico transparente do esforço de engenharia envolvido na construção, otimização, auditoria e documentação das fases `v1 → v4` (`+12.663 / -2.199` linhas em 67 arquivos), todos os timestamps e volumes de tokens abaixo foram medidos diretamente nos logs locais (`transcript.jsonl`) dos **27 agentes** pertencentes estritamente a esta árvore de projeto (excluindo projetos irmãos como `qwen4-bare`).
+
+### 7.1 Resumo Executivo
+
+| Métrica | Valor Medido / Estimado | Observação |
+| :--- | :--- | :--- |
+| **Agentes Totais** | **27 agentes** | 1 Coordenador, 1 Monitor de Stall, 3 Subagentes de Pesquisa, 22 Workers de Swarm |
+| **Total de Chamadas de LLM** | **3.122 chamadas** | Inclui 18 checkpoints de compactação de contexto (~512K ctx) |
+| **Janela de Calendário** | **24,49 horas** | `07/12/2026 19:04 → 08/12/2026 19:33` (BRT, inclui pausas/sono) |
+| **Tempo Ativo de Relógio (*Wall-Clock*)** | **11,81 horas** (`708,5 min`) | Mesclado entre coordenador + workers paralelos, descontando pausas > 5 min |
+| **Esforço Paralelo Total** | **20,57 horas-agente** | `19,62 h` engenharia + `0,96 h` turnos ativos do monitor (`1,66×` paralelismo médio) |
+| **Input Novo (*Uncached*)** | **28,19 M tokens** | 3,82% do total de tokens de entrada |
+| **Input em Cache (*Prefix Cache Read*)** | **710,18 M tokens** | **96,18% de *cache hit rate*** |
+| **Output + Thinking (Raciocínio)** | **3,76 M tokens** | Código, respostas, tool calls e raciocínio interno |
+| **Total Geral de Tokens** | **742,12 M tokens** | Entrada total (`738,37 M`) + saída/raciocínio (`3,76 M`) |
+| **Custo Equivalente na API Oficial** | **USD 240,24** *(com leitura de cache 95%)* | Input novo: USD 80,47 · Cache: USD 104,65 · Output+Think: USD 55,12 |
+| **Custo Hipotético SEM Caching** | **USD 2.228,52** | O cache de contexto economizou **USD 1.988,28 (89,2%)** |
+
+### 7.2 Quebra por Fase do Projeto
+
+| Fase | Agentes | Chamadas | Tempo *Wall* | Horas-Agente | Input Novo | Input Cache | Output + Think | Custo API Est. |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **v1** (`sm_86` + SATA + AVX-512) | 5 | 342 | 1,40 h | 2,40 h | 2,84 M | 65,15 M | 0,26 M | **USD 22,26** |
+| **v2** (DFlash 2 + 64K Elastic + TTFT) | 5 | 669 | 3,27 h | 5,09 h | 5,61 M | 162,11 M | 0,83 M | **USD 53,65** |
+| **v3** (`sm_86-only` + `IQ3_XXS` + L2) | 5 | 535 | 1,77 h | 3,37 h | 3,38 M | 119,73 M | 0,77 M | **USD 39,71** |
+| **v4 — Pesquisa Paralela** | 3 | 115 | 0,19 h | 0,33 h | 2,72 M | 25,08 M | 0,16 M | **USD 7,18** |
+| **v4 — Swarm Max-Residency** | 7 | 704 | 2,79 h | 5,03 h | 6,25 M | 188,65 M | 1,15 M | **USD 64,34** |
+| **Coordenador** (v1→v4 + bench + docs) | 1 | 338 | 3,39 h | 3,39 h | 5,30 M | 81,09 M | 0,53 M | **USD 35,97** |
+| **Monitor de Stall** (`@monitor`) | 1 | 419 | 0,96 h* | 0,96 h* | 2,08 M | 68,38 M | 0,04 M | **USD 17,12** |
+| **TOTAL** | **27** | **3.122** | **11,81 h*** | **20,57 h** | **28,19 M** | **710,18 M** | **3,76 M** | **USD 240,24** |
+
+*\*Nota: o tempo ativo do `@monitor` exclui os intervalos de espera do timer; o tempo *wall-clock* total (`11,81 h`) mescla sobreposições entre coordenador e workers paralelos.*
+
+### 7.3 Quebra por Modelo & Tabela de Preços Oficial Utilizada
+
+As estimativas aplicam as tarifas públicas globais da API **Gemini 4** (preço fixo até 1M de contexto, sem sobretaxa > 200K):
+- **`gemini-4-neon`** (`xhigh` / `medium`): **USD 3,00**/1M input novo · **USD 0,15**/1M leitura de cache · **USD 15,00**/1M output+thinking
+- **`gemini-4-hydrogen`** (`tiered-high`): **USD 1,50**/1M input novo · **USD 0,075**/1M leitura de cache · **USD 7,50**/1M output+thinking
+
+| Modelo | Chamadas | Input Novo | Input Cache | Output + Think | Custo API Est. |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `gemini-4-neon-xhigh` | 2.260 | 20,14 M | 551,19 M | 3,18 M | **USD 190,81** |
+| `gemini-4-neon-medium` | 732 | 5,17 M | 126,29 M | 0,29 M | **USD 38,82** |
+| `gemini-4-hydrogen-tiered-high` | 112 | 2,62 M | 23,55 M | 0,13 M | **USD 6,64** |
+| Checkpoints de compactação (`neon` + `hydrogen`) | 18 | 0,27 M | 9,15 M | 0,16 M | **USD 3,97** |
+| **Total** | **3.122** | **28,19 M** | **710,18 M** | **3,76 M** | **USD 240,24** |
+
+**Notas metodológicas:**
+- **Medido vs. Estimado:** contagens de chamadas, tokens (*uncached*, *cache read*, *output+thinking*) e tempos ativos são medições exatas dos logs locais; os valores em dólares são projeções na tabela global oficial da API (endpoints regionais somam +10%, ~USD 264; assume *implicit context caching*, sem taxa separada de armazenamento explícito).
+- **Maiores consumidores individuais:** `kv-mflash-idx` (v4, 246 chamadas, USD 23,50), `elastic-kv` (v2, 242 chamadas, USD 18,53), `ttft-spec` (v2, 195 chamadas, USD 18,21), `@monitor` (Todas, 419 checagens, USD 17,12 — ~7,1% do custo total) e `cpu-iq-tigerlake` (v3, 144 chamadas, USD 14,16).
