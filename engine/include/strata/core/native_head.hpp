@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "strata/core/vmm.hpp"
+
 namespace strata::kernels {
 struct BitplaneHeadHandle;
 }
@@ -25,13 +27,26 @@ public:
 
     bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err, int peer_device = -1);
     void unload();
+    /// Opt-in before load() for --prefill-head-alias: keeps a host RAM shadow copy of output.weight so
+    /// restore_vram() is a fast PCIe H2D copy (~15 ms) instead of a disk read, and backs weights_ with a
+    /// fixed-VA CUDA VmmRange (when VMM is available) so weights() never moves across release/restore.
+    void set_alias_mode(bool enabled) { alias_mode_ = enabled; }
+    bool alias_mode() const { return alias_mode_; }
+    /// True when weights_ lives in a fixed-VA VmmRange (device address stays constant across release_vram/restore_vram).
+    bool fixed_va() const { return vmm_weights_.base() != nullptr; }
+    /// True when a host RAM shadow copy is held for fast PCIe restore.
+    bool has_host_shadow() const { return shadow_pinned_ != nullptr || !shadow_pageable_.empty(); }
+    /// Releases VRAM physical backing of weights_ while preserving the host RAM shadow (and fixed VMM VA + scratch_).
+    bool release_vram(std::string& err);
+    /// Remaps/reallocates weights_ and uploads from the host RAM shadow (~15 ms PCIe H2D copy).
+    bool restore_vram(std::string& err);
     /// Moves the loaded weights from VRAM to mapped pinned host memory (a card too short for it: every logits row then reads them over PCIe).  False: not loaded, already
     /// on the host, or a repacked layout that stays in VRAM.
     bool to_host(std::string& err);
     bool on_host() const { return host_ != nullptr; }
     bool run(const float* mixed, float* logits, void* stream, std::string& err) const;
     uint64_t weight_bytes() const { return bytes_; }
-    bool loaded() const { return weights_ != nullptr; }
+    bool loaded() const { return weights_ != nullptr && vram_resident_; }
     /// Plan v0.3 P6: the GGUF blocks, for the verify window's multi-column head.
     const void* weights() const { return weights_; }
     const void* scratch() const { return scratch_; }   ///< the activation scratch the head's GEMV reads (captured with the weights)
@@ -58,6 +73,11 @@ private:
     void* weights_ = nullptr;
     void* host_ = nullptr;   // the pinned host buffer weights_ aliases when the head did not fit in VRAM
     void* scratch_ = nullptr;
+    bool alias_mode_ = false;
+    bool vram_resident_ = false;
+    VmmRange vmm_weights_;            // fixed-VA CUDA VMM range for --prefill-head-alias
+    void* shadow_pinned_ = nullptr;   // pinned host RAM shadow copy of output.weight (~15 ms PCIe restore)
+    std::vector<uint8_t> shadow_pageable_;   // pageable fallback when RAM <= 24 GiB or pinning refused
     strata::kernels::BitplaneHeadHandle* bitplane_ = nullptr;
     uint64_t bytes_ = 0;
     int n_in_ = 0, n_out_ = 0;

@@ -36,4 +36,35 @@ inline int64_t kv_grow_target(int64_t cells, int64_t step, int64_t max_context) 
     return std::min<int64_t>(max_context, (cells + step - 1) / step * step);
 }
 
+/// Default initial cells mapped at startup for elastic K/V (4096 under 6 GB profile saves ~112 MiB / +56 slots vs 16384).
+inline int64_t kv_grow_default_init_cells(bool low_vram_6g) {
+    return low_vram_6g ? 4096 : 16384;
+}
+
+/// Default growth/trim step in cells for elastic K/V (4096 under 6 GB profile avoids over-mapping 17K -> 24K).
+inline int64_t kv_grow_default_step_cells(bool low_vram_6g) {
+    return low_vram_6g ? 4096 : 8192;
+}
+
+/// Default minimum cache slots protected from elastic K/V eviction (16 under 6 GB profile so 64K K/V trades cache
+/// slots cleanly without falling back to net-new VRAM).
+inline int64_t kv_grow_default_floor_slots(bool low_vram_6g, int64_t total_slots) {
+    if (!low_vram_6g) return 128;
+    if (total_slots <= 0) return 0;
+    return std::min<int64_t>(16, std::max<int64_t>(1, total_slots / 8));
+}
+
+/// Protects the `kvg.from_cache` invariant (`top > floor`) when computing a prompt-borrowing boundary (`lend_first`):
+/// never lets prompt-workspace slot borrowing push `top <= floor` when `total_slots > floor + 1`.
+inline int64_t kv_grow_protected_top(int64_t total_slots, int64_t want_borrow_slots, int64_t floor,
+                                     int64_t min_kv_slots = 1) {
+    if (total_slots <= 0) return 0;
+    const int64_t clamped_borrow = std::clamp<int64_t>(want_borrow_slots, 0, total_slots);
+    const int64_t raw_top = total_slots - clamped_borrow;
+    const int64_t safe_floor = std::max<int64_t>(0, floor);
+    if (total_slots <= safe_floor + 1) return raw_top;
+    const int64_t min_top = std::min<int64_t>(total_slots, safe_floor + std::max<int64_t>(1, min_kv_slots));
+    return std::max<int64_t>(raw_top, min_top);
+}
+
 }  // namespace strata::core
