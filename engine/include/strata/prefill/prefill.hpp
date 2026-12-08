@@ -402,7 +402,9 @@ private:
     std::vector<int> tap_layers_;
     std::vector<int> tap_local_;                  ///< the tapped layers this stage runs (run)
     int64_t tap_first_ = 0, tap_cap_ = 0;
+    int64_t tap_reserved_embd_ = 0;
     float* tap_dev_ = nullptr;
+    size_t tap_dev_bytes_ = 0;
     Prefill* next_ = nullptr;
     Prefill* helper_ = nullptr;         ///< set_stage_helper
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)

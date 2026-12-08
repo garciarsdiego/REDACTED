@@ -1,4 +1,6 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/qsa.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
@@ -86,7 +88,8 @@ bool checkpoint_targets(const SessionState& ss, const ModelGeometry& g, size_t t
         if (!st.idx_tail || !st.idx_dead || !st.idx_block_pos || !st.idx_pooled ||
             st.max_cells < 0 || tokens > (uint64_t) st.max_cells ||
             (tokens && tokens / (uint64_t) block >= (uint64_t) std::max<int64_t>(0, st.idx_pooled_rows)) ||
-            !product(pooled_bytes, {tokens / (uint64_t) block + 1, (uint64_t) g.idx_key_dim, sizeof(float)}))
+            !product(pooled_bytes, {tokens / (uint64_t) block + 1, (uint64_t) g.idx_key_dim,
+                                    st.idx_pooled_fp16 ? sizeof(uint16_t) : sizeof(float)}))
             return fail(error, "invalid indexer running-state target");
     }
     return true;
@@ -471,6 +474,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
         if (!copy(ss.gdn_state, c.gdn.data(), c.gdn.size(), error)) return false;
     }
     if (!copy(ss.ple_hist, c.ple.data(), c.ple.size(), error)) return false;
+    std::vector<std::vector<uint16_t>> dead_f16_bufs;
     for (size_t j = 0; j < owned_qsa(ss); ++j) {
         const auto& st = owned(ss, j);
         if (!copy(st.idx_tail, c.tails.data() + j * z.tail, z.tail, error) ||
@@ -478,7 +482,17 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
             !copy(st.idx_block_pos, c.block_pos.data() + j * z.block_pos, z.block_pos, error)) return false;
         if (!c.ids.empty()) {
             const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
+            if (st.idx_pooled_fp16) {
+                const float* src_f = reinterpret_cast<const float*>(c.dead.data() + j * z.dead);
+                dead_f16_bufs.emplace_back((size_t) g.idx_key_dim);
+                auto& dst16 = dead_f16_bufs.back();
+                for (int64_t d = 0; d < g.idx_key_dim; ++d)
+                    dst16[(size_t) d] = strata::kernels::f16_from_f32(src_f[d]);
+                if (!copy(st.idx_pooled_f16() + row * g.idx_key_dim, dst16.data(),
+                          dst16.size() * sizeof(uint16_t), error)) return false;
+            } else {
+                if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
+            }
         }
     }
     const size_t tokens = c.ids.size();
@@ -506,11 +520,31 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
     for (size_t j = 0; j < owned_qsa(from); ++j) {
         const auto& a = owned(from, j);
         const auto& b = owned(to, j);
+        if (a.idx_pooled_fp16 != b.idx_pooled_fp16)
+            return fail(error, "direct copy between differently carved sessions");
         if (!acopy(b.idx_tail, a.idx_tail, zf.tail) || !acopy(b.idx_dead, a.idx_dead, zf.dead) ||
             !acopy(b.idx_block_pos, a.idx_block_pos, zf.block_pos)) return false;
         if (!ids.empty()) {   // restore writes the saved `dead` row into the pooled row the next token fills
             const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
+            if (b.idx_pooled_fp16) {
+                cudaStream_t ps = nullptr;
+                const cudaError_t se = conversation_detail::private_stream(ps);
+                if (se != cudaSuccess) {
+                    error = std::string("conversation snapshot private stream: ") + cudaGetErrorString(se);
+                    return false;
+                }
+                strata::kernels::qsa_convert_f32_to_f16(a.idx_dead, b.idx_pooled_f16() + row * g.idx_key_dim,
+                                                        g.idx_key_dim, ps);
+                if (!queued) {
+                    const cudaError_t sy = cudaStreamSynchronize(ps);
+                    if (sy != cudaSuccess) {
+                        error = std::string("conversation snapshot idx_dead f16 sync: ") + cudaGetErrorString(sy);
+                        return false;
+                    }
+                }
+            } else {
+                if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
+            }
         }
     }
     const size_t tokens = ids.size();

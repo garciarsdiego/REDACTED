@@ -88,6 +88,7 @@
 #pragma once
 
 #include "strata/core/geometry.hpp"
+#include "strata/kernels/rope_scaling.hpp"
 
 #include <cstdint>
 
@@ -375,5 +376,103 @@ void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tabl
 void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* steps,
                      int step_stride, const float* kcur, const float* vcur, int cur_stride, int n_tokens,
                      const QsaShapes& s, void* stream, const KvHostPools* host = nullptr);
+
+// ================= FP16 POOLED INDEXER KEYS (Strata v4) =================
+// Stores `st.idx_pooled` in IEEE FP16 (`uint16_t`, 256 B/block instead of 512 B/block: -40 MiB @ 64K / -80 MiB @ 128K
+// on q4_lite 10 QSA layers) with zero selection-quality loss and 2x lower decode DRAM bandwidth.
+
+struct QsaIndexerBuffersF16 {
+    float* tail = nullptr;        ///< (idx_block - 1, idx_dim) f32
+    float* dead = nullptr;        ///< (idx_dim,) f32 (rounded to FP16 precision)
+    uint16_t* pooled = nullptr;   ///< (max_cells / idx_block + 2, idx_dim) fp16
+    int32_t* block_pos = nullptr; ///< scalar device int32
+};
+
+struct QsaIndexerAppendGroupF16 {
+    QsaIndexerBuffersF16 buffers;
+    int64_t max_cells = 0;
+    int first = 0;
+    int ntok = 0;
+};
+
+struct QsaIndexerAppendGroupsF16 {
+    static constexpr int kMax = 64;
+    QsaIndexerAppendGroupF16 group[kMax];
+    int ng = 0;
+};
+
+struct QsaIndexerLayersF16 {
+    static constexpr int kMax = 16;
+    const float* gamma[kMax] = {};
+    const float* tail_src[kMax] = {};
+    float* tail[kMax] = {};
+    float* dead[kMax] = {};
+    uint16_t* pooled[kMax] = {};
+    int32_t* block_pos[kMax] = {};
+};
+
+struct QsaScoreRowsF16 {
+    const uint16_t* pooled[8] = {};
+    const float* dead[8] = {};
+    int n = 0;
+};
+
+struct QsaScoreGroupsF16 {
+    static constexpr int kMax = 64;
+    const uint16_t* pooled[kMax] = {};
+    const float* dead[kMax] = {};
+    int first[kMax] = {};
+    int ntok[kMax] = {};
+    int ng = 0;
+};
+
+void qsa_indexer_append_fp16(const float* raw, const int32_t* relative_pos_device, int32_t pos_base,
+                             const float* gamma, float epsilon, const QsaIndexerBuffersF16& b,
+                             const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream);
+void qsa_indexer_append_steps_fp16(const float* raw, const int32_t* relative_pos_device, int pos_stride,
+                                   int n_steps, int32_t pos_base, const float* gamma, float epsilon,
+                                   const QsaIndexerBuffersF16& b, const QsaShapes& s, int64_t max_cells,
+                                   const RopeScaling& scaling, void* stream);
+void qsa_indexer_append_groups_fp16(const float* raw, const int32_t* pos, int pos_stride,
+                                    const float* gamma, float epsilon, const QsaIndexerAppendGroupsF16& groups,
+                                    const QsaShapes& s, const RopeScaling& scaling, void* stream);
+void qsa_indexer_append_steps_layers_fp16(const float* raw0, int64_t raw_stride,
+                                          const int32_t* relative_pos_device, int pos_stride, int n_steps,
+                                          int32_t pos_base, float epsilon, const QsaIndexerLayersF16& layers,
+                                          int n_layers, const QsaShapes& s, int64_t max_cells,
+                                          const RopeScaling& scaling, void* stream);
+void qsa_indexer_append_batch_fp16(const float* raw, int64_t n, int64_t p0, int32_t pos_base, const float* gamma,
+                                   float epsilon, const QsaIndexerBuffersF16& b, const QsaShapes& s,
+                                   int64_t max_cells, const RopeScaling& scaling, void* stream);
+
+void qsa_block_scores_fp16(const uint16_t* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                           int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
+                           int64_t active_blocks = -1);
+bool qsa_block_scores_rows_fp16(const uint16_t* pooled, const float* dead, const float* q_idx,
+                                const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s,
+                                float* scores, void* stream);
+void qsa_block_scores_rows_fp16(const QsaScoreRowsF16& rows, const float* q_idx, const int32_t* steps,
+                                int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
+bool qsa_block_scores_slots_fp16(const uint16_t* const* pooled, const float* const* dead, const float* q_idx,
+                                 const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s,
+                                 float* scores, void* stream);
+bool qsa_block_scores_slot_groups_fp16(const QsaScoreGroupsF16& groups, const float* q_idx, const int32_t* steps,
+                                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
+bool qsa_block_scores_tc_fp16(const uint16_t* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                              int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
+                              int64_t active_blocks = -1);
+void qsa_block_scores_long_fp16(const uint16_t* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                                int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
+                                int64_t active_blocks = -1);
+bool qsa_two_pass_keys_fp16(const uint16_t* pooled, int64_t n_blocks, int64_t nq_cap, int64_t max_blocks,
+                            void* scratch, uint64_t scratch_bytes, void* stream);
+bool qsa_block_scores_two_pass_fp16(const uint16_t* pooled, const float* dead, const float* q_idx,
+                                    const int32_t* steps, int64_t nq, int64_t nq_cap, int64_t max_blocks,
+                                    const QsaShapes& s, float* scores, void* scratch, uint64_t scratch_bytes,
+                                    void* stream, int64_t active_blocks = -1);
+
+/// Fast device conversion helpers (FP32 <-> IEEE FP16) used by Verifier compact GDN buffers & snapshots.
+void qsa_convert_f32_to_f16(const float* src, uint16_t* dst, int64_t n, void* stream);
+void qsa_convert_f16_to_f32(const uint16_t* src, float* dst, int64_t n, void* stream);
 
 }  // namespace strata::kernels

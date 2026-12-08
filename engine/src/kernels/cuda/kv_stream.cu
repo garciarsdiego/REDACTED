@@ -1,13 +1,20 @@
 // src/kernels/cuda/kv_stream.cu - see include/strata/kernels/kv_stream.hpp.
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cfloat>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
+#include <vector>
 
 namespace strata::kernels {
 namespace {
@@ -395,6 +402,737 @@ KvStreamCounters kv_stream_counters(const KvStreamMap& m) {
     r.overflow = c[3] != 0;
     r.overflow_count = (uint32_t) c[3];
     return r;
+}
+
+// ================= MFlashKV IMPLEMENTATION =================
+namespace {
+
+constexpr int kMFlashSubBatch = 128;
+constexpr int kMFlashGatherThreads = 128;   // 4 warps/CTA -> 1 warp per token
+
+// Coalesced 128-bit uint4 copy of one token `src_tok` (host identity layout) to `dst_slot` (VRAM gather layout).
+// One warp (32 lanes) copies both K and V across all `kv_heads` in 1 coalesced wave (Q4_0) or 1-2 waves.
+template <int FMT>
+__device__ __forceinline__ void mflash_copy_token_warp(const KvHostPools& host, const KvHostPools& dst,
+                                                       int src_tok, int dst_slot, int kv_heads, int head_dim,
+                                                       int page_size, int lane) {
+    const unsigned up = (unsigned) page_size;
+    const long long sp = (long long) ((unsigned) src_tok / up), sr = (long long) ((unsigned) src_tok % up);
+    const long long dp = (long long) ((unsigned) dst_slot / up), dr = (long long) ((unsigned) dst_slot % up);
+    if constexpr (FMT == kKvQ4) {
+        const int row_u4 = (head_dim / QK4_0) * (int) sizeof(block_q4_0) / 16;   // 144 / 16 = 9
+        if (kv_heads == 2 && row_u4 <= 16) {
+            if (lane < 2 * row_u4) {
+                const int h = lane >= row_u4 ? 1 : 0;
+                const int u = lane >= row_u4 ? (lane - row_u4) : lane;
+                const long long srow = (sp * 2 + h) * page_size + sr;
+                const long long drow = (dp * 2 + h) * page_size + dr;
+                reinterpret_cast<uint4*>(dst.k_q4)[drow * row_u4 + u] =
+                    reinterpret_cast<const uint4*>(host.k_q4)[srow * row_u4 + u];
+                reinterpret_cast<uint4*>(dst.v_q4)[drow * row_u4 + u] =
+                    reinterpret_cast<const uint4*>(host.v_q4)[srow * row_u4 + u];
+            }
+        } else {
+            for (int h = 0; h < kv_heads; ++h) {
+                const long long srow = (sp * kv_heads + h) * page_size + sr;
+                const long long drow = (dp * kv_heads + h) * page_size + dr;
+                const uint4* sk = reinterpret_cast<const uint4*>(host.k_q4) + srow * row_u4;
+                const uint4* sv = reinterpret_cast<const uint4*>(host.v_q4) + srow * row_u4;
+                uint4* dk = reinterpret_cast<uint4*>(dst.k_q4) + drow * row_u4;
+                uint4* dv = reinterpret_cast<uint4*>(dst.v_q4) + drow * row_u4;
+                if (lane < row_u4) {
+                    dk[lane] = sk[lane];
+                    dv[lane] = sv[lane];
+                }
+            }
+        }
+    } else if constexpr (FMT == kKvHybrid) {
+        const int k_u4 = head_dim / 16;                                          // 256 / 16 = 16
+        const int v_u4 = (head_dim / QK4_0) * (int) sizeof(block_q4_0) / 16;     // 9
+        const int sc_u16 = head_dim / KV_Q8_GROUP;                               // 4 (8 B = uint2)
+        for (int h = 0; h < kv_heads; ++h) {
+            const long long srow = (sp * kv_heads + h) * page_size + sr;
+            const long long drow = (dp * kv_heads + h) * page_size + dr;
+            if (lane < k_u4) {
+                reinterpret_cast<uint4*>(dst.k_q)[drow * k_u4 + lane] =
+                    reinterpret_cast<const uint4*>(host.k_q)[srow * k_u4 + lane];
+            }
+            if (lane < v_u4) {
+                reinterpret_cast<uint4*>(dst.v_q4)[drow * v_u4 + lane] =
+                    reinterpret_cast<const uint4*>(host.v_q4)[srow * v_u4 + lane];
+            }
+            if (lane == 0 && sc_u16 == 4) {
+                reinterpret_cast<uint2*>(dst.k_scale)[drow] = reinterpret_cast<const uint2*>(host.k_scale)[srow];
+            } else if (lane < sc_u16 && sc_u16 != 4) {
+                dst.k_scale[drow * sc_u16 + lane] = host.k_scale[srow * sc_u16 + lane];
+            }
+        }
+    } else if constexpr (FMT == kKvInt8) {
+        const int c_u4 = head_dim / 16;                                          // 16
+        const int sc_u16 = head_dim / KV_Q8_GROUP;                               // 4
+        for (int h = 0; h < kv_heads; ++h) {
+            const long long srow = (sp * kv_heads + h) * page_size + sr;
+            const long long drow = (dp * kv_heads + h) * page_size + dr;
+            if (lane < c_u4) {
+                reinterpret_cast<uint4*>(dst.k_q)[drow * c_u4 + lane] =
+                    reinterpret_cast<const uint4*>(host.k_q)[srow * c_u4 + lane];
+                reinterpret_cast<uint4*>(dst.v_q)[drow * c_u4 + lane] =
+                    reinterpret_cast<const uint4*>(host.v_q)[srow * c_u4 + lane];
+            }
+            if (lane == 0 && sc_u16 == 4) {
+                reinterpret_cast<uint2*>(dst.k_scale)[drow] = reinterpret_cast<const uint2*>(host.k_scale)[srow];
+                reinterpret_cast<uint2*>(dst.v_scale)[drow] = reinterpret_cast<const uint2*>(host.v_scale)[srow];
+            } else if (lane < sc_u16 && sc_u16 != 4) {
+                dst.k_scale[drow * sc_u16 + lane] = host.k_scale[srow * sc_u16 + lane];
+                dst.v_scale[drow * sc_u16 + lane] = host.v_scale[srow * sc_u16 + lane];
+            }
+        }
+    } else {   // kKvF16
+        const int f_u4 = (head_dim * 2) / 16;                                    // 32
+        const uint4* __restrict__ hk4 = reinterpret_cast<const uint4*>(host.k_pool);
+        const uint4* __restrict__ hv4 = reinterpret_cast<const uint4*>(host.v_pool);
+        uint4* __restrict__ dk4 = reinterpret_cast<uint4*>(dst.k_pool);
+        uint4* __restrict__ dv4 = reinterpret_cast<uint4*>(dst.v_pool);
+#pragma unroll 1
+        for (int h = 0; h < kv_heads; ++h) {
+            const long long sbase = ((sp * kv_heads + h) * page_size + sr) * f_u4;
+            const long long dbase = ((dp * kv_heads + h) * page_size + dr) * f_u4;
+#pragma unroll 1
+            for (int i = lane; i < f_u4; i += 32) {
+                dk4[dbase + i] = hk4[sbase + i];
+                dv4[dbase + i] = hv4[sbase + i];
+            }
+        }
+    }
+}
+
+template <int FMT>
+__global__ void __launch_bounds__(kMFlashGatherThreads) mflash_gather_step_kernel(
+    KvHostPools host, KvHostPools dst, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
+    int kv_heads, int head_dim, int page_size) {
+    const int width = __ldg(step + kStepWidth);
+    const int warp_id = (int) blockIdx.x * (kMFlashGatherThreads / 32) + (threadIdx.x >> 5);
+    const int n_warps = (int) gridDim.x * (kMFlashGatherThreads / 32);
+    const int lane = threadIdx.x & 31;
+    for (int j = warp_id; j < width; j += n_warps) {
+        const int src_tok = ids[j];
+        mflash_copy_token_warp<FMT>(host, dst, src_tok, j, kv_heads, head_dim, page_size, lane);
+    }
+}
+
+template <int FMT>
+__global__ void __launch_bounds__(kMFlashGatherThreads) mflash_gather_slice_kernel(
+    KvHostPools host, KvHostPools dst, const int32_t* __restrict__ union_toks, int tile_n, int kv_heads,
+    int head_dim, int page_size) {
+    const int warp_id = (int) blockIdx.x * (kMFlashGatherThreads / 32) + (threadIdx.x >> 5);
+    const int n_warps = (int) gridDim.x * (kMFlashGatherThreads / 32);
+    const int lane = threadIdx.x & 31;
+    for (int j = warp_id; j < tile_n; j += n_warps) {
+        const int src_tok = union_toks[j];
+        mflash_copy_token_warp<FMT>(host, dst, src_tok, j, kv_heads, head_dim, page_size, lane);
+    }
+}
+
+__global__ void __launch_bounds__(256) mflash_mark_bitmap_kernel(const int32_t* __restrict__ sel_ids,
+                                                                 const int32_t* __restrict__ steps, int cap,
+                                                                 int max_tok, uint32_t* __restrict__ bitmap) {
+    const int q = (int) blockIdx.x;
+    const int width = steps[(long long) q * kStepCount + kStepWidth];
+    const int32_t* row = sel_ids + (long long) q * cap;
+    for (int j = threadIdx.x; j < width; j += 256) {
+        const int tok = row[j];
+        if (tok >= 0 && tok < max_tok) atomicOr(&bitmap[tok >> 5], 1u << (tok & 31));
+    }
+}
+
+// Single-CTA 512-thread prefix-sum & compaction of bitmap[0..n_words-1] into word_prefix and union_toks.
+__global__ void __launch_bounds__(512) mflash_build_union_kernel(const uint32_t* __restrict__ bitmap, int n_words,
+                                                                 int32_t* __restrict__ word_prefix,
+                                                                 int32_t* __restrict__ union_toks,
+                                                                 int32_t* __restrict__ union_count) {
+    __shared__ int s_warp[16];
+    __shared__ int s_running;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    if (t == 0) s_running = 0;
+    __syncthreads();
+    for (int w0 = 0; w0 < n_words; w0 += 512) {
+        const int wi = w0 + t;
+        uint32_t word = (wi < n_words) ? bitmap[wi] : 0u;
+        const int cnt = __popc(word);
+        int x = cnt;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, x, o);
+            if (lane >= o) x += y;
+        }
+        if (lane == 31) s_warp[warp] = x;
+        __syncthreads();
+        if (warp == 0) {
+            int w = lane < 16 ? s_warp[lane] : 0;
+#pragma unroll
+            for (int o = 1; o < 16; o <<= 1) {
+                const int y = __shfl_up_sync(0xffffffffu, w, o);
+                if (lane >= o) w += y;
+            }
+            if (lane < 16) s_warp[lane] = w;
+        }
+        __syncthreads();
+        const int base = s_running;
+        const int excl = base + (warp > 0 ? s_warp[warp - 1] : 0) + x - cnt;
+        if (wi < n_words) {
+            word_prefix[wi] = excl;
+            int out_p = excl;
+            while (word != 0u) {
+                const int bit = __ffs((int) word) - 1;
+                word &= (word - 1u);
+                union_toks[out_p++] = (wi << 5) + bit;
+            }
+        }
+        __syncthreads();
+        if (t == 0) s_running = base + s_warp[15];
+        __syncthreads();
+    }
+    if (t == 0) *union_count = s_running;
+}
+
+template <int FMT, bool FP8>
+__device__ __forceinline__ void mflash_load_kv_8(const QsaAttnPools& p, long long row, int lane, float k_out[8],
+                                                 float v_out[8]) {
+    if constexpr (FMT == kKvQ4) {
+        const block_q4_0* kb = reinterpret_cast<const block_q4_0*>(p.k_q4 + row * 144ll);
+        const block_q4_0* vb = reinterpret_cast<const block_q4_0*>(p.v_q4 + row * 144ll);
+        const int j = lane < 16 ? lane : (lane - 16);
+        const bool hi = lane >= 16;
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            const float kd = f32_from_f16(kb[b].d);
+            const float vd = f32_from_f16(vb[b].d);
+            const uint8_t kbyte = kb[b].qs[j];
+            const uint8_t vbyte = vb[b].qs[j];
+            const int kq = hi ? ((kbyte >> 4) - 8) : ((kbyte & 0x0F) - 8);
+            const int vq = hi ? ((vbyte >> 4) - 8) : ((vbyte & 0x0F) - 8);
+            k_out[b] = (float) kq * kd;
+            v_out[b] = (float) vq * vd;
+        }
+    } else if constexpr (FMT == kKvHybrid) {
+        const int8_t* kq = p.k_q + row * 256ll;
+        const uint16_t* ks = p.k_scale + row * 4ll;
+        const block_q4_0* vb = reinterpret_cast<const block_q4_0*>(p.v_q4 + row * 144ll);
+        const int j = lane < 16 ? lane : (lane - 16);
+        const bool hi = lane >= 16;
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            const float ksc = __half2float(__ushort_as_half(ks[b >> 1]));
+            k_out[b] = (float) kq[b * 32 + lane] * ksc;
+            const float vd = f32_from_f16(vb[b].d);
+            const uint8_t vbyte = vb[b].qs[j];
+            const int vq = hi ? ((vbyte >> 4) - 8) : ((vbyte & 0x0F) - 8);
+            v_out[b] = (float) vq * vd;
+        }
+    } else if constexpr (FMT == kKvInt8) {
+        const int8_t* kq = p.k_q + row * 256ll;
+        const int8_t* vq = p.v_q + row * 256ll;
+        const uint16_t* ks = p.k_scale + row * 4ll;
+        const uint16_t* vs = p.v_scale + row * 4ll;
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            const float ksc = __half2float(__ushort_as_half(ks[b >> 1]));
+            const float vsc = __half2float(__ushort_as_half(vs[b >> 1]));
+            if constexpr (FP8) {
+#if defined(STRATA_KV_FP8)
+                k_out[b] = kv_fp8_to_f32((uint8_t) kq[b * 32 + lane]) * ksc;
+                v_out[b] = kv_fp8_to_f32((uint8_t) vq[b * 32 + lane]) * vsc;
+#else
+                k_out[b] = (float) kq[b * 32 + lane] * ksc;
+                v_out[b] = (float) vq[b * 32 + lane] * vsc;
+#endif
+            } else {
+                k_out[b] = (float) kq[b * 32 + lane] * ksc;
+                v_out[b] = (float) vq[b * 32 + lane] * vsc;
+            }
+        }
+    } else {   // kKvF16
+        const uint16_t* kp = p.k_pool + row * 256ll;
+        const uint16_t* vp = p.v_pool + row * 256ll;
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            k_out[b] = __half2float(__ushort_as_half(kp[b * 32 + lane]));
+            v_out[b] = __half2float(__ushort_as_half(vp[b * 32 + lane]));
+        }
+    }
+}
+
+// Deduplicated Union-Tiled Online-Softmax Attention (head_dim = 256, GQA-8 SMEM-staged).
+// Grid: (kv_heads * ceil(G / 8), cur_B), Block: 256 threads (8 warps = up to 8 Q heads sharing 1 KV head).
+// Each 8-token step collaboratively loads + dequants K & V once into bank-conflict-free FP32 SMEM (16 KB),
+// cutting KV global/L2 reads and Q4_0 dequants by 8x while preserving exact FP32 online-softmax accumulation.
+template <int FMT, bool FP8>
+__global__ void __launch_bounds__(256, 2) mflash_tiled_attn_kernel(
+    const float* __restrict__ q_all, QsaAttnPools gather, const int32_t* __restrict__ sel_ids,
+    const int32_t* __restrict__ steps, const uint32_t* __restrict__ bitmap, const int32_t* __restrict__ word_prefix,
+    const int32_t* __restrict__ union_toks, int cap, int n_head, int kv_heads, int page_size, int u0, int tile_n,
+    bool first_tile, bool last_tile, float* __restrict__ tile_m, float* __restrict__ tile_l,
+    float* __restrict__ attn_out) {
+    __shared__ float sK[8][256];
+    __shared__ float sV[8][256];
+    __shared__ int s_jlo, s_jhi;
+
+    const int G = n_head / kv_heads;
+    const int g_blocks = (G + 7) >> 3;
+    const int kvh = (int) blockIdx.x / g_blocks;
+    const int g0 = ((int) blockIdx.x % g_blocks) * 8;
+    const int qi = (int) blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int qh = kvh * G + g0 + warp;
+    const bool q_active = (g0 + warp) < G;
+    const int width = steps[(long long) qi * kStepCount + kStepWidth];
+    const int32_t* q_ids = sel_ids + (long long) qi * cap;
+
+    if (tid == 0) {
+        const int tok_lo = union_toks[u0];
+        const int tok_hi = union_toks[u0 + tile_n - 1];
+        // Binary search ascending q_ids[0..width-1] for the contiguous slice [j_lo, j_hi) in [tok_lo, tok_hi].
+        int lo = 0, hi = width;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (q_ids[mid] < tok_lo) lo = mid + 1;
+            else hi = mid;
+        }
+        s_jlo = lo;
+        lo = s_jlo;
+        hi = width;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (q_ids[mid] <= tok_hi) lo = mid + 1;
+            else hi = mid;
+        }
+        s_jhi = lo;
+    }
+    __syncthreads();
+
+    const int j_lo = s_jlo;
+    const int j_hi = s_jhi;
+    const long long qh_slot = (long long) qi * n_head + qh;
+    float* out_row = attn_out + qh_slot * 256ll;
+
+    if (j_lo >= j_hi) {
+        if (q_active) {
+            if (first_tile) {
+#pragma unroll
+                for (int b = 0; b < 8; ++b) out_row[b * 32 + lane] = 0.0f;
+                if (!last_tile && lane == 0) {
+                    tile_m[qh_slot] = -FLT_MAX;
+                    tile_l[qh_slot] = 0.0f;
+                }
+            } else if (last_tile) {
+                const float l_prev = tile_l[qh_slot];
+                const float inv_l = (l_prev > 0.0f) ? (1.0f / l_prev) : 0.0f;
+#pragma unroll
+                for (int b = 0; b < 8; ++b) out_row[b * 32 + lane] *= inv_l;
+            }
+        }
+        return;
+    }
+
+    float q_reg[8];
+    if (q_active) {
+        const float* q_row = q_all + qh_slot * 256ll;
+#pragma unroll
+        for (int b = 0; b < 8; ++b) q_reg[b] = q_row[b * 32 + lane] * 0.0625f;   // 1 / sqrt(256)
+    }
+
+    float m_w = -FLT_MAX;
+    float l_w = 0.0f;
+    float o_w[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const unsigned up = (unsigned) page_size;
+
+    for (int jb = j_lo; jb < j_hi; jb += 8) {
+        const int bn = (j_hi - jb) < 8 ? (j_hi - jb) : 8;
+        if (warp < bn) {
+            const int tok = q_ids[jb + warp];
+            const int w_idx = tok >> 5;
+            const uint32_t mask = (1u << (tok & 31)) - 1u;
+            const unsigned local_slot = (unsigned) ((word_prefix[w_idx] + __popc(bitmap[w_idx] & mask)) - u0);
+            const long long pg = (long long) (local_slot / up);
+            const long long off = (long long) (local_slot % up);
+            const long long row = (pg * kv_heads + kvh) * page_size + off;
+            float kv_k[8], kv_v[8];
+            mflash_load_kv_8<FMT, FP8>(gather, row, lane, kv_k, kv_v);
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                sK[warp][b * 32 + lane] = kv_k[b];
+                sV[warp][b * 32 + lane] = kv_v[b];
+            }
+        }
+        __syncthreads();
+
+        if (q_active) {
+            for (int kk = 0; kk < bn; ++kk) {
+                float dot = 0.0f;
+#pragma unroll
+                for (int b = 0; b < 8; ++b) dot = fmaf(q_reg[b], sK[kk][b * 32 + lane], dot);
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+                const float m_new = fmaxf(m_w, dot);
+                const float alpha = (l_w > 0.0f) ? __expf(m_w - m_new) : 0.0f;
+                const float p = __expf(dot - m_new);
+                l_w = l_w * alpha + p;
+                m_w = m_new;
+#pragma unroll
+                for (int b = 0; b < 8; ++b) o_w[b] = fmaf(p, sV[kk][b * 32 + lane], o_w[b] * alpha);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (q_active) {
+        const float m_prev = first_tile ? -FLT_MAX : tile_m[qh_slot];
+        const float l_prev = first_tile ? 0.0f : tile_l[qh_slot];
+        const float m_tot = fmaxf(m_prev, m_w);
+        const float sc_prev = (!first_tile && l_prev > 0.0f) ? __expf(m_prev - m_tot) : 0.0f;
+        const float sc_cur = (l_w > 0.0f) ? __expf(m_w - m_tot) : 0.0f;
+        const float l_tot = l_prev * sc_prev + l_w * sc_cur;
+        const float inv_l = (last_tile && l_tot > 0.0f) ? (1.0f / l_tot) : 1.0f;
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            const float prev_o = (!first_tile && l_prev > 0.0f) ? out_row[b * 32 + lane] : 0.0f;
+            const float o_tot = prev_o * sc_prev + o_w[b] * sc_cur;
+            out_row[b * 32 + lane] = last_tile ? (l_tot > 0.0f ? o_tot * inv_l : 0.0f) : o_tot;
+        }
+        if (!last_tile && lane == 0) {
+            tile_m[qh_slot] = m_tot;
+            tile_l[qh_slot] = l_tot;
+        }
+    }
+}
+
+struct MFlashDevicePool {
+    void* buf = nullptr;
+    uint64_t buf_bytes = 0;
+    int fmt = -1;
+    int64_t n_head_kv = 0;
+    int64_t head_dim = 0;
+    int64_t page_size = 0;
+    MFlashGatherView view{};
+    int32_t* neg1_table = nullptr;
+    int64_t neg1_pages = 0;
+    uint64_t neg1_bytes = 0;
+};
+
+std::mutex g_mflash_mu;
+MFlashDevicePool g_mflash_dev[64];
+
+int current_dev_idx() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    return dev;
+}
+
+}  // namespace
+
+MFlashGatherView kv_mflash_gather_view(int fmt, const QsaShapes& s) {
+    std::lock_guard<std::mutex> lk(g_mflash_mu);
+    const int dev = current_dev_idx();
+    MFlashDevicePool& d = g_mflash_dev[dev];
+    if (d.buf != nullptr && d.fmt == fmt && d.n_head_kv == s.n_head_kv && d.head_dim == s.head_dim &&
+        d.page_size == s.page_size) {
+        return d.view;
+    }
+    if (d.buf != nullptr) {
+        (void) cudaFree(d.buf);
+        d.buf = nullptr;
+        d.buf_bytes = 0;
+        d.view = MFlashGatherView{};
+    }
+    auto align256 = [](uint64_t x) { return (x + 255ull) & ~255ull; };
+    const uint64_t rows = (uint64_t) kMFlashGatherPages * (uint64_t) s.n_head_kv * (uint64_t) s.page_size;
+    const uint64_t q4_row = kv_q4_bytes_per_head((int) s.head_dim);
+    const uint64_t sc_row = (uint64_t) (s.head_dim / KV_Q8_GROUP) * 2;
+    uint64_t total = 0;
+    uint64_t off_k = 0, off_v = 0, off_ks = 0, off_vs = 0, off_it = 0, off_ii = 0;
+    if (fmt == kKvHybrid) {
+        off_k = total;  total = align256(total + rows * (uint64_t) s.head_dim);
+        off_ks = total; total = align256(total + rows * sc_row);
+        off_v = total;  total = align256(total + rows * q4_row);
+    } else if (fmt == kKvQ4) {
+        off_k = total;  total = align256(total + rows * q4_row);
+        off_v = total;  total = align256(total + rows * q4_row);
+    } else if (fmt == kKvInt8) {
+        off_k = total;  total = align256(total + rows * (uint64_t) s.head_dim);
+        off_v = total;  total = align256(total + rows * (uint64_t) s.head_dim);
+        off_ks = total; total = align256(total + rows * sc_row);
+        off_vs = total; total = align256(total + rows * sc_row);
+    } else {
+        off_k = total;  total = align256(total + rows * (uint64_t) s.head_dim * 2);
+        off_v = total;  total = align256(total + rows * (uint64_t) s.head_dim * 2);
+    }
+    off_it = total; total = align256(total + (uint64_t) kMFlashGatherPages * sizeof(int32_t));
+    off_ii = total; total = align256(total + (uint64_t) kMFlashGatherCap * sizeof(int32_t));
+    if (cudaMalloc(&d.buf, (size_t) total) != cudaSuccess) {
+        std::fprintf(stderr, "kv_mflash_gather_view: cudaMalloc(%llu B) failed\n", (unsigned long long) total);
+        std::exit(1);
+    }
+    (void) cudaMemset(d.buf, 0, (size_t) total);
+    uint8_t* base = static_cast<uint8_t*>(d.buf);
+    MFlashGatherView v{};
+    v.ident_table = reinterpret_cast<int32_t*>(base + off_it);
+    int32_t* ids_w = reinterpret_cast<int32_t*>(base + off_ii);
+    v.ident_ids = ids_w;
+    v.pools.page_table = v.ident_table;
+    v.cap_cells = kMFlashGatherCap;
+    if (fmt == kKvHybrid) {
+        v.as_stage.k_q = reinterpret_cast<int8_t*>(base + off_k);
+        v.as_stage.k_scale = reinterpret_cast<uint16_t*>(base + off_ks);
+        v.as_stage.v_q4 = base + off_v;
+        v.pools.k_q = v.as_stage.k_q;
+        v.pools.k_scale = v.as_stage.k_scale;
+        v.pools.v_q4 = v.as_stage.v_q4;
+    } else if (fmt == kKvQ4) {
+        v.as_stage.k_q4 = base + off_k;
+        v.as_stage.v_q4 = base + off_v;
+        v.pools.k_q4 = v.as_stage.k_q4;
+        v.pools.v_q4 = v.as_stage.v_q4;
+    } else if (fmt == kKvInt8) {
+        v.as_stage.k_q = reinterpret_cast<int8_t*>(base + off_k);
+        v.as_stage.v_q = reinterpret_cast<int8_t*>(base + off_v);
+        v.as_stage.k_scale = reinterpret_cast<uint16_t*>(base + off_ks);
+        v.as_stage.v_scale = reinterpret_cast<uint16_t*>(base + off_vs);
+        v.pools.k_q = v.as_stage.k_q;
+        v.pools.v_q = v.as_stage.v_q;
+        v.pools.k_scale = v.as_stage.k_scale;
+        v.pools.v_scale = v.as_stage.v_scale;
+    } else {
+        v.as_stage.k_pool = reinterpret_cast<uint16_t*>(base + off_k);
+        v.as_stage.v_pool = reinterpret_cast<uint16_t*>(base + off_v);
+        v.pools.k_pool = v.as_stage.k_pool;
+        v.pools.v_pool = v.as_stage.v_pool;
+    }
+    std::vector<int32_t> ht((size_t) kMFlashGatherPages), hi((size_t) kMFlashGatherCap);
+    for (int64_t i = 0; i < kMFlashGatherPages; ++i) ht[(size_t) i] = (int32_t) i;
+    for (int64_t i = 0; i < kMFlashGatherCap; ++i) hi[(size_t) i] = (int32_t) i;
+    (void) cudaMemcpy(v.ident_table, ht.data(), ht.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    (void) cudaMemcpy(ids_w, hi.data(), hi.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    v.vram_bytes = total;
+    d.buf_bytes = total;
+    d.fmt = fmt;
+    d.n_head_kv = s.n_head_kv;
+    d.head_dim = s.head_dim;
+    d.page_size = s.page_size;
+    d.view = v;
+    return d.view;
+}
+
+int32_t* kv_mflash_neg1_table(int64_t n_pages) {
+    std::lock_guard<std::mutex> lk(g_mflash_mu);
+    const int dev = current_dev_idx();
+    MFlashDevicePool& d = g_mflash_dev[dev];
+    if (d.neg1_table != nullptr && d.neg1_pages >= n_pages) return d.neg1_table;
+    if (d.neg1_table != nullptr) {
+        (void) cudaFree(d.neg1_table);
+        d.neg1_table = nullptr;
+        d.neg1_pages = 0;
+        d.neg1_bytes = 0;
+    }
+    const uint64_t bytes = (uint64_t) std::max<int64_t>(n_pages, 1) * sizeof(int32_t);
+    if (cudaMalloc((void**) &d.neg1_table, (size_t) bytes) != cudaSuccess) {
+        std::fprintf(stderr, "kv_mflash_neg1_table: cudaMalloc(%llu B) failed\n", (unsigned long long) bytes);
+        std::exit(1);
+    }
+    (void) cudaMemset(d.neg1_table, 0xFF, (size_t) bytes);   // 0xFFFFFFFF == (int32_t) -1
+    d.neg1_pages = std::max<int64_t>(n_pages, 1);
+    d.neg1_bytes = bytes;
+    return d.neg1_table;
+}
+
+uint64_t kv_mflash_vram_bytes() {
+    std::lock_guard<std::mutex> lk(g_mflash_mu);
+    const int dev = current_dev_idx();
+    return g_mflash_dev[dev].buf_bytes + g_mflash_dev[dev].neg1_bytes;
+}
+
+void kv_mflash_gather_step(const KvHostPools& host, const MFlashGatherView& gather, int fmt,
+                           const int32_t* ids, const int32_t* step, const QsaShapes& s, void* stream) {
+    // Fixed grid (128 CTAs x 4 warps = 512 warps) -> 100% CUDA-Graph capturable, ~4 tokens/warp at 2051 width.
+    const cudaStream_t cs = (cudaStream_t) stream;
+    if (fmt == kKvQ4) {
+        mflash_gather_step_kernel<kKvQ4><<<128, kMFlashGatherThreads, 0, cs>>>(
+            host, gather.as_stage, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+    } else if (fmt == kKvHybrid) {
+        mflash_gather_step_kernel<kKvHybrid><<<128, kMFlashGatherThreads, 0, cs>>>(
+            host, gather.as_stage, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+    } else if (fmt == kKvInt8) {
+        mflash_gather_step_kernel<kKvInt8><<<128, kMFlashGatherThreads, 0, cs>>>(
+            host, gather.as_stage, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+    } else {
+        mflash_gather_step_kernel<kKvF16><<<128, kMFlashGatherThreads, 0, cs>>>(
+            host, gather.as_stage, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+    }
+    check("mflash gather step");
+}
+
+void kv_mflash_dma_to_host(const MFlashGatherView& gather, const KvHostPools& host, int fmt,
+                           int64_t page0, int64_t n_pages, const QsaShapes& s, void* stream) {
+    if (n_pages <= 0) return;
+    const Runs r = runs_of(gather.pools, host, fmt, s);
+    for (int a = 0; a < r.n; ++a) {
+        if (cudaMemcpyAsync((void*) (r.src[a] + page0 * r.len[a]), r.dst[a], (size_t) (n_pages * r.len[a]),
+                            cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
+            check("mflash dma to host");
+    }
+}
+
+void kv_mflash_dma_from_host(const MFlashGatherView& gather, const KvHostPools& host, int fmt,
+                             int64_t n_pages, const QsaShapes& s, void* stream) {
+    if (n_pages <= 0) return;
+    const Runs r = runs_of(gather.pools, host, fmt, s);
+    for (int a = 0; a < r.n; ++a) {
+        if (cudaMemcpyAsync(r.dst[a], r.src[a], (size_t) (n_pages * r.len[a]), cudaMemcpyDefault,
+                            (cudaStream_t) stream) != cudaSuccess)
+            check("mflash dma from host");
+    }
+}
+
+bool MFlashPrefillScratch::ensure(int64_t max_cells, int64_t n_head) {
+    if (d_bitmap != nullptr && cap_cells >= max_cells && cap_heads >= n_head) return true;
+    release();
+    const int64_t words = (std::max<int64_t>(max_cells, 32) + 31) / 32;
+    const int64_t max_u = std::min<int64_t>(std::max<int64_t>(max_cells, kMFlashGatherCap),
+                                            (int64_t) kMFlashSubBatch * kMFlashGatherCap);
+    bool ok = cudaMalloc((void**) &d_bitmap, (size_t) words * sizeof(uint32_t)) == cudaSuccess &&
+              cudaMalloc((void**) &d_word_prefix, (size_t) (words + 1) * sizeof(int32_t)) == cudaSuccess &&
+              cudaMalloc((void**) &d_union_toks, (size_t) max_u * sizeof(int32_t)) == cudaSuccess &&
+              cudaHostAlloc((void**) &h_union_count, sizeof(int32_t), cudaHostAllocMapped | cudaHostAllocPortable) ==
+                  cudaSuccess &&
+              cudaHostGetDevicePointer((void**) &d_union_count, h_union_count, 0) == cudaSuccess &&
+              cudaMalloc((void**) &d_tile_m, (size_t) (kMFlashSubBatch * n_head) * sizeof(float)) == cudaSuccess &&
+              cudaMalloc((void**) &d_tile_l, (size_t) (kMFlashSubBatch * n_head) * sizeof(float)) == cudaSuccess;
+    cudaEvent_t ev = nullptr;
+    if (ok) ok = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess;
+    union_ev = ev;
+    if (!ok) {
+        (void) cudaGetLastError();
+        release();
+        return false;
+    }
+    cap_cells = max_cells;
+    cap_heads = n_head;
+    return true;
+}
+
+void MFlashPrefillScratch::release() {
+    if (union_ev) { (void) cudaEventDestroy(static_cast<cudaEvent_t>(union_ev)); union_ev = nullptr; }
+    if (d_bitmap) { (void) cudaFree(d_bitmap); d_bitmap = nullptr; }
+    if (d_word_prefix) { (void) cudaFree(d_word_prefix); d_word_prefix = nullptr; }
+    if (d_union_toks) { (void) cudaFree(d_union_toks); d_union_toks = nullptr; }
+    if (h_union_count) { (void) cudaFreeHost(h_union_count); h_union_count = nullptr; }
+    d_union_count = nullptr;
+    if (d_tile_m) { (void) cudaFree(d_tile_m); d_tile_m = nullptr; }
+    if (d_tile_l) { (void) cudaFree(d_tile_l); d_tile_l = nullptr; }
+    cap_cells = 0;
+    cap_heads = 0;
+}
+
+bool kv_mflash_prefill_attn(const float* q, const KvHostPools& host, const MFlashGatherView& gather, int fmt,
+                            bool fp8, const int32_t* sel_ids, const int32_t* steps, int64_t cap, int64_t T,
+                            int64_t p0, const QsaShapes& s, MFlashPrefillScratch& scratch, float* attn_out,
+                            void* stream) {
+    if (T <= 0) return true;
+    if (s.head_dim != 256) {
+        std::fprintf(stderr, "kv_mflash_prefill_attn: head_dim must be 256\n");
+        return false;
+    }
+    const cudaStream_t cs = (cudaStream_t) stream;
+    const int64_t n_head = s.n_head;
+    const int64_t qw = n_head * s.head_dim;
+    const int64_t total_cells = p0 + T;
+    if (!scratch.ensure(total_cells, n_head)) {
+        std::fprintf(stderr, "kv_mflash_prefill_attn: failed to allocate union scratch\n");
+        return false;
+    }
+    // Host-side cached boundary tokens (read back only 2 int32s per tile via pinned mapped host count + boundary fetch).
+    for (int64_t q0 = 0; q0 < T; q0 += kMFlashSubBatch) {
+        const int cur_B = (int) std::min<int64_t>(kMFlashSubBatch, T - q0);
+        const int max_tok = (int) (p0 + q0 + cur_B);
+        const int n_words = (max_tok + 31) / 32;
+        (void) cudaMemsetAsync(scratch.d_bitmap, 0, (size_t) n_words * sizeof(uint32_t), cs);
+        mflash_mark_bitmap_kernel<<<(unsigned) cur_B, 256, 0, cs>>>(
+            sel_ids + q0 * cap, steps + q0 * kStepCount, (int) cap, max_tok, scratch.d_bitmap);
+        mflash_build_union_kernel<<<1, 512, 0, cs>>>(
+            scratch.d_bitmap, n_words, scratch.d_word_prefix, scratch.d_union_toks, scratch.d_union_count);
+        const cudaEvent_t ev = static_cast<cudaEvent_t>(scratch.union_ev);
+        (void) cudaEventRecord(ev, cs);
+        (void) cudaEventSynchronize(ev);
+        const int U = *scratch.h_union_count;
+        if (U <= 0) {
+            (void) cudaMemsetAsync(attn_out + q0 * qw, 0, (size_t) (cur_B * qw) * sizeof(float), cs);
+            continue;
+        }
+        const int tile_cap = (int) kMFlashGatherCap;
+        for (int u0 = 0; u0 < U; u0 += tile_cap) {
+            const int tile_n = std::min(tile_cap, U - u0);
+            const unsigned gblocks = (unsigned) std::min<int>(128, (tile_n + 3) / 4);
+            if (fmt == kKvQ4) {
+                mflash_gather_slice_kernel<kKvQ4><<<gblocks, kMFlashGatherThreads, 0, cs>>>(
+                    host, gather.as_stage, scratch.d_union_toks + u0, tile_n, (int) s.n_head_kv, (int) s.head_dim,
+                    (int) s.page_size);
+            } else if (fmt == kKvHybrid) {
+                mflash_gather_slice_kernel<kKvHybrid><<<gblocks, kMFlashGatherThreads, 0, cs>>>(
+                    host, gather.as_stage, scratch.d_union_toks + u0, tile_n, (int) s.n_head_kv, (int) s.head_dim,
+                    (int) s.page_size);
+            } else if (fmt == kKvInt8) {
+                mflash_gather_slice_kernel<kKvInt8><<<gblocks, kMFlashGatherThreads, 0, cs>>>(
+                    host, gather.as_stage, scratch.d_union_toks + u0, tile_n, (int) s.n_head_kv, (int) s.head_dim,
+                    (int) s.page_size);
+            } else {
+                mflash_gather_slice_kernel<kKvF16><<<gblocks, kMFlashGatherThreads, 0, cs>>>(
+                    host, gather.as_stage, scratch.d_union_toks + u0, tile_n, (int) s.n_head_kv, (int) s.head_dim,
+                    (int) s.page_size);
+            }
+            const bool first_tile = (u0 == 0);
+            const bool last_tile = (u0 + tile_n >= U);
+            const int G = (int) (n_head / s.n_head_kv);
+            const int g_blocks = (G + 7) / 8;
+            const dim3 grid((unsigned) (s.n_head_kv * g_blocks), (unsigned) cur_B);
+            const float* q_sub = q + q0 * qw;
+            float* out_sub = attn_out + q0 * qw;
+            const int32_t* sel_sub = sel_ids + q0 * cap;
+            const int32_t* st_sub = steps + q0 * kStepCount;
+            if (fmt == kKvQ4) {
+                mflash_tiled_attn_kernel<kKvQ4, false><<<grid, 256, 0, cs>>>(
+                    q_sub, gather.pools, sel_sub, st_sub, scratch.d_bitmap, scratch.d_word_prefix,
+                    scratch.d_union_toks, (int) cap, (int) n_head, (int) s.n_head_kv, (int) s.page_size, u0, tile_n,
+                    first_tile, last_tile, scratch.d_tile_m, scratch.d_tile_l, out_sub);
+            } else if (fmt == kKvHybrid) {
+                mflash_tiled_attn_kernel<kKvHybrid, false><<<grid, 256, 0, cs>>>(
+                    q_sub, gather.pools, sel_sub, st_sub, scratch.d_bitmap, scratch.d_word_prefix,
+                    scratch.d_union_toks, (int) cap, (int) n_head, (int) s.n_head_kv, (int) s.page_size, u0, tile_n,
+                    first_tile, last_tile, scratch.d_tile_m, scratch.d_tile_l, out_sub);
+            } else if (fmt == kKvInt8) {
+                if (fp8)
+                    mflash_tiled_attn_kernel<kKvInt8, true><<<grid, 256, 0, cs>>>(
+                        q_sub, gather.pools, sel_sub, st_sub, scratch.d_bitmap, scratch.d_word_prefix,
+                        scratch.d_union_toks, (int) cap, (int) n_head, (int) s.n_head_kv, (int) s.page_size, u0, tile_n,
+                        first_tile, last_tile, scratch.d_tile_m, scratch.d_tile_l, out_sub);
+                else
+                    mflash_tiled_attn_kernel<kKvInt8, false><<<grid, 256, 0, cs>>>(
+                        q_sub, gather.pools, sel_sub, st_sub, scratch.d_bitmap, scratch.d_word_prefix,
+                        scratch.d_union_toks, (int) cap, (int) n_head, (int) s.n_head_kv, (int) s.page_size, u0, tile_n,
+                        first_tile, last_tile, scratch.d_tile_m, scratch.d_tile_l, out_sub);
+            } else {
+                mflash_tiled_attn_kernel<kKvF16, false><<<grid, 256, 0, cs>>>(
+                    q_sub, gather.pools, sel_sub, st_sub, scratch.d_bitmap, scratch.d_word_prefix,
+                    scratch.d_union_toks, (int) cap, (int) n_head, (int) s.n_head_kv, (int) s.page_size, u0, tile_n,
+                    first_tile, last_tile, scratch.d_tile_m, scratch.d_tile_l, out_sub);
+            }
+        }
+    }
+    check("mflash prefill attn");
+    return true;
 }
 
 }  // namespace strata::kernels

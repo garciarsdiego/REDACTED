@@ -101,7 +101,7 @@ void gdn_buffers_zero_state(const GdnBuffers& b, const ModelGeometry& g, void* s
 /// missing - which is a wiring mistake here rather than a shape problem, because `check_layer` already
 /// asserted the shapes at load time.
 bool gdn_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, const GdnBuffers& b,
-               const float* mixed, float* out, void* stream, std::string& err);
+               const float* mixed, float* out, void* stream, std::string& err, bool x_q8_1_ready = false);
 
 // ================================ the MoE block ================================
 
@@ -234,7 +234,9 @@ struct QsaState {
     /// KV STREAMING (docs/kv-streaming-design.md, `kv_stream.hpp`). `kv_mode` 0: every page in VRAM, identity
     /// table (n_slots == n_pages, no host copy). 1: streamed - the authoritative K/V in `host`, `n_slots` pages
     /// in VRAM, `map` resolves the selection's blocks on device. 2: a ring (the MTP drafter's window) - `n_slots`
-    /// pages at `block % n_slots`, with the host copy for a resume. The pool pointers above point at the slots.
+    /// pages at `block % n_slots`, with the host copy for a resume. 3: MFlashKV RAM-tiered - authoritative K/V in
+    /// pinned mapped host RAM (`host`), 0 per-layer KV VRAM slots (`n_slots == 0`), using one shared per-device
+    /// temporary VRAM gather buffer (`~1.14 MiB` in Q4_0 across all layers).
     int kv_mode = 0;
     int64_t n_slots = 0;
     /// The elastic K/V (qsa_set_kv_elastic): this state's pools are in a VMM range mapped only as far as the
@@ -251,7 +253,9 @@ struct QsaState {
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
-    float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim)
+    float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim) FP32, or FP16 when idx_pooled_fp16 == true
+    bool idx_pooled_fp16 = false;    ///< true: idx_pooled holds uint16_t IEEE FP16 rows (half the VRAM)
+    uint16_t* idx_pooled_f16() const { return reinterpret_cast<uint16_t*>(idx_pooled); }
     float* idx_pooled_allocation = nullptr;
     size_t idx_pooled_allocation_bytes = 0;
     int32_t* idx_block_pos = nullptr;
@@ -326,6 +330,21 @@ bool qsa_kv_q4();
 /// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell; streams with --kv-resident too.
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();
+/// MFlashKV RAM-tiered KV (`STRATA_KV_RAM_OFFLOAD=1` / `--kv-ram-offload`): full KV slabs stay in pinned mapped
+/// host RAM (`kv_mode == 3`), VRAM holds only one shared temporary gather buffer (`~1.14 MiB` in Q4_0 across all
+/// QSA layers). Overrides `--kv-grow` so 0 ExpertCache slots are evicted as context grows.
+void qsa_set_kv_ram_offload(bool enabled);
+bool qsa_kv_ram_offload();
+/// Total VRAM bytes held by the shared MFlashKV gather buffer + shared -1 page table on the current device.
+uint64_t qsa_kv_ram_gather_bytes();
+/// Store QSA `idx_pooled` in FP16 (`STRATA_IDX_FP16`, default ON: -40 MiB @ 64K / -80 MiB @ 128K on q4_lite).
+void qsa_set_idx_pooled_fp16(bool enabled);
+bool qsa_idx_pooled_fp16();
+/// MFlashKV decode/verify attention helper (CUDA-Graph capturable): for each query `t` in `[0, n_q)`, gathers its
+/// selected cells from `st.host` into the shared VRAM gather buffer and runs `qsa_decode_attn_batch(..., n_q=1)`.
+bool qsa_mflash_attend_batch(const QsaState& st, const ModelGeometry& g, const float* q, const int32_t* ids,
+                             const int32_t* steps, int64_t n_q, int64_t cap, float* attn_scratch,
+                             int64_t scratch_stride_floats, float* out, void* stream);
 /// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvHybrid).
 inline int qsa_kv_format(const QsaState& st) {
     if (st.kv_hybrid) return strata::kernels::kKvHybrid;   // K8V4: its own three runs (kv_stream.cu)
@@ -408,7 +427,7 @@ uint64_t qsa_buffers_init(const ModelGeometry& g, int64_t max_cells, void* base,
 /// indexer projections are BF16 (bf16).
 bool qsa_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos, int32_t pos_base,
                const QsaState& st, const QsaBuffers& b, const float* x, float* out, void* stream,
-               std::string& err, float* dump = nullptr);
+               std::string& err, float* dump = nullptr, bool x_q8_1_ready = false);
 
 // ================================ THE DOORBELL ================================
 
