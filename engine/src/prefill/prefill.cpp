@@ -932,19 +932,44 @@ inline int bf16x2_mode(bool f16_io) {
     return f16_io ? 0 : v;
 }
 inline bool bf16x2(bool f16_io) { return bf16x2_mode(f16_io) != 0; }
-// STRATA_HANDOFF_PIPE=P (opt-in, 2..16; unset/0/1 = the one copy): a layer split hands a chunk's rows on in P row pieces.
-// The stage records an event when its chunk's work is done and one after each piece's copy into the pinned hand-off
-// buffer, waits on the host only for the first (what on_stage_chunk's checkpoint parts and the error check need), and
-// starts the next stage at once: that stage's upload of piece i waits on piece i's event on the GPU, so its uploads
-// overlap the remaining downloads (separate PCIe links; the 3090s here have no P2P) and the thread start is hidden
-// behind them.  The same bytes land in the same rows before the next stage's first kernel: exact.  No device memory;
-// the events and the existing two pinned buffers per stage only.
+// STRATA_HANDOFF_PIPE=P (2..16; default 4 on Windows CUDA WDDM where P2P is unavailable, 0 = disabled for A/B):
+// a layer split hands a chunk's rows on in P row pieces.  The stage records an event when its chunk's work is done
+// and one after each piece's copy into the pinned hand-off buffer, waits on the host only for the first (what
+// on_stage_chunk's checkpoint parts and the error check need), and starts the next stage at once: that stage's
+// upload of piece i waits on piece i's event on the GPU, so its uploads overlap the remaining downloads (separate
+// PCIe links; WDDM/non-P2P cards have no peer access) and the persistent worker wakes in microseconds.  The same
+// bytes land in the same rows before the next stage's first kernel: exact.  No device memory; events and the
+// existing two pinned buffers per stage only.  When direct P2P is available (Linux / TCC) and STRATA_HANDOFF_PIPE
+// is unset, direct async cudaMemcpyPeerAsync takes precedence automatically.
 static constexpr int kHandPiecesMax = 16;
+static bool handoff_pipe_explicit() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_HANDOFF_PIPE");
+        return e != nullptr && e[0] != '\0';
+    }();
+    return v;
+}
 static int handoff_pipe_pieces() {
     static const int v = [] {
         const char* e = std::getenv("STRATA_HANDOFF_PIPE");
-        const int p = e ? std::atoi(e) : 0;
-        return p >= 2 ? std::min(p, kHandPiecesMax) : 0;
+        if (e != nullptr && e[0] != '\0') {
+            const int p = std::atoi(e);
+            return p >= 2 ? std::min(p, kHandPiecesMax) : 0;
+        }
+#if defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        return 4;   // Windows CUDA WDDM multi-GPU default: 4-piece overlapped D2H/H2D + persistent HandWorker
+#else
+        return 0;
+#endif
+    }();
+    return v;
+}
+// Direct cross-GPU P2P stage handoff (decoupled from mmq_tier_sort_requested): automatic whenever
+// cudaDeviceCanAccessPeer holds, unless STRATA_PREFILL_P2P=0 or an explicit STRATA_HANDOFF_PIPE>=2 overrides it.
+static bool prefill_p2p_allowed() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_PREFILL_P2P");
+        return e == nullptr || e[0] == '\0' || std::atoi(e) != 0;
     }();
     return v;
 }
@@ -954,13 +979,13 @@ static void handoff_piece(int64_t T, int P, int i, int64_t& r0, int64_t& nr) {
     r0 = std::min<int64_t>(T, (int64_t) i * per);
     nr = std::min<int64_t>(T, r0 + per) - r0;
 }
-// STRATA_HANDOFF_PIPE: the next stage's chunks run on one thread of the stage's own, started once and pinned once
-// (std::async started a thread per chunk: ~1 ms from the hand-off to the next stage's first call, measured with nsys).
-// The futures are the same (run_impl's result, or what it threw), so the chain's waits do not change.
-// (STRATA_HANDOFF_PIPE_WORKER=0: a thread per chunk again, for an A/B of the two halves.)
-static bool handoff_pipe_worker() {
+// STRATA_HANDOFF_PIPE / P2P: the next stage's chunks run on one persistent thread of the stage's own, started once
+// and pinned once (std::async started a thread per chunk: ~1 ms from the hand-off to the next stage's first call,
+// measured with nsys).  The futures are the same (run_impl's result, or what it threw), so the chain's waits do not
+// change.  (STRATA_HANDOFF_PIPE_WORKER=0: a thread per chunk again, for an A/B of the two halves.)
+static bool handoff_pipe_worker(bool use_p2p = false) {
     static const bool v = [] { const char* e = std::getenv("STRATA_HANDOFF_PIPE_WORKER"); return !e || std::atoi(e) != 0; }();
-    return handoff_pipe_pieces() > 0 && v;
+    return (handoff_pipe_pieces() > 0 || use_p2p) && v;
 }
 struct HandWorker {
     std::mutex mu;
@@ -1871,7 +1896,9 @@ struct Prefill::Impl {
     float* ple_emb_host[2] = {};             // pinned, double-buffered: the next chunk's rows are read while this
     cudaEvent_t ple_copied[2] = {};          // one runs; the event marks that buffer's upload done
     std::vector<uint32_t> ple_rows[2];
-    bool ple_compact[2] = {false, false};    // STRATA_PLE_COMPACT: the pinned buffer holds raw IQ4_NL rows
+    bool ple_compact[2] = {false, false};    // STRATA_PLE_COMPACT: the pinned buffer holds raw compact rows
+    size_t ple_compact_row_bytes[2] = {0, 0};// per-row compact bytes (IQ4_NL today; WAVE3(ram-ple-loop) hooks Q5_0)
+    size_t ple_raw_row_bytes = 0;            // allocated per-row capacity of ple_raw_dev
     uint8_t* ple_raw_dev = nullptr;          // their device copy (cudaMalloc'd, the chunk's 16 rows a token)
     cudaStream_t ple_copy = nullptr;         // STRATA_PLE_COPY_STREAM: the raw rows' upload stream (null: on cs)
     cudaEvent_t ple_raw_free = nullptr;      // cs has dequantized ple_raw_dev: the next chunk's upload may overwrite it
@@ -1897,8 +1924,10 @@ struct Prefill::Impl {
     int hand_pieces = 0;
     cudaEvent_t hand_done[2] = {};
     cudaEvent_t hand_ev[2][kHandPiecesMax] = {};
-    cudaEvent_t p2p_ev = nullptr;         // layer split: async NVLink P2P hand-off completion event
-    std::unique_ptr<HandWorker> hand_worker;   // STRATA_HANDOFF_PIPE: the next stage's chunks' thread (lazily)
+    cudaEvent_t p2p_ev = nullptr;         // layer split: async NVLink/PCIe P2P hand-off completion event
+    int p2p_checked_dev = -1;             // cached successor device probed for P2P (-1 = unchecked)
+    bool p2p_ok = false;                  // cached cudaDeviceCanAccessPeer + cudaDeviceEnablePeerAccess verdict
+    std::unique_ptr<HandWorker> hand_worker;   // STRATA_HANDOFF_PIPE / P2P: persistent next-stage worker (lazily)
     // C-4: the chunk's token ids on the device, for one batched embedding gather
     int32_t* tok_dev = nullptr;
     std::vector<int32_t> tok_host;
@@ -2148,9 +2177,11 @@ void Prefill::release() {
             if (e) cudaEventDestroy(e);
         if (impl_->ple_copied[b]) cudaEventDestroy(impl_->ple_copied[b]);
         if (impl_->ple_emb_host[b] && impl_->ple_pageable[b].empty()) cudaFreeHost(impl_->ple_emb_host[b]);
-        if (b == 0 && impl_->ple_raw_dev) { (void) cudaFree(impl_->ple_raw_dev); impl_->ple_raw_dev = nullptr; }
+        if (b == 0 && impl_->ple_raw_dev) { (void) cudaFree(impl_->ple_raw_dev); impl_->ple_raw_dev = nullptr; impl_->ple_raw_row_bytes = 0; }
     }
     if (impl_->p2p_ev) cudaEventDestroy(impl_->p2p_ev);
+    impl_->p2p_checked_dev = -1;
+    impl_->p2p_ok = false;
     if (impl_->copy) cudaStreamDestroy(impl_->copy);
     if (impl_->fr_xq) cudaFree(impl_->fr_xq);
     if (impl_->fr_rec) cudaFree(impl_->fr_rec);
@@ -2971,10 +3002,18 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         if (!m.ple_copied[b] && cudaEventCreateWithFlags(&m.ple_copied[b], cudaEventDisableTiming) != cudaSuccess)
             ok = false;
         m.ple_rows[b].resize(T * strata::kernels::PLE_N_HEADS);
-        if (ple_compact_on() && m.ple_raw_dev == nullptr &&
-            cudaMalloc((void**) &m.ple_raw_dev, (size_t) T * strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES) != cudaSuccess) {
-            m.ple_raw_dev = nullptr;
-            (void) cudaGetLastError();
+        if (ple_compact_on() && m.ple_raw_dev == nullptr) {
+            // WAVE3(ram-ple-loop): allocate max(IQ4_NL, Q5_0) row bytes so gather_raw_compact can stream both IQ4_NL and Q5_0.
+            const size_t raw_row_b = std::max<size_t>(
+                (size_t) strata::kernels::PLE_ROW_BYTES,
+                (size_t) strata::kernels::ple_format_info(strata::kernels::PleFormat::Q5_0).row_bytes);
+            if (cudaMalloc((void**) &m.ple_raw_dev, (size_t) T * strata::kernels::PLE_N_HEADS * raw_row_b) == cudaSuccess) {
+                m.ple_raw_row_bytes = raw_row_b;
+            } else {
+                m.ple_raw_dev = nullptr;
+                m.ple_raw_row_bytes = 0;
+                (void) cudaGetLastError();
+            }
         }
     }
     // STRATA_PLE_COPY_STREAM: a stream of its own, not the expert copy stream - that one may hold a ring of blobs and
@@ -4098,6 +4137,9 @@ int64_t Prefill::pipeline_chunk(int64_t n, int64_t cap, int stages, double ratio
     }
     return (best < today && 100 * best_cost < 97 * today_cost) ? best : cap;
 }
+int Prefill::handoff_pipe_default_pieces() {
+    return handoff_pipe_pieces();
+}
 int Prefill::stage_count() const {
     int stages = 1;
     for (const Prefill* p = next_; p != nullptr; p = p->next_) ++stages;
@@ -4801,14 +4843,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             pv[0] = pv[1];
             pv[1] = tok;
         }
-        // STRATA_PLE_COMPACT=1: the raw rows (1,440 bytes a token instead of 10,240 floats' bytes) into the same pinned
-        // buffer; ple_land uploads them and dequantizes on the device
+        // STRATA_PLE_COMPACT=1: raw compact rows into the same pinned buffer; ple_land uploads and dequantizes on GPU.
+        // WAVE3(ram-ple-loop): replace gather_raw_iq4nl with gather_raw_compact(..., row_bytes_out) to accelerate Q5_0
+        // (e.g. qwen4-tunadao) alongside IQ4_NL, storing row_bytes_out in m.ple_compact_row_bytes[buf].
         if (ple_compact_on() && m.ple_pageable[buf].empty() && m.ple_raw_dev != nullptr &&
             ss.ple.table->gather_raw_iq4nl(m.ple_rows[buf].data(), (size_t) T, (uint8_t*) m.ple_emb_host[buf])) {
             m.ple_compact[buf] = true;
+            m.ple_compact_row_bytes[buf] = (size_t) strata::kernels::PLE_ROW_BYTES;
             return true;
         }
         m.ple_compact[buf] = false;
+        m.ple_compact_row_bytes[buf] = 0;
         return ss.ple.table->gather_batch(m.ple_rows[buf].data(), (size_t) T, m.ple_emb_host[buf], e);
     };
     std::string ple_next_err;
@@ -5065,7 +5110,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return false;
             }
             // #1996: the pageable fallback (no RAM to pin) goes up through a pinned slot; the pinned buffers as before
-            const size_t raw_bytes = (size_t) T * strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES;
+            const size_t compact_row_b = m.ple_compact_row_bytes[ple_buf] ? m.ple_compact_row_bytes[ple_buf]
+                                                                          : (size_t) strata::kernels::PLE_ROW_BYTES;
+            const size_t raw_bytes = (size_t) T * strata::kernels::PLE_N_HEADS * compact_row_b;
             // STRATA_PLE_COPY_STREAM: the raw rows go up on their own stream once the previous chunk's dequant has read
             // the buffer (ple_raw_free), and the compute stream waits for them (ple_copied) only at the dequant - the
             // DMA overlaps layer 0 instead of idling the compute queue.  ple_copied still marks that buffer's upload
@@ -5085,6 +5132,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return false;
             }
             if (m.ple_compact[ple_buf]) {
+                // WAVE3(ram-ple-loop): dispatch ple_q5_0_dequant when compact_row_b == ple_format_info(PleFormat::Q5_0).row_bytes.
                 strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs);
                 if (ple_side && cudaEventRecord(m.ple_raw_free, m.cs) != cudaSuccess) {
                     err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
@@ -9004,26 +9052,32 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         if (next_ != nullptr) {
             // The current hand-off slot was used two chunks ago.
             float* h = m.hand[hand_buf_];
-            const int hp = m.hand_pieces;
+            const bool explicit_host_pipe = handoff_pipe_explicit() && m.hand_pieces > 0;
             bool p2p_stage = false;
-            if (hp == 0 && detail::mmq_tier_sort_requested() && next_->impl_ != nullptr && next_->impl_->device != m.device &&
-                next_->impl_->R != nullptr && T <= next_->impl_->T) {
-                int can01 = 0, can10 = 0;
-                if (cudaDeviceCanAccessPeer(&can01, m.device, next_->impl_->device) == cudaSuccess &&
-                    cudaDeviceCanAccessPeer(&can10, next_->impl_->device, m.device) == cudaSuccess && can01 && can10) {
-                    int prevd = 0;
-                    cudaGetDevice(&prevd);
-                    cudaSetDevice(m.device);
-                    cudaError_t pe0 = cudaDeviceEnablePeerAccess(next_->impl_->device, 0);
-                    if (pe0 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
-                    cudaSetDevice(next_->impl_->device);
-                    cudaError_t pe1 = cudaDeviceEnablePeerAccess(m.device, 0);
-                    if (pe1 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
-                    cudaSetDevice(prevd);
-                    p2p_stage = (pe0 == cudaSuccess || pe0 == cudaErrorPeerAccessAlreadyEnabled) &&
-                                (pe1 == cudaSuccess || pe1 == cudaErrorPeerAccessAlreadyEnabled);
+            if (!explicit_host_pipe && prefill_p2p_allowed() && next_->impl_ != nullptr &&
+                next_->impl_->device != m.device && next_->impl_->R != nullptr && T <= next_->impl_->T) {
+                if (m.p2p_checked_dev != next_->impl_->device) {
+                    m.p2p_checked_dev = next_->impl_->device;
+                    m.p2p_ok = false;
+                    int can01 = 0, can10 = 0;
+                    if (cudaDeviceCanAccessPeer(&can01, m.device, next_->impl_->device) == cudaSuccess &&
+                        cudaDeviceCanAccessPeer(&can10, next_->impl_->device, m.device) == cudaSuccess && can01 && can10) {
+                        int prevd = 0;
+                        cudaGetDevice(&prevd);
+                        cudaSetDevice(m.device);
+                        cudaError_t pe0 = cudaDeviceEnablePeerAccess(next_->impl_->device, 0);
+                        if (pe0 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+                        cudaSetDevice(next_->impl_->device);
+                        cudaError_t pe1 = cudaDeviceEnablePeerAccess(m.device, 0);
+                        if (pe1 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+                        cudaSetDevice(prevd);
+                        m.p2p_ok = (pe0 == cudaSuccess || pe0 == cudaErrorPeerAccessAlreadyEnabled) &&
+                                   (pe1 == cudaSuccess || pe1 == cudaErrorPeerAccessAlreadyEnabled);
+                    }
                 }
+                p2p_stage = m.p2p_ok;
             }
+            const int hp = p2p_stage ? 0 : m.hand_pieces;
             if (hp > 0) {
                 // STRATA_HANDOFF_PIPE: the pieces' downloads stay queued; the host waits for the chunk's work only (the
                 // state on_stage_chunk saves, the error check), the next stage's uploads wait on the pieces' events
@@ -9053,10 +9107,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(STRATA_HAVE_DFLASH2)
             // Deliver this stage's prompt taps before handing off the chunk.
             // The drafter's landing waits for every stage that supplies taps.
+            // When hp > 0, m.hand_done[hand_buf_] was already synchronized above (after every layer & tap write);
+            // avoid synchronizing m.cs here so queued piece D2Hs continue overlapping with the next stage!
             if (tap_rows > 0 && on_taps) {
-                if (const cudaError_t status = cudaStreamSynchronize(m.cs); status != cudaSuccess) {
-                    err = std::string("prefill: DFlash2 prompt taps: ") + cudaGetErrorString(status);
-                    return false;
+                if (hp == 0) {
+                    if (const cudaError_t status = cudaStreamSynchronize(m.cs); status != cudaSuccess) {
+                        err = std::string("prefill: DFlash2 prompt taps: ") + cudaGetErrorString(status);
+                        return false;
+                    }
                 }
                 if (!on_taps(tap_dev_, tap_rows, p0 + tap_t0, err)) return false;
             }
@@ -9088,7 +9146,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #ifdef STRATA_WITH_LOOP
             next_->loop_cd_in_thinking_ = chunk_think_before;
 #endif
-            if (handoff_pipe_worker()) {
+            if (handoff_pipe_worker(p2p_stage)) {
                 if (!m.hand_worker) m.hand_worker = std::make_unique<HandWorker>();
                 next_run_ = m.hand_worker->submit(std::packaged_task<bool()>([this, tokens, c0, T, p0] {
                     const bool r = next_->run_impl(tokens + c0, T, p0, next_err_);

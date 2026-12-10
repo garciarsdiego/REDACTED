@@ -140,6 +140,7 @@ bool nv8211_batch_wide() {
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <map>
 #include <set>
 #include <mutex>
@@ -153,6 +154,7 @@ bool nv8211_batch_wide() {
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include "strata/platform/aux_cpus.hpp"
 #include "strata/platform/cpu_relax.hpp"
 
 #if defined(STRATA_GPU_METAL)
@@ -723,12 +725,19 @@ const int64_t g_test_stall = [] {
     const char* e = std::getenv("STRATA_TEST_VERIFY_STALL");
     return e != nullptr ? (int64_t) std::atoll(e) : (int64_t) 0;
 }();
-// The overlapped split's hand-off wait on the GPU is bounded: STRATA_SPLIT_WAIT_MS (default 30000, 0 = no bound).
-// The host's own per-layer wait (20 s, #267) normally ends a stalled window first; this bound is the backstop for
-// a host that is gone (a killed process must not leave a kernel spinning on its card).
+// The overlapped split's hand-off wait on the GPU is bounded: STRATA_SPLIT_WAIT_MS (default 1500 ms on Windows
+// WDDM to stay safely under the 2 s TdrDelay, 30000 ms elsewhere; 0 = no bound).  The host's own per-layer wait
+// (20 s, #267) normally ends a stalled window first; this bound is the backstop for a stalled stage or a killed
+// process so no spin kernel triggers a WDDM TDR reset or outlives the process.
 const unsigned long long g_split_wait_ns = [] {
     const char* e = std::getenv("STRATA_SPLIT_WAIT_MS");
-    return (unsigned long long) (e != nullptr ? std::atoll(e) : 30000) * 1000000ull;
+#if defined(_WIN32)
+    constexpr long long kDefaultMs = 1500;
+#else
+    constexpr long long kDefaultMs = 30000;
+#endif
+    const long long ms = (e != nullptr && e[0] != '\0') ? std::atoll(e) : kDefaultMs;
+    return ms > 0 ? (unsigned long long) ms * 1000000ull : 0ull;
 }();
 // test hook: STRATA_TEST_HANDOFF_DROP=N - the writing stage's N-th window (1-based) leaves its hand-off flag down, as
 // if the publish were lost; the reading stage's bounded wait (or the host's) must then end the window cleanly.
@@ -838,7 +847,103 @@ void Verifier::diag(std::FILE* f) const {
 }
 
 
+// Persistent worker thread for STRATA_SPLIT_OVERLAP=1: avoids spawning and joining an OS thread (and
+// CUDA TLS teardown) on every speculative decode window.  Woken via atomic sequence + brief spin + condvar.
+struct Verifier::SplitOverlapWorker {
+    std::atomic<uint64_t> seq_{0};
+    std::atomic<uint64_t> done_{0};
+    std::atomic<bool> stop_{false};
+    Verifier* next = nullptr;
+    int T = 0;
+    const int32_t* tokens = nullptr;
+    int64_t pos0 = 0;
+    bool ok = true;
+    std::string err;
+    int bound_device = -1;
+    std::mutex mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::thread th;
+
+    SplitOverlapWorker() {
+        th = std::thread([this] {
+            strata::platform::name_this_thread("strata-overlap");
+            strata::aux_cpus::pin_current_thread();
+            uint64_t seen = 0;
+            for (;;) {
+                uint64_t cur = seq_.load(std::memory_order_acquire);
+                for (int spin = 0; cur == seen && !stop_.load(std::memory_order_acquire) && spin < 64; ++spin) {
+                    strata_cpu_pause();
+                    cur = seq_.load(std::memory_order_acquire);
+                }
+                if (cur == seen && !stop_.load(std::memory_order_acquire)) {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv_work.wait(lk, [this, seen] {
+                        return seq_.load(std::memory_order_acquire) != seen || stop_.load(std::memory_order_acquire);
+                    });
+                    cur = seq_.load(std::memory_order_acquire);
+                }
+                if (stop_.load(std::memory_order_acquire)) return;
+                seen = cur;
+                if (next != nullptr && next->device_ >= 0 && bound_device != next->device_) {
+                    if (cudaSetDevice(next->device_) == cudaSuccess) bound_device = next->device_;
+                }
+                err.clear();
+                ok = next != nullptr ? next->prelaunch(T, tokens, pos0, err) : false;
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    done_.store(seen, std::memory_order_release);
+                }
+                cv_done.notify_one();
+            }
+        });
+    }
+
+    void dispatch(Verifier* target, int T_, const int32_t* tokens_, int64_t pos0_) {
+        next = target;
+        T = T_;
+        tokens = tokens_;
+        pos0 = pos0_;
+        ok = true;
+        err.clear();
+        const uint64_t next_seq = seq_.load(std::memory_order_relaxed) + 1;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            seq_.store(next_seq, std::memory_order_release);
+        }
+        cv_work.notify_one();
+    }
+
+    bool wait(std::string& e) {
+        const uint64_t target = seq_.load(std::memory_order_relaxed);
+        uint64_t cur = done_.load(std::memory_order_acquire);
+        for (int spin = 0; cur < target && spin < 256; ++spin) {
+            strata_cpu_pause();
+            cur = done_.load(std::memory_order_acquire);
+        }
+        if (cur < target) {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [this, target] { return done_.load(std::memory_order_acquire) >= target; });
+        }
+        if (!ok) e = err;
+        return ok;
+    }
+
+    ~SplitOverlapWorker() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop_.store(true, std::memory_order_release);
+        }
+        cv_work.notify_one();
+        if (th.joinable()) th.join();
+    }
+};
+
+Verifier::Verifier() = default;
+
 Verifier::~Verifier() {
+    split_worker_.reset();   // join persistent overlap worker before tearing down any CUDA state
+    const OnDevice on_dev(device_);
 #if defined(STRATA_GPU_METAL)
     strata::metal_engine::window_destroy(metal_);
     metal_ = nullptr;
@@ -902,6 +1007,13 @@ Verifier::~Verifier() {
     if (tap_dev_) cudaFree(tap_dev_);
 #endif
     if (tap_scratch_) cudaFree(tap_scratch_);
+    if (tap_cs_) { (void) cudaStreamSynchronize(tap_cs_); (void) cudaStreamDestroy(tap_cs_); }
+    if (tap_ev_) (void) cudaEventDestroy(tap_ev_);
+    if (tap_stage_ev_) {
+        const OnDevice on_stage_ev(tap_stage_ev_dev_);
+        (void) cudaEventDestroy(tap_stage_ev_);
+    }
+    if (tap_stage_h_) (void) cudaFreeHost(tap_stage_h_);
     if (h_tap_) cudaFreeHost(h_tap_);
     if (logit_bias_device_) cudaFree(logit_bias_device_);
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
@@ -975,6 +1087,7 @@ bool Verifier::tapping_chain() const {
 }
 
 bool Verifier::gather_taps_host(float* dst, int row0, int rows, std::string& err) {
+    if (rows <= 0) return true;
     const int64_t N = g_->n_embd;
     const int nt_all = tap_total();
     for (Verifier* v = this; v != nullptr; v = v->next_) {
@@ -986,15 +1099,18 @@ bool Verifier::gather_taps_host(float* dst, int row0, int rows, std::string& err
                 err = "verify: the tap gather stream could not be created";
                 return false;
             }
-            int slot0 = strata::core::tap_plan::slot0(tap_req_, tap_block_ ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output,
-                                                      (int) v->lb_, (int) g_->n_layers);
+            const int slot0 = strata::core::tap_plan::slot0(tap_req_, tap_block_ ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output,
+                                                            (int) v->lb_, (int) g_->n_layers);
             const int64_t nv = (int64_t) v->tap_layers_.size();
-            for (int r = 0; r < rows; ++r) {
-                const cudaError_t ce = cudaMemcpyAsync(dst + ((size_t) r * (size_t) nt_all + (size_t) slot0) * (size_t) N,
-                                                       v->tap_dev_ + (size_t) (row0 + r) * (size_t) (nv * N), (size_t) (nv * N) * 4,
-                                                       cudaMemcpyDeviceToHost, v->tap_cs_);
-                if (ce != cudaSuccess) { err = std::string("verify: the tap gather to the host: ") + cudaGetErrorString(ce); return false; }
-            }
+            const float* src = v->tap_dev_ + (size_t) row0 * (size_t) (nv * N);
+            float* dst0 = dst + (size_t) slot0 * (size_t) N;
+            const size_t row_bytes = (size_t) (nv * N) * sizeof(float);
+            const size_t dst_pitch = (size_t) nt_all * (size_t) N * sizeof(float);
+            const bool contiguous = (nv == nt_all && slot0 == 0) || rows == 1;
+            const cudaError_t ce = contiguous
+                ? cudaMemcpyAsync(dst0, src, (size_t) rows * row_bytes, cudaMemcpyDeviceToHost, v->tap_cs_)
+                : cudaMemcpy2DAsync(dst0, dst_pitch, src, row_bytes, row_bytes, (size_t) rows, cudaMemcpyDeviceToHost, v->tap_cs_);
+            if (ce != cudaSuccess) { err = std::string("verify: the tap gather to the host: ") + cudaGetErrorString(ce); return false; }
             if (cudaStreamSynchronize(v->tap_cs_) != cudaSuccess) { err = "verify: the tap gather to the host did not finish"; return false; }
         }
         if (v->le_ >= g_->n_layers) break;
@@ -1003,6 +1119,7 @@ bool Verifier::gather_taps_host(float* dst, int row0, int rows, std::string& err
 }
 
 bool Verifier::gather_taps(float* landing, int landing_device, int row0, int rows, int dst_row0, cudaStream_t wait_stream, std::string& err) {
+    if (rows <= 0) return true;
     const int64_t N = g_->n_embd;
     const int nt_all = tap_total();
     for (Verifier* v = this; v != nullptr; v = v->next_) {
@@ -1015,20 +1132,126 @@ bool Verifier::gather_taps(float* landing, int landing_device, int row0, int row
                 return false;
             }
             // this stage's first tap among all of them: the requested layers below its first layer (core/tap_plan.hpp maps both styles)
-            int slot0 = strata::core::tap_plan::slot0(tap_req_, tap_block_ ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output,
-                                                      (int) v->lb_, (int) g_->n_layers);
+            const int slot0 = strata::core::tap_plan::slot0(tap_req_, tap_block_ ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output,
+                                                            (int) v->lb_, (int) g_->n_layers);
             const int64_t nv = (int64_t) v->tap_layers_.size();
-            for (int r = 0; r < rows; ++r) {
-                const float* src = v->tap_dev_ + (size_t) (row0 + r) * (size_t) (nv * N);
-                float* dst = landing + ((size_t) (dst_row0 + r) * (size_t) nt_all + (size_t) slot0) * (size_t) N;
-                const cudaError_t ce = v->device_ == landing_device
-                    ? cudaMemcpyAsync(dst, src, (size_t) (nv * N) * 4, cudaMemcpyDeviceToDevice, v->tap_cs_)
-                    : cudaMemcpyPeerAsync(dst, landing_device, src, v->device_, (size_t) (nv * N) * 4, v->tap_cs_);
+            const float* src = v->tap_dev_ + (size_t) row0 * (size_t) (nv * N);
+            float* dst = landing + ((size_t) dst_row0 * (size_t) nt_all + (size_t) slot0) * (size_t) N;
+            const size_t row_bytes = (size_t) (nv * N) * sizeof(float);
+            const size_t dst_pitch = (size_t) nt_all * (size_t) N * sizeof(float);
+            const bool contiguous = (nv == nt_all && slot0 == 0) || rows == 1;
+            if (v->device_ == landing_device) {
+                const cudaError_t ce = contiguous
+                    ? cudaMemcpyAsync(dst, src, (size_t) rows * row_bytes, cudaMemcpyDeviceToDevice, v->tap_cs_)
+                    : cudaMemcpy2DAsync(dst, dst_pitch, src, row_bytes, row_bytes, (size_t) rows, cudaMemcpyDeviceToDevice, v->tap_cs_);
                 if (ce != cudaSuccess) { err = std::string("verify: the tap gather copy: ") + cudaGetErrorString(ce); return false; }
+                if (cudaEventRecord(v->tap_ev_, v->tap_cs_) != cudaSuccess) { err = "verify: the tap gather event"; return false; }
+                const OnDevice on_dst(landing_device);
+                if (cudaStreamWaitEvent(wait_stream, v->tap_ev_, 0) != cudaSuccess) { err = "verify: the drafter stream cannot wait on a stage's taps"; return false; }
+            } else {
+                // Cross-device tap gather: probe & enable P2P once per target device; on P2P systems use a single
+                // coalesced peer/2D transfer, and on non-P2P systems (e.g. Windows WDDM) bounce through a single
+                // contiguous pinned host transfer + single 2D H2D on wait_stream instead of N per-row driver copies.
+                if (v->tap_p2p_dev_ != landing_device) {
+                    v->tap_p2p_dev_ = landing_device;
+                    v->tap_p2p_ok_ = false;
+#if !defined(STRATA_GPU_METAL)
+                    int can01 = 0, can10 = 0;
+                    if (cudaDeviceCanAccessPeer(&can01, v->device_, landing_device) == cudaSuccess &&
+                        cudaDeviceCanAccessPeer(&can10, landing_device, v->device_) == cudaSuccess && can01 && can10) {
+                        cudaError_t pe0 = cudaDeviceEnablePeerAccess(landing_device, 0);
+                        if (pe0 == cudaErrorPeerAccessAlreadyEnabled) { (void) cudaGetLastError(); pe0 = cudaSuccess; }
+                        cudaError_t pe1 = cudaSuccess;
+                        {
+                            const OnDevice on_peer(landing_device);
+                            pe1 = cudaDeviceEnablePeerAccess(v->device_, 0);
+                            if (pe1 == cudaErrorPeerAccessAlreadyEnabled) { (void) cudaGetLastError(); pe1 = cudaSuccess; }
+                        }
+                        v->tap_p2p_ok_ = (pe0 == cudaSuccess && pe1 == cudaSuccess);
+                    }
+#endif
+                }
+                if (v->tap_p2p_ok_) {
+                    const cudaError_t ce = contiguous
+                        ? cudaMemcpyPeerAsync(dst, landing_device, src, v->device_, (size_t) rows * row_bytes, v->tap_cs_)
+                        : cudaMemcpy2DAsync(dst, dst_pitch, src, row_bytes, row_bytes, (size_t) rows, cudaMemcpyDefault, v->tap_cs_);
+                    if (ce != cudaSuccess) { err = std::string("verify: the tap gather copy: ") + cudaGetErrorString(ce); return false; }
+                    if (cudaEventRecord(v->tap_ev_, v->tap_cs_) != cudaSuccess) { err = "verify: the tap gather event"; return false; }
+                    const OnDevice on_dst(landing_device);
+                    if (cudaStreamWaitEvent(wait_stream, v->tap_ev_, 0) != cudaSuccess) { err = "verify: the drafter stream cannot wait on a stage's taps"; return false; }
+                } else {
+                    const size_t need_rows = (size_t) std::max<int>(v->max_t_, row0 + rows);
+                    const size_t need_bytes = need_rows * row_bytes;
+                    if (v->tap_stage_h_ == nullptr || v->tap_stage_bytes_ < need_bytes) {
+                        if (v->tap_stage_h_ != nullptr) {
+                            (void) cudaStreamSynchronize(v->tap_cs_);
+                            if (v->tap_stage_ev_ != nullptr) {
+                                const OnDevice on_ev(v->tap_stage_ev_dev_);
+                                (void) cudaEventSynchronize(v->tap_stage_ev_);
+                            }
+                            (void) cudaFreeHost(v->tap_stage_h_);
+                            v->tap_stage_h_ = nullptr;
+                            v->tap_stage_bytes_ = 0;
+                        }
+                        if (cudaHostAlloc((void**) &v->tap_stage_h_, need_bytes, cudaHostAllocPortable) == cudaSuccess) {
+                            v->tap_stage_bytes_ = need_bytes;
+                        } else {
+                            (void) cudaGetLastError();
+                            v->tap_stage_h_ = nullptr;
+                            v->tap_stage_bytes_ = 0;
+                        }
+                    }
+                    if (v->tap_stage_h_ != nullptr) {
+                        if (v->tap_stage_ev_ != nullptr &&
+                            cudaStreamWaitEvent(v->tap_cs_, v->tap_stage_ev_, 0) != cudaSuccess) {
+                            err = "verify: the tap gather staging wait failed";
+                            return false;
+                        }
+                        float* stage_ptr = v->tap_stage_h_ + (size_t) row0 * (size_t) (nv * N);
+                        const cudaError_t d2h = cudaMemcpyAsync(stage_ptr, src, (size_t) rows * row_bytes,
+                                                                cudaMemcpyDeviceToHost, v->tap_cs_);
+                        if (d2h != cudaSuccess) { err = std::string("verify: the tap gather D2H: ") + cudaGetErrorString(d2h); return false; }
+                        if (cudaEventRecord(v->tap_ev_, v->tap_cs_) != cudaSuccess) { err = "verify: the tap gather event"; return false; }
+                        const OnDevice on_dst(landing_device);
+                        if (cudaStreamWaitEvent(wait_stream, v->tap_ev_, 0) != cudaSuccess) {
+                            err = "verify: the drafter stream cannot wait on a stage's taps";
+                            return false;
+                        }
+                        const cudaError_t h2d = contiguous
+                            ? cudaMemcpyAsync(dst, stage_ptr, (size_t) rows * row_bytes, cudaMemcpyHostToDevice, wait_stream)
+                            : cudaMemcpy2DAsync(dst, dst_pitch, stage_ptr, row_bytes, row_bytes, (size_t) rows, cudaMemcpyHostToDevice, wait_stream);
+                        if (h2d != cudaSuccess) { err = std::string("verify: the tap gather H2D: ") + cudaGetErrorString(h2d); return false; }
+                        if (v->tap_stage_ev_ != nullptr && v->tap_stage_ev_dev_ != landing_device) {
+                            const OnDevice on_old(v->tap_stage_ev_dev_);
+                            (void) cudaEventDestroy(v->tap_stage_ev_);
+                            v->tap_stage_ev_ = nullptr;
+                            v->tap_stage_ev_dev_ = -1;
+                        }
+                        if (v->tap_stage_ev_ == nullptr) {
+                            if (cudaEventCreateWithFlags(&v->tap_stage_ev_, cudaEventDisableTiming) != cudaSuccess) {
+                                err = "verify: the tap gather staging event could not be created";
+                                return false;
+                            }
+                            v->tap_stage_ev_dev_ = landing_device;
+                        }
+                        if (cudaEventRecord(v->tap_stage_ev_, wait_stream) != cudaSuccess) {
+                            err = "verify: the tap gather staging event";
+                            return false;
+                        }
+                    } else {
+                        // Host pinned OOM fallback: per-row peer copy as before
+                        for (int r = 0; r < rows; ++r) {
+                            const float* rsrc = v->tap_dev_ + (size_t) (row0 + r) * (size_t) (nv * N);
+                            float* rdst = landing + ((size_t) (dst_row0 + r) * (size_t) nt_all + (size_t) slot0) * (size_t) N;
+                            const cudaError_t ce = cudaMemcpyPeerAsync(rdst, landing_device, rsrc, v->device_, row_bytes, v->tap_cs_);
+                            if (ce != cudaSuccess) { err = std::string("verify: the tap gather copy: ") + cudaGetErrorString(ce); return false; }
+                        }
+                        if (cudaEventRecord(v->tap_ev_, v->tap_cs_) != cudaSuccess) { err = "verify: the tap gather event"; return false; }
+                        const OnDevice on_dst(landing_device);
+                        if (cudaStreamWaitEvent(wait_stream, v->tap_ev_, 0) != cudaSuccess) { err = "verify: the drafter stream cannot wait on a stage's taps"; return false; }
+                    }
+                }
             }
-            if (cudaEventRecord(v->tap_ev_, v->tap_cs_) != cudaSuccess) { err = "verify: the tap gather event"; return false; }
-            const OnDevice on_dst(landing_device);
-            if (cudaStreamWaitEvent(wait_stream, v->tap_ev_, 0) != cudaSuccess) { err = "verify: the drafter stream cannot wait on a stage's taps"; return false; }
         }
         if (v->le_ >= g_->n_layers) break;
     }
@@ -4506,6 +4729,7 @@ bool Verifier::capture(int T, std::string& err) {
         ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
         : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
     if (exec_t != nullptr) return true;
+    if (commit_pending_ && !wait_commit_self(err)) return false;
     {   // said before the capture: a process that exits inside it (#1275: Windows, 313 MiB free) leaves this line as the trace
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
@@ -4678,6 +4902,7 @@ bool Verifier::capture(int T, std::string& err) {
 
 bool Verifier::capture_commit(std::string& err) {
     if (commit_exec_ != nullptr) return true;
+    if (commit_pending_ && !wait_commit_self(err)) return false;
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -5107,6 +5332,16 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     // 0.1.43: the same gate run() applies before it launches (the adaptive tier's copies land first)
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
         !adapt_gate_wait((int32_t) g_->n_layers, err)) return false;
+    // All-resident non-PLE stages have no host doorbells: raise h_flag_ before launch so the graph starts immediately
+    // once wait_handoff completes without waiting for the host thread to enter next_->run().
+    const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;
+    if (ar_on() && !test_stall && !ple_stage()) {
+        *(volatile uint32_t*) h_flag_ = 1;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        strata_store_fence();
+    }
+    // Note: any pending async commit ran on this same stream cs_, so CUDA FIFO strictly orders exec_t behind it
+    // with zero WDDM fence-wait overhead; wait_commit() / wait_commit_self() still guard external boundaries.
     strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
@@ -5322,6 +5557,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
+        // Note: any pending async commit ran on this same stream cs_, so CUDA FIFO strictly orders the next window behind it.
 #if defined(STRATA_VERIFY_HGL)
         // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
         static const bool threaded_launch = [] {
@@ -5397,29 +5633,35 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
         VDBG("launched\n");
     }
-    // The overlapped split: the next stage's window is staged and launched on a helper thread while this thread
-    // serves this stage's layers; its graph waits on the GPU for this stage's hand-off flag.  The guard joins the
-    // helper on every return, and on an early return (an error after the launch) releases the next stage's GPU
-    // waits so no spin kernel outlives the window (#267).
+    // The overlapped split: the next stage's window is staged and launched on this verifier's persistent worker
+    // thread while this thread serves this stage's layers; its graph waits on the GPU for this stage's hand-off
+    // flag.  The guard waits for the worker on every return, and on an early return (an error after the launch)
+    // releases the next stage's GPU waits so no spin kernel outlives the window (#267).
     struct NextLaunch {
         Verifier* next = nullptr;
-        std::thread th;
-        bool ok = true;
+        SplitOverlapWorker* worker = nullptr;
+        bool dispatched = false;
         bool handed = false;
-        std::string err;
         bool join(std::string& e) {
-            if (th.joinable()) th.join();
-            if (!ok) e = err;
-            return ok;
+            if (!dispatched || worker == nullptr) return true;
+            dispatched = false;
+            return worker->wait(e);
         }
         ~NextLaunch() {
-            if (th.joinable()) th.join();
+            if (dispatched && worker != nullptr) {
+                std::string ignored;
+                (void) worker->wait(ignored);
+                dispatched = false;
+            }
             if (next != nullptr && !handed) (void) next->release_gpu_waits(5000);
         }
     } nl;
     if (chain) {
+        if (!split_worker_) split_worker_ = std::make_unique<SplitOverlapWorker>();
         nl.next = next_;
-        nl.th = std::thread([&nl, T, tokens, pos0] { nl.ok = nl.next->prelaunch(T, tokens, pos0, nl.err); });
+        nl.worker = split_worker_.get();
+        nl.dispatched = true;
+        split_worker_->dispatch(next_, T, tokens, pos0);
     }
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
@@ -5590,18 +5832,26 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // (#646 staged the next stage's inputs here; 0.1.39b keeps the layer split's order: each stage stages its own)
     if (chain) {
         // The overlapped split: no host sync between the stages.  The next stage's GPU starts on this stage's flag;
-        // this thread goes straight to serving the next stage's layers, and syncs this stage once the chain is done.
+        // this thread goes straight to serving the next stage's layers, and confirms this stage finished once the
+        // chain is done (typically already idle via non-blocking cudaStreamQuery).
         if (!nl.join(err)) return false;
         nl.handed = true;
         ++windows;
         const bool ok = next_->run(T, tokens, pos0, pool, next_user_, out, err);
         const OnDevice back(device_);
-        const cudaError_t se = cudaStreamSynchronize(cs_);
+#if defined(STRATA_VERIFY_HGL)
+        const cudaError_t launch_result = launch_o ? launch_o->finish() : cudaSuccess;
+#endif
+        cudaError_t se = cudaStreamQuery(cs_);
+        if (se == cudaErrorNotReady) se = cudaStreamSynchronize(cs_);
         if (copy_used_) {
             cudaStreamSynchronize(copy_);
             copy_used_ = false;
         }
         if (!ok) return false;
+#if defined(STRATA_VERIFY_HGL)
+        if (launch_result != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(launch_result); return false; }
+#endif
         if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
         if (handoff_failed(err)) return false;   // a middle stage of three or more: its own hand-in
         if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871, as below
@@ -6029,8 +6279,65 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
     return true;
 }
 
-namespace { bool g_commit_async = false; }
-void Verifier::set_commit_async(bool on) { g_commit_async = on && std::getenv("STRATA_COMMIT_SYNC") == nullptr; }
+namespace {
+bool g_commit_async = false;
+bool g_commit_async_last_stage = false;
+bool g_commit_async_early_stage = false;
+bool commit_sync_forced() {
+    const char* v = std::getenv("STRATA_COMMIT_SYNC");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+// STRATA_COMMIT_ASYNC_SPLIT (multi-GPU runtime override for A/B testing):
+//   unset = follow API (set_commit_async / set_commit_async_last_stage / set_commit_async_split)
+//   0     = force synchronous commits on layer-split stages
+//   last  = async commit on the final stage (next_ == nullptr) only
+//   1/all = async commit on all distinct-GPU stages (next window orders behind commit_done_ on cs_)
+int commit_async_split_env() {
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_COMMIT_ASYNC_SPLIT");
+        if (v == nullptr || v[0] == '\0') return -1;
+        if (v[0] == '0') return 0;
+        if (v[0] == 'l' || v[0] == 'L') return 1;
+        return 2;
+    }();
+    return mode;
+}
+}  // namespace
+void Verifier::set_commit_async(bool on) { g_commit_async = on && !commit_sync_forced(); }
+void Verifier::set_commit_async_last_stage(bool on) { g_commit_async_last_stage = on && !commit_sync_forced(); }
+void Verifier::set_commit_async_split(bool on, bool all_stages) {
+    const bool en = on && !commit_sync_forced();
+    g_commit_async_last_stage = en;
+    g_commit_async_early_stage = en && all_stages;
+}
+bool Verifier::commit_async_active() const {
+    if (commit_sync_forced()) return false;
+    const bool is_split = next_ != nullptr || lb_ > 0;
+    const bool distinct_next = next_ == nullptr || next_->device_ != device_;
+    if (!distinct_next) return false;   // --split-device 0 shares one GPU/SessionState across stages
+    if (stage_commit_async_ == 0) return false;
+    if (stage_commit_async_ > 0) return true;
+    if (!is_split) return g_commit_async;
+    const int env = commit_async_split_env();
+    if (env == 0) return false;
+    if (env == 1) return next_ == nullptr;
+    if (env == 2) return true;
+    return next_ == nullptr ? (g_commit_async || g_commit_async_last_stage)
+                            : g_commit_async_early_stage;
+}
+bool Verifier::wait_commit_self(std::string& err) {
+#if defined(STRATA_GPU_METAL)
+    (void) err;
+    return true;
+#else
+    if (!commit_pending_) return true;
+    const OnDevice on_device(device_);
+    commit_pending_ = false;
+    const cudaError_t se = cudaEventSynchronize(commit_done_);
+    if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
+    return true;
+#endif
+}
 
 bool Verifier::run_tree(int T, const strata::spec::TreePlan& tree, int64_t pos0, PoolMultiFn pool, void* user,
                         int32_t* out, std::string& err) {
@@ -6068,6 +6375,7 @@ bool Verifier::capture_commit_tree(std::string& err) {
     return false;
 #else
     if (commit_tree_exec_ != nullptr) return true;
+    if (commit_pending_ && !wait_commit_self(err)) return false;
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -6195,6 +6503,7 @@ bool Verifier::commit_tree(const int32_t* path, int n_keep, std::string& err) {
         return false;
     }
     if (!capture_commit_tree(err)) return false;
+    if (commit_pending_ && !wait_commit_self(err)) return false;
     const Clock::time_point t0 = Clock::now();
     h_tree_commit_[0] = n_keep;
     h_tree_commit_[1] = (int32_t) last_pos0_;
@@ -6212,7 +6521,7 @@ bool Verifier::commit_tree(const int32_t* path, int n_keep, std::string& err) {
     }
     // If non-linear path compacted tap_dev_, sync before DFlash2's separate stream reads tap_dev_.
     const bool non_linear_taps = (tap_dev_ != nullptr && !tap_layers_.empty() && path[n_keep - 1] != n_keep - 1);
-    if (!g_commit_async || next_ != nullptr || non_linear_taps) {
+    if (!commit_async_active() || non_linear_taps) {
         const cudaError_t se = cudaStreamSynchronize(cs_);
         if (se != cudaSuccess) {
             err = std::string("verify: tree commit: ") + cudaGetErrorString(se);
@@ -6254,6 +6563,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
     if (!capture_commit(err)) return false;
+    if (commit_pending_ && !wait_commit_self(err)) return false;
     const Clock::time_point t0 = Clock::now();
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
@@ -6286,10 +6596,11 @@ bool Verifier::commit(int n_keep, std::string& err) {
         const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
         if (ct.on) { cudaEventRecord(ct.e, cs_); ct.pending = true; }
         if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
-        // set_commit_async: no wait here - the next window runs on the same stream after it, and the drafter (its own
-        // stream) reads only this window's final rows and its own K/V. h_commit_ is next written after the next window's
-        // results are read, i.e. after this graph has run.  Everything else waits on commit_done_ (wait_commit).
-        if (!g_commit_async || next_ != nullptr) {
+        // set_commit_async / set_commit_async_split: no host wait here - the next window on this stage runs on the
+        // same stream cs_ (with an explicit device-side wait on commit_done_), and the drafter (its own stream) reads
+        // only this window's taps / final rows, never anything commit writes.  h_commit_ is next written after the
+        // next window's results are read, i.e. after this graph has run.  Everything else waits via wait_commit().
+        if (!commit_async_active()) {
             const cudaError_t se = cudaStreamSynchronize(cs_);
             if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
         } else {
@@ -6817,6 +7128,7 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     verify_l2_pin(cs_, sh_cs_, side_, side2_, R_, l2_pin_end_, device_);
     if (dc_rows_ < 1) { err = "verify: batch_launch_rows without init_deferred_commit"; return false; }
     if (b_running_) { err = "verify: batch_launch_rows while this stage is busy"; return false; }
+    if (commit_pending_ && !wait_commit_self(err)) return false;
     if (S < 1 || hbase < 0 || hbase + S > dc_rows_) { err = "verify: a pipelined window outside the saved rows"; return false; }
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     staging_deferred_ = true;
@@ -6908,6 +7220,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
         err = "verify: synchronizing before dropping the window graphs failed";
         return false;
     }
+    commit_pending_ = false;
     verify_l2_reset(cs_, sh_cs_, side_, side2_, device_, true);
 #ifdef STRATA_WITH_LOOP
     const bool was_bypass = bypass_loaded_;
@@ -7260,6 +7573,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
 #endif
     using namespace strata::kernels;
     if (batch_commit_pending_ && !commit_slot_prefixes_wait(err)) return false;
+    if (commit_pending_ && !wait_commit_self(err)) return false;
     const OnDevice on_device(device_);
     verify_l2_pin(cs_, sh_cs_, side_, side2_, R_, l2_pin_end_, device_);
     split_logits_materialized_ = false;
@@ -7397,6 +7711,7 @@ bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
     return true;
 #endif
     if (batch_commit_pending_ && !commit_slot_prefixes_wait(err)) return false;
+    if (commit_pending_ && !wait_commit_self(err)) return false;
     const OnDevice on_device(device_);
     verify_l2_pin(cs_, sh_cs_, side_, side2_, R_, l2_pin_end_, device_);
     if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
@@ -7619,6 +7934,7 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     verify_l2_pin(cs_, sh_cs_, side_, side2_, R_, l2_pin_end_, device_);
     split_logits_materialized_ = false;
     if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; }
+    if (commit_pending_ && !wait_commit_self(err)) return false;
     int rows[strata::kernels::kVerifyMaxT] = {};
     for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = base + t;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
@@ -7934,6 +8250,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     const OnDevice on_device(device_);
     verify_l2_pin(cs_, sh_cs_, side_, side2_, R_, l2_pin_end_, device_);
     if (fl_active_) { err = "verify: a window is already in flight on this verifier"; return false; }
+    if (commit_pending_ && !wait_commit_self(err)) return false;
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     if (T < 1 || T > max_t_ || T > strata::kernels::kVerifyMaxT) { err = "verify: window size out of range"; return false; }
     SessionState& ss = *ss_;
