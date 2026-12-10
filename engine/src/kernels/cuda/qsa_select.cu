@@ -2159,9 +2159,10 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slots_kernel(Sc
                                                        out + (size_t) z * max_blocks, early_exit, QsaScoreRows{});
 }
 
-// QSAROWS (docs/QSAROWS.md, STRATA_QSA_ROWS=1): block_scores_multi_kernel's work for NQ <= 4 queries with less issue
-// pressure per (block, query). Stage the queries once into shared memory (s_q[NQ][IDX_HEADS][32], <= 8 KB, zero bank
-// conflicts on lane-indexed float4 LDS.128) so even NQ=4 compiles with 0 register spills on sm_86 and sm_120.
+// QSAROWS (docs/QSAROWS.md, STRATA_QSA_ROWS=1 or Blackwell sm_120+ default): register-resident verify-window
+// block scorer for NQ in 1..8 queries. Each lane holds its slice of all NQ queries (4 heads x float4) directly in
+// registers (zero SMEM query reads inside the block loop) and uses a 6-shuffle reduce-scatter + 3-shuffle gather
+// (9 shuffles/query/block vs 20 in block_scores_multi_kernel), bit-exact with block_scores_kernel and 0 spills.
 template <int NQ, typename KeyT = float>
 __device__ __forceinline__ void block_scores_rows_body(const KeyT* __restrict__ pooled,
                                                        const float* __restrict__ dead,
@@ -2169,25 +2170,27 @@ __device__ __forceinline__ void block_scores_rows_body(const KeyT* __restrict__ 
                                                        const int32_t* __restrict__ steps, int nq,
                                                        int64_t max_blocks, float* __restrict__ out) {
     __shared__ int64_t s_nkv[NQ], s_nbid[NQ];
-    __shared__ __align__(16) float4 s_q[NQ][IDX_HEADS][32];
     if (threadIdx.x < nq) {
         s_nkv[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNKv];
         s_nbid[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNBid];
     }
     __syncthreads();
     int64_t top = 0;
-    for (int q = 0; q < nq; ++q) top = s_nbid[q] > top ? s_nbid[q] : top;
-    if ((int64_t) blockIdx.x * SCORE_WARPS > top) return;   // the multi kernel's early exit (CTA-uniform)
-    const int nq_vecs = nq * IDX_HEADS * 32;
-    for (int i = threadIdx.x; i < nq_vecs; i += SCORE_WARPS * 32) {
-        const int qi = i >> 7;
-        const int h = (i >> 5) & 3;
-        const int ln = i & 31;
-        s_q[qi][h][ln] = reinterpret_cast<const float4*>(q_idx + (size_t) qi * IDX_HEADS * IDX_DIM + h * IDX_DIM)[ln];
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) {
+        if (q < nq) top = s_nbid[q] > top ? s_nbid[q] : top;
     }
-    __syncthreads();
+    if ((int64_t) blockIdx.x * SCORE_WARPS > top) return;   // the multi kernel's early exit (CTA-uniform)
     const int lane = threadIdx.x & 31;
-    const float4 kd = load_key4(dead, lane);
+    float4 qr[NQ][IDX_HEADS];
+#pragma unroll
+    for (int qi = 0; qi < NQ; ++qi) {
+        if (qi < nq) {
+            const float4* qptr = reinterpret_cast<const float4*>(q_idx + (size_t) qi * IDX_HEADS * IDX_DIM);
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) qr[qi][h] = __ldg(qptr + h * (IDX_DIM / 4) + lane);
+        }
+    }
     const bool hi16 = (lane & 16) != 0, hi8 = (lane & 8) != 0;
     const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
     for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
@@ -2197,11 +2200,11 @@ __device__ __forceinline__ void block_scores_rows_body(const KeyT* __restrict__ 
             if (qi >= nq) break;
             const int64_t n_bid = s_nbid[qi];
             if (b > n_bid) continue;
-            const float4 k4 = (b == n_bid) ? kd : kp;
+            const float4 k4 = (b == n_bid) ? load_key4(dead, lane) : kp;
             float d[IDX_HEADS];
 #pragma unroll
             for (int h = 0; h < IDX_HEADS; ++h) {
-                const float4 q4 = s_q[qi][h][lane];
+                const float4 q4 = qr[qi][h];
                 d[h] = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
             }
             // reduce-scatter: after xor 16 the lane keeps heads {0,1} (bit 4 clear) or {2,3}; after xor 8 one head
@@ -2231,20 +2234,19 @@ __device__ __forceinline__ void block_scores_rows_body(const KeyT* __restrict__ 
 }
 
 template <int NQ, typename KeyT = float>
-__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rows_kernel(const KeyT* __restrict__ pooled,
-                                                                             const float* __restrict__ dead,
-                                                                             const float* __restrict__ q_idx,
-                                                                             const int32_t* __restrict__ steps, int nq,
-                                                                             int64_t max_blocks, float* __restrict__ out) {
+__global__ void __launch_bounds__(SCORE_WARPS * 32, (NQ <= 6) ? 2 : 1)
+block_scores_rows_kernel(const KeyT* __restrict__ pooled, const float* __restrict__ dead,
+                         const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int nq,
+                         int64_t max_blocks, float* __restrict__ out) {
     block_scores_rows_body<NQ, KeyT>(pooled, dead, q_idx, steps, nq, max_blocks, out);
 }
 
 // Slot-grouped block scores: blockIdx.y selects one slot group g, reading that slot's pooled/dead
 // keys once across all ntok[g] contiguous draft rows with the exact QSAROWS reduce-scatter arithmetic (bitwise).
 template <int MAX_NQ, typename KeyT = float, typename GroupsT = QsaScoreGroups>
-__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slot_groups_rows_kernel(
-    GroupsT groups, const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int64_t max_blocks,
-    float* __restrict__ out) {
+__global__ void __launch_bounds__(SCORE_WARPS * 32, (MAX_NQ <= 6) ? 2 : 1)
+block_scores_slot_groups_rows_kernel(GroupsT groups, const float* __restrict__ q_idx,
+                                     const int32_t* __restrict__ steps, int64_t max_blocks, float* __restrict__ out) {
     const unsigned g = blockIdx.y;
     const KeyT* pooled = nullptr;
     const float* dead = nullptr;
@@ -3168,22 +3170,41 @@ bool block_scores_slot_groups_impl(const GroupsT& groups, const float* q_idx, co
         if (groups.ntok[g] < 1 || groups.ntok[g] > MQ || !groups.pooled[g] || !groups.dead[g]) return false;
         if (groups.ntok[g] > max_ntok) max_ntok = groups.ntok[g];
     }
-    static const bool rows_env = [] {
-        const char* v = std::getenv("STRATA_QSA_ROWS");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    const bool use_rows = [] {
+        static const int env = [] {
+            const char* v = std::getenv("STRATA_QSA_ROWS");
+            return v ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+        }();
+        if (env >= 0) return env != 0;
+#if !defined(__HIPCC__)
+        static int ok[64] = {};
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+        if (ok[dev] == 0) {
+            int major = 0;
+            const bool got = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess;
+            cudaGetLastError();
+            ok[dev] = (got && strata::cc_major_of(major) >= 12) ? 1 : 2;
+        }
+        return ok[dev] == 1;
+#else
+        return false;
+#endif
     }();
     const unsigned bx = (unsigned) std::min<int64_t>(256, std::max<int64_t>(1, (max_blocks + SCORE_WARPS - 1) / SCORE_WARPS));
     const dim3 grid(bx, (unsigned) groups.ng);
     const cudaStream_t st = (cudaStream_t) stream;
-    if (rows_env && max_ntok <= 4) {
-        if (max_ntok == 1)
-            block_scores_slot_groups_rows_kernel<1, KeyT, GroupsT><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores);
-        else if (max_ntok == 2)
-            block_scores_slot_groups_rows_kernel<2, KeyT, GroupsT><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores);
-        else if (max_ntok == 3)
-            block_scores_slot_groups_rows_kernel<3, KeyT, GroupsT><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores);
-        else
-            block_scores_slot_groups_rows_kernel<4, KeyT, GroupsT><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores);
+    if (use_rows && max_ntok <= 8) {
+        switch (max_ntok) {
+            case 1: block_scores_slot_groups_rows_kernel<1, KeyT, GroupsT><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores); break;
+            case 2: block_scores_slot_groups_rows_kernel<2, KeyT, GroupsT><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores); break;
+            case 3: block_scores_slot_groups_rows_kernel<3, KeyT, GroupsT><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores); break;
+            case 4: block_scores_slot_groups_rows_kernel<4, KeyT, GroupsT><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores); break;
+            case 5: block_scores_slot_groups_rows_kernel<5, KeyT, GroupsT><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores); break;
+            case 6: block_scores_slot_groups_rows_kernel<6, KeyT, GroupsT><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores); break;
+            case 7: block_scores_slot_groups_rows_kernel<7, KeyT, GroupsT><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores); break;
+            default: block_scores_slot_groups_rows_kernel<8, KeyT, GroupsT><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores); break;
+        }
     } else {
         block_scores_slot_groups_multi_kernel<KeyT, GroupsT><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks,
                                                                                                 scores, scores_early_exit());
@@ -3342,17 +3363,45 @@ bool scores_halve_on() {
     return ok[dev] == 1;
 }
 
+bool scores_rows_on() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_QSA_ROWS");
+        return v ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    }();
+    if (env >= 0) return env != 0;
+#if !defined(__HIPCC__)
+    static int ok[64] = {};   // 0 unknown, 1 yes, 2 no
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (ok[dev] == 0) {
+        int major = 0;
+        const bool got = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess;
+        cudaGetLastError();
+        ok[dev] = (got && strata::cc_major_of(major) >= 12) ? 1 : 2;
+    }
+    return ok[dev] == 1;
+#else
+    return false;
+#endif
+}
+
 template <typename KeyT>
 bool block_scores_rows_single_impl(const KeyT* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                                    int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores, void* stream) {
     if (nq <= 0) return true;
-    if (nq > 4 || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) return false;
+    if (nq > 8 || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) return false;
     cudaStream_t st = (cudaStream_t) stream;
     const int n = (int) nq;
-    if (n == 1) block_scores_rows_kernel<1, KeyT><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
-    else if (n == 2) block_scores_rows_kernel<2, KeyT><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
-    else if (n == 3) block_scores_rows_kernel<3, KeyT><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
-    else block_scores_rows_kernel<4, KeyT><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
+    switch (n) {
+        case 1: block_scores_rows_kernel<1, KeyT><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores); break;
+        case 2: block_scores_rows_kernel<2, KeyT><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores); break;
+        case 3: block_scores_rows_kernel<3, KeyT><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores); break;
+        case 4: block_scores_rows_kernel<4, KeyT><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores); break;
+        case 5: block_scores_rows_kernel<5, KeyT><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores); break;
+        case 6: block_scores_rows_kernel<6, KeyT><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores); break;
+        case 7: block_scores_rows_kernel<7, KeyT><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores); break;
+        default: block_scores_rows_kernel<8, KeyT><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores); break;
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores rows: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;
@@ -3368,9 +3417,8 @@ void block_scores_impl(const KeyT* pooled, const float* dead, const float* q_idx
     }
     // a block past a query's n_bid returns at once: the grid need only reach the batch's largest n_bid (C-1)
     if (scores_multi_on() && nq <= MQ && active_blocks <= 0) {   // no active count: decode (captured or not) and prefill's pooled16
-        // QSAROWS: STRATA_QSA_ROWS=1 (exactly) takes block_scores_rows_kernel for calls of up to 4 queries - the same bits
-        static const bool rows_env = [] { const char* v = std::getenv("STRATA_QSA_ROWS"); return v != nullptr && v[0] == '1' && v[1] == '\0'; }();
-        if (rows_env && block_scores_rows_single_impl<KeyT>(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream)) return;
+        // QSAROWS: register-resident 1..8 query scorer (default ON on Blackwell sm_120+; STRATA_QSA_ROWS=0 disables, =1 enables anywhere)
+        if (scores_rows_on() && block_scores_rows_single_impl<KeyT>(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream)) return;
         if (scores_halve_on()) {   // Turing: block_scores_halve_kernel, the same bits
             const cudaStream_t st = (cudaStream_t) stream;
             if (nq <= 1) block_scores_halve_kernel<4, KeyT><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, (int) nq, max_blocks, scores);

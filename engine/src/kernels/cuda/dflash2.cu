@@ -2036,6 +2036,57 @@ __global__ void tap_rows_kernel(const float* __restrict__ R, float* __restrict__
     out[(size_t) r * out_stride + i] = s / (float) hc;
 }
 
+// In-graph speculative verify truncation via MoE routing masking:
+// Computes likely surviving draft length L in [1, T] on-device from cumulative draft confidences
+// (anchor row 0 always survives; for draft i = 0..T-2 corresponding to verify row i+1, keep while
+// prod(draft_probs[0..i]) >= tau). Overwrites tail rows r in [L, T) expert IDs with row (L-1)'s
+// expert IDs before MoE dedup so doomed tail rows load 0 extra experts while keeping static CUDA
+// Graph shapes (T, K) intact. Disabled (no-op) when tau <= 0.0f.
+__global__ void __launch_bounds__(32) dflash2_verify_trunc_mask_kernel(
+    const float* draft_probs_, int32_t* expert_ids_, int T, int K, float tau, int32_t* out_len_) {
+    const float* DF2_PDL_RESTRICT draft_probs = draft_probs_;
+    int32_t* DF2_PDL_RESTRICT expert_ids = expert_ids_;
+    int32_t* DF2_PDL_RESTRICT out_len = out_len_;
+    pdl_wait();
+
+    if (tau <= 0.0f || T <= 1 || K <= 0) {
+        if (out_len && threadIdx.x == 0 && T > 0) *out_len = T;
+        pdl_trigger();
+        return;
+    }
+
+    const int lane = (int) threadIdx.x;
+    int L = 1;
+    if (lane == 0) {
+        float cum = 1.0f;
+        for (int i = 0; i < T - 1; ++i) {
+            cum *= draft_probs[i];
+            if (cum >= tau) {
+                L = i + 2;
+            } else {
+                break;
+            }
+        }
+        if (out_len) *out_len = L;
+    }
+    L = __shfl_sync(0xffffffffu, L, 0);
+
+    if (L < T) {
+        const int32_t* src_row = expert_ids + (size_t) (L - 1) * K;
+        const int32_t src_k = (lane < K) ? src_row[lane] : 0;
+        const int tail_elems = (T - L) * K;
+        int32_t* dst = expert_ids + (size_t) L * K;
+        for (int base = 0; base < tail_elems; base += 32) {
+            const int idx = base + lane;
+            const int k = (idx < tail_elems) ? (idx % K) : 0;
+            const int32_t eid = (K <= 32) ? __shfl_sync(0xffffffffu, src_k, k)
+                                          : ((idx < tail_elems) ? src_row[k] : 0);
+            if (idx < tail_elems) dst[idx] = eid;
+        }
+    }
+    pdl_trigger();
+}
+
 __global__ void tap_gr_kernel(const float* __restrict__ R, int64_t R_stride, const float* __restrict__ bo, int64_t bo_stride,
                               const float* __restrict__ inject, int64_t inj_stride, float* __restrict__ out, int64_t out_stride, int64_t n, int hc) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -2516,6 +2567,14 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream) {
     tap_rows_kernel<<<dim3((unsigned) ((n_embd + 255) / 256), rows), 256, 0, (cudaStream_t) stream>>>(R, out, out_stride, n_embd, hc);
     check("tap_rows");
+}
+
+void dflash2_verify_trunc_mask(const float* draft_probs, int32_t* expert_ids, int T, int K, float tau, void* stream,
+                               int32_t* out_len) {
+    if (tau <= 0.0f || T <= 1 || K <= 0 || !draft_probs || !expert_ids) return;
+    launch_pdl(dflash2_verify_trunc_mask_kernel, dim3(1), dim3(32), 0, (cudaStream_t) stream, draft_probs, expert_ids,
+               T, K, tau, out_len);
+    check("dflash2_verify_trunc_mask");
 }
 
 }  // namespace strata::kernels
