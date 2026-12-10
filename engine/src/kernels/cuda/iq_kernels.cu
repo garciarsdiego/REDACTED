@@ -3467,7 +3467,11 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* _
 // (written to memory before), the product is rounded on its own as in swiglu_q8_1_entries_kernel, and q8_1_store is the
 // same.  It saves the gate/up round trip through memory and one launch per layer.
 template<int TG, bool STAGE_GRID>
-__global__ void __launch_bounds__(512) native_gu_swiglu_kernel(const unsigned long long* __restrict__ grp_ptr,
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+__global__ void __launch_bounds__(512, (TG == 8 || TG == 14 || TG == 20 || TG == 42) ? 2 : 1) native_gu_swiglu_kernel(const unsigned long long* __restrict__ grp_ptr,
+#else
+__global__ void __launch_bounds__(512, (TG == 8 || TG == 14 || TG == 20 || TG == 42 || TG == 144 || TG == 145) ? 2 : 1) native_gu_swiglu_kernel(const unsigned long long* __restrict__ grp_ptr,
+#endif
                                                                const int32_t* __restrict__ grp_start,
                                                                const int32_t* __restrict__ n_groups,
                                                                const int32_t* __restrict__ ent_tok,
@@ -3492,42 +3496,44 @@ __global__ void __launch_bounds__(512) native_gu_swiglu_kernel(const unsigned lo
         const float su = (TG == 40 && L.tail_off) ? ld_tail_f32(blob, L.tail_off, 1) : 1.0f;
         for (int e = e0; e < e1; e += GRP_NC) {
             const int n = min(GRP_NC, e1 - e);
-            float gv[GRP_NC], uv[GRP_NC];
+            // Only sub-lane t < n consumes entry t's sums: hold two scalars (my_g, my_u) instead of
+            // gv[GRP_NC] / uv[GRP_NC] (8 live regs) across the 4-way branch.
+            float my_g = 0.0f, my_u = 0.0f;
             if (n == 1) {
                 const int off1[1] = { ent_tok[e] * 80 };
                 float a1[1], b1[1];
                 row_dot2_80_sub16<TG, 1, true, STAGE_GRID>(blob + g_off, blob + u_off, xq, off1, 1, t, a1, b1, s_grid);
-                gv[0] = a1[0]; uv[0] = b1[0];
+                if (t == 0) { my_g = a1[0]; my_u = b1[0]; }
             } else if (n == 2) {
                 const int off2[2] = { ent_tok[e] * 80, ent_tok[e + 1] * 80 };
                 float a2[2], b2[2];
                 row_dot2_80_sub16<TG, 2, true, STAGE_GRID>(blob + g_off, blob + u_off, xq, off2, 2, t, a2, b2, s_grid);
-#pragma unroll
-                for (int c = 0; c < 2; ++c) { gv[c] = a2[c]; uv[c] = b2[c]; }
+                if (t == 0) { my_g = a2[0]; my_u = b2[0]; }
+                else if (t == 1) { my_g = a2[1]; my_u = b2[1]; }
             } else if (n == 3) {
                 const int off3[3] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80 };
                 float a3[3], b3[3];
                 row_dot2_80_sub16<TG, 3, true, STAGE_GRID>(blob + g_off, blob + u_off, xq, off3, 3, t, a3, b3, s_grid);
-#pragma unroll
-                for (int c = 0; c < 3; ++c) { gv[c] = a3[c]; uv[c] = b3[c]; }
+                if (t == 0) { my_g = a3[0]; my_u = b3[0]; }
+                else if (t == 1) { my_g = a3[1]; my_u = b3[1]; }
+                else if (t == 2) { my_g = a3[2]; my_u = b3[2]; }
             } else {
                 const int off4[4] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80, ent_tok[e + 3] * 80 };
                 float a4[4], b4[4];
                 row_dot2_80_sub16<TG, 4, true, STAGE_GRID>(blob + g_off, blob + u_off, xq, off4, 4, t, a4, b4, s_grid);
-#pragma unroll
-                for (int c = 0; c < 4; ++c) { gv[c] = a4[c]; uv[c] = b4[c]; }
+                if (t == 0) { my_g = a4[0]; my_u = b4[0]; }
+                else if (t == 1) { my_g = a4[1]; my_u = b4[1]; }
+                else if (t == 2) { my_g = a4[2]; my_u = b4[2]; }
+                else if (t == 3) { my_g = a4[3]; my_u = b4[3]; }
             }
-            // sub-lane c holds entry c's sums (as the separate kernel's store): h of column r, entry c
-#pragma unroll
-            for (int c = 0; c < GRP_NC; ++c) {
-                if (c < n && t == c) {
-                    const float gg = gv[c] * sg, uu = uv[c] * su;
+            // sub-lane t holds entry t's sums (as the separate kernel's store): h of column r, entry t
+            if (t < n) {
+                const float gg = my_g * sg, uu = my_u * su;
 #if defined(__HIPCC__)
-                    sh[c][sw] = (gg / (1.0f + __expf(-gg))) * uu;
+                sh[t][sw] = (gg / (1.0f + __expf(-gg))) * uu;
 #else
-                    sh[c][sw] = __fmul_rn(gg / (1.0f + __expf(-gg)), uu);
+                sh[t][sw] = __fmul_rn(gg / (1.0f + __expf(-gg)), uu);
 #endif
-                }
             }
             __syncthreads();
             if (warp < n) q8_1_store(sh[warp][lane], hq, (long long) (e + warp) * L.n_ff + (long long) blockIdx.x * 32 + lane);

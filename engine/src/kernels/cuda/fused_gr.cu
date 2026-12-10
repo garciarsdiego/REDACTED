@@ -598,7 +598,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_wide_kernel(GrMulti m) {
 // gr_up_multi_kernel's: the same bits.  STRATA_GR_UP75=0 keeps gr_up_multi_kernel.
 template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-__global__ void __launch_bounds__(THREADS, 2) gr_up75_kernel(GrMulti m) {
+__global__ void __launch_bounds__(THREADS, (EXACT_T && (MAX_T == 1 || (MAX_T >= 4 && MAX_T <= 6))) ? 4 : 3) gr_up75_kernel(GrMulti m) {
 #else
 __global__ void __launch_bounds__(THREADS, 4) gr_up75_kernel(GrMulti m) {
 #endif
@@ -657,24 +657,34 @@ __global__ void __launch_bounds__(THREADS, 4) gr_up75_kernel(GrMulti m) {
     if (lane < T) {
         const FusedGrArgs& a = m.a[lane];
         const bool apply = a.apply;
-        float rv[RPW], wn[RPW], bo[RPW];
+        // bo_prev depends only on dd in {warp, warp + WARPS} (2 scalars instead of 8), and
+        // inj_prev[c] / rs[c] depend only on stream c in 0..HC-1 (4 evaluations instead of 8).
+        const float bo0 = apply ? a.bo_prev[d0 + warp] : 0.0f;
+        const float bo1 = apply ? a.bo_prev[d0 + warp + WARPS] : 0.0f;
+        float rv[RPW], wn[RPW];
 #pragma unroll
         for (int i = 0; i < RPW; ++i) {
             const int c = i >> 1, dd = warp + WARPS * (i & 1), row = c * N + d0 + dd;
             rv[i] = a.R[row];
             wn[i] = a.w_norm[row];
-            bo[i] = apply ? a.bo_prev[d0 + dd] : 0.0f;
         }
 #pragma unroll
-        for (int i = 0; i < RPW; ++i) {
-            const int c = i >> 1, dd = warp + WARPS * (i & 1), row = c * N + d0 + dd;
-            float x0 = rv[i];
-            if (apply) {
-                x0 = fmaf(bo[i], 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC), x0);
-                a.R_out[row] = x0;
+        for (int c = 0; c < HC; ++c) {
+            const float inj_g = apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
+            const float rs_c = a.rs[c];
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const int i = (c << 1) | k;
+                const int dd = warp + WARPS * k;
+                const int row = c * N + d0 + dd;
+                float x0 = rv[i];
+                if (apply) {
+                    x0 = fmaf(k == 0 ? bo0 : bo1, inj_g, x0);
+                    a.R_out[row] = x0;
+                }
+                const float x = x0 * wn[i] * rs_c;
+                g[lane][c][dd] = x * sigmoidf_(mine[i]);
             }
-            const float x = x0 * wn[i] * a.rs[c];
-            g[lane][c][dd] = x * sigmoidf_(mine[i]);
         }
     }
     __syncthreads();
@@ -873,7 +883,7 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_v3_kernel(GrMulti m, float
                             r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
                         }
                         const float4 g = gv[ii];
-                        ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+                        if (rg == 0) ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
                         X4[i] = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
                     }
                 }
@@ -898,16 +908,18 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_v3_kernel(GrMulti m, float
                 r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
             }
             const float4 g = G4[i];
-            ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+            if (rg == 0) ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
             X4[i] = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
         }
     }
     }
+    if (rg == 0) {
 #pragma unroll
-    for (int k = 0; k < MAX_T; ++k) {
-        if (!EXACT_T && k >= T) break;
-        const float v = warp_sum(ssp[k]);
-        if (lane == 0) red[warp][k] = v;
+        for (int k = 0; k < MAX_T; ++k) {
+            if (!EXACT_T && k >= T) break;
+            const float v = warp_sum(ssp[k]);
+            if (lane == 0) red[warp][k] = v;
+        }
     }
     __syncthreads();
     if (rg == 0 && t < T) {
@@ -2288,14 +2300,16 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_kernel(GrMulti m, float* _
                 r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
             }
             const float4 g = *reinterpret_cast<const float4*>(a.w_norm + col);
-            ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+            if (rg == 0) ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
             *reinterpret_cast<float4*>(&xs[k][4 * i]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
         }
     }
+    if (rg == 0) {
 #pragma unroll
-    for (int k = 0; k < T; ++k) {
-        const float v = warp_sum(ssp[k]);
-        if (lane == 0) red[warp][k] = v;
+        for (int k = 0; k < T; ++k) {
+            const float v = warp_sum(ssp[k]);
+            if (lane == 0) red[warp][k] = v;
+        }
     }
     __syncthreads();
     if (rg == 0 && t < T) {
@@ -2663,7 +2677,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
                             r.z = fmaf(b.z, gwk[j], r.z); r.w = fmaf(b.w, gwk[j], r.w);
                         }
                         const float4 g = gn[j];
-                        ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;   // the released order (0.1.75.1): the fmaf chain moved RMS by an ulp
+                        if (rg == 0) ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;   // the released order (0.1.75.1): the fmaf chain moved RMS by an ulp
                         *reinterpret_cast<float4*>(&xs[k][4 * t]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
                     }
                 }
@@ -2683,12 +2697,12 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
                 r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
             }
             const float4 g = *reinterpret_cast<const float4*>(a.w_norm + col);
-            ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;   // the released order (0.1.75.1): the fmaf chain moved RMS by an ulp
+            if (rg == 0) ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;   // the released order (0.1.75.1): the fmaf chain moved RMS by an ulp
             *reinterpret_cast<float4*>(&xs[k][4 * i]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
         }
     }
     }
-    {
+    if (rg == 0) {
         const float v = tsum<P>(ssp, lane);
         if (owner) red[warp][tk] = v;
     }
@@ -2783,11 +2797,11 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_q8_sm70_kernel(GrMulti m, 
                 r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
             }
             const float4 g = *reinterpret_cast<const float4*>(a.w_norm + col);
-            ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+            if (rg == 0) ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
             *reinterpret_cast<float4*>(&xs[k][4 * i]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
         }
     }
-    {
+    if (rg == 0) {
         const float v = tsum<P>(ssp, lane);
         if (owner) red[warp][tk] = v;
     }
@@ -3155,11 +3169,11 @@ __global__ void __launch_bounds__(THREADS, (T <= 4) ? 4 : 3) gr_down_q8_sm70_v2_
                 r.x = fmaf(b.x, gw, r.x); r.y = fmaf(b.y, gw, r.y);
                 r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
             }
-            ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+            if (rg == 0) ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
             *reinterpret_cast<float4*>(&xs[k][4 * t]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
         }
     }
-    {
+    if (rg == 0) {
         const float v = tsum<P>(ssp, lane);
         if (owner) red[warp][tk] = v;
     }
@@ -3394,8 +3408,10 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_bf16tc_kernel(GrMulti m, f
             const float gw = 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC);
             r = fmaf(a.bo_prev[col - c * N], gw, r);
         }
-        const float ss_blk = warp_sum(r * r);
-        if (rg == 0 && lane == 0) red_b[k][b] = ss_blk;
+        if (rg == 0) {
+            const float ss_blk = warp_sum(r * r);
+            if (lane == 0) red_b[k][b] = ss_blk;
+        }
         const float xv = r * a.w_norm[col];
         xs_bf[k][b * 32 + lane] = __bfloat16_as_ushort(__float2bfloat16_rn(xv));
     }
@@ -3696,8 +3712,10 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_tc_kernel(GrMulti m, float
             const float gw = 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC);
             r = fmaf(a.bo_prev[col - c * N], gw, r);
         }
-        const float ss_blk = warp_sum(r * r);
-        if (rg == 0 && lane == 0) red_b[k][b] = ss_blk;
+        if (rg == 0) {
+            const float ss_blk = warp_sum(r * r);
+            if (lane == 0) red_b[k][b] = ss_blk;
+        }
         const float xv = r * a.w_norm[col];
         float amax = fabsf(xv);
 #pragma unroll
@@ -4067,7 +4085,7 @@ gr_down_q8_q4_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ss
                         r.x = fmaf(b.x, gwk[j], r.x); r.y = fmaf(b.y, gwk[j], r.y);
                         r.z = fmaf(b.z, gwk[j], r.z); r.w = fmaf(b.w, gwk[j], r.w);
                     }
-                    if (rg == 0) ssp[k] = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, fmaf(r.x, r.x, ssp[k]))));
+                    if (rg == 0) ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;   // match gr_down_q8_fast_kernel bit-for-bit
                     *reinterpret_cast<float4*>(&xs[k][4 * t]) = make_float4(r.x * gn.x, r.y * gn.y, r.z * gn.z, r.w * gn.w);
                 }
             }
