@@ -15,14 +15,17 @@
         16 GB desktop, 256 under -Simulate6GB), --ple-io ram, 12 GiB RAM prefix cache, and optional -Simulate6GB.
 #>
 param(
-    [ValidateSet("auto", "iq3_xxs", "q4_k_xl")]
+    [ValidateSet("auto", "iq3_xxs", "q4_k_xl", "custom")]
     [string]$Model = "auto",
     [string]$ModelDir = "",
     [string]$PackDir = "",
+    [string]$PleGguf = "",
+    [string]$ModelName = "",
     [string]$DraftModel = "",
     [string]$HostAddr = "127.0.0.1",
     [int]$Port = 8095,
     [string]$Gpu = "1",
+    [string]$LayerSplit = "auto",
     [int]$MaxContext = 65536,
     [string]$Kv = "",
     [int]$VramReserveMiB = 0,
@@ -83,18 +86,21 @@ $SelectedModel = ""
 if ($Model -eq "iq3_xxs") {
     if (-not $HasIq3) { throw "Requested -Model iq3_xxs but missing $IqTrunk or $IqPack\dense.bin" }
     $SelectedModel = "iq3_xxs"
-} elseif ($Model -eq "q4_k_xl") {
-    if (-not $HasQ4) { throw "Requested -Model q4_k_xl but missing $Q4Trunk" }
-    $SelectedModel = "q4_k_xl"
+} elseif ($Model -eq "q4_k_xl" -or $Model -eq "custom") {
+    if (-not $HasQ4) { throw "Requested -Model $Model but missing $Q4Trunk" }
+    $SelectedModel = $Model
 } else {
     if ($HasIq3) { $SelectedModel = "iq3_xxs" }
-    elseif ($HasQ4) { $SelectedModel = "q4_k_xl" }
+    elseif ($HasQ4) {
+        $dirLeaf = Split-Path -Leaf $ModelDir
+        $SelectedModel = if ($dirLeaf -and $dirLeaf -ne "qwen4-35b-a3b") { "custom" } else { "q4_k_xl" }
+    }
     else { throw "Neither iq3_xxs\trunk40-iq3xxs.gguf nor trunk40.gguf found under $ModelDir." }
 }
 
 $Trunk = ""
 $MtpDir = ""
-$ModelName = ""
+$ResolvedModelName = $ModelName
 $BaseProfile = Join-Path $ModelDir "expert-profile-40x256.bin"
 $ProfileLoad = ""
 $ProfileSave = ""
@@ -104,7 +110,7 @@ if ($SelectedModel -eq "iq3_xxs") {
     if (-not $PackDir) { $PackDir = $IqPack }
     $MtpDir = Join-Path $IqDir "mtp-rt-iq3xxs"
     if (-not (Test-Path $MtpDir)) { $MtpDir = Join-Path $ModelDir "mtp-rt" }
-    $ModelName = "qwen4-35b-a3b-gsq-rco-iq3_xxs"
+    if (-not $ResolvedModelName) { $ResolvedModelName = "qwen4-35b-a3b-gsq-rco-iq3_xxs" }
     $IqProfile = Join-Path $IqDir "expert-profile-40x256.bin"
     $LearnedProfile = Join-Path $Root "expert-profile-40x256.desktop.iq3xxs.learned.bin"
     $BundledCalibrated = Join-Path $Root "expert-profile-40x256.iq3xxs.calibrated.bin"
@@ -112,6 +118,25 @@ if ($SelectedModel -eq "iq3_xxs") {
     elseif (Test-Path $LearnedProfile) { $ProfileLoad = $LearnedProfile }
     elseif (Test-Path $BundledCalibrated) { $ProfileLoad = $BundledCalibrated }
     elseif (Test-Path $BaseProfile) { $ProfileLoad = $BaseProfile }
+    $ProfileSave = $LearnedProfile
+} elseif ($SelectedModel -eq "custom") {
+    $Trunk = $Q4Trunk
+    if (-not $PackDir) {
+        $candPack = Join-Path $ModelDir "pack"
+        if (Test-Path (Join-Path $candPack "dense.bin")) { $PackDir = $candPack }
+    }
+    $MtpDir = Join-Path $ModelDir "mtp-rt"
+    $dirSlug = ((Split-Path -Leaf $ModelDir) -replace '[^a-zA-Z0-9._-]', '-').ToLowerInvariant()
+    if (-not $ResolvedModelName) { $ResolvedModelName = if ($dirSlug) { $dirSlug } else { "qwen4-custom" } }
+    $LearnedProfile = Join-Path $ModelDir "expert-profile-40x256.learned.bin"
+    $parentModelsProf = Split-Path -Parent $ModelDir
+    $SiblingProfile = Join-Path $parentModelsProf "qwen4-35b-a3b\expert-profile-40x256.bin"
+    $BundledCalibrated = Join-Path $Root "expert-profile-40x256.iq3xxs.calibrated.bin"
+    if (Test-Path $LearnedProfile) { $ProfileLoad = $LearnedProfile }
+    elseif (Test-Path $BaseProfile) { $ProfileLoad = $BaseProfile }
+    elseif (Test-Path $SiblingProfile) { $ProfileLoad = $SiblingProfile }
+    elseif (Test-Path $BundledCalibrated) { $ProfileLoad = $BundledCalibrated }
+    else { $ProfileLoad = "" }
     $ProfileSave = $LearnedProfile
 } else {
     $Trunk = $Q4Trunk
@@ -129,27 +154,48 @@ if ($SelectedModel -eq "iq3_xxs") {
         }
     }
     $MtpDir = Join-Path $ModelDir "mtp-rt"
-    $ModelName = "qwen4-35b-a3b-ud-q4_k_xl"
+    if (-not $ResolvedModelName) { $ResolvedModelName = "qwen4-35b-a3b-ud-q4_k_xl" }
     $LearnedProfile = Join-Path $Root "expert-profile-40x256.desktop.learned.bin"
     $ProfileLoad = if (Test-Path $LearnedProfile) { $LearnedProfile } elseif (Test-Path $BaseProfile) { $BaseProfile } else { "" }
     $ProfileSave = $LearnedProfile
 }
+$ModelName = $ResolvedModelName
 
 if (-not $PackDir -or -not (Test-Path (Join-Path $PackDir "dense.bin"))) {
     throw "Prepared pack directory (containing dense.bin and tokenizer\) not found. Pass -PackDir <path>."
 }
 
-$PleShard = Join-Path $ModelDir "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+$PleShard = $PleGguf
+if (-not $PleShard) {
+    $plePtr = Join-Path $ModelDir "ple-source.txt"
+    if (Test-Path $plePtr) {
+        $candPle = (Get-Content $plePtr -Raw -Encoding UTF8).Trim()
+        if ($candPle -and (Test-Path $candPle)) { $PleShard = $candPle }
+    }
+}
+if (-not $PleShard) {
+    foreach ($c in @(
+        (Join-Path $ModelDir "ple.gguf"),
+        (Join-Path $ModelDir "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf")
+    )) {
+        if (Test-Path $c) { $PleShard = $c; break }
+    }
+}
 $TokDir = Join-Path $PackDir "tokenizer"
-if (-not (Test-Path $PleShard)) { throw "Missing Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf in $ModelDir" }
+if (-not $PleShard -or -not (Test-Path $PleShard)) {
+    throw "PLE GGUF shard not found under $ModelDir (expected ple-source.txt, ple.gguf, or Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf). Pass -PleGguf <path>."
+}
 if (-not (Test-Path (Join-Path $TokDir "vocab.json"))) { throw "Missing tokenizer\vocab.json in $PackDir" }
 
 if (-not $DraftModel) {
+    $parentModels = Split-Path -Parent $ModelDir
     foreach ($c in @(
         (Join-Path $ModelDir "qwen4-35b-a3b-dflash2-q4.df2p"),
+        (Join-Path $parentModels "qwen4-35b-a3b\qwen4-35b-a3b-dflash2-q4.df2p"),
+        (Join-Path $env:USERPROFILE "Documents\Strata\Models\qwen4-35b-a3b\qwen4-35b-a3b-dflash2-q4.df2p"),
         (Join-Path $Root "qwen4-35b-a3b-dflash2-q4.df2p")
     )) {
-        if (Test-Path $c) { $DraftModel = $c; break }
+        if ($c -and (Test-Path $c)) { $DraftModel = $c; break }
     }
 }
 
@@ -165,13 +211,15 @@ if (-not $NoDraft) {
 $effectiveMaxContext = if ($LongContext128K) { 131072 } elseif ($MaxContext -gt 0) { $MaxContext } else { 65536 }
 $effectiveKv = if ($Kv) { $Kv } elseif ($SelectedModel -eq "iq3_xxs") { "k8v4" } else { "int8" }
 
+$gpuIndices = @($Gpu -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+$isMultiGpu = $gpuIndices.Count -gt 1
+
 $engineArgs = @(
     "--pack", $PackDir,
     "--native", $Trunk,
     "--native-dense-gguf", $Trunk,
     "--ple-gguf", $PleShard,
     "--expert-cache", "auto",
-    "--gpu", $Gpu,
     "--vram-headroom-mb", "$VramHeadroomMiB",
     "--ple-io", "ram",
     "--prefill", "4096",
@@ -180,6 +228,9 @@ $engineArgs = @(
     "--prompt-cache-every", "4096",
     "--prompt-cache-tail"
 )
+if (-not $isMultiGpu) {
+    $engineArgs += @("--gpu", $Gpu)
+}
 
 if ($ProfileLoad -and (Test-Path $ProfileLoad)) {
     $engineArgs += @("--expert-profile", $ProfileLoad)
@@ -238,11 +289,16 @@ if ($Simulate6GB) {
         $engineArgs += @("--kv-ram-offload")
         if ($Kv) { $engineArgs += @("--kv", $Kv) }
         $kvLabel = if ($Kv) { "${Kv}_ram" } else { "q4_0_ram" }
-        $modeDesc = "Desktop 16 GB+ ($effectiveMaxContext MFlashKV $kvLabel, headroom $VramHeadroomMiB MiB)"
+        $modeDesc = "Desktop $(if ($isMultiGpu) { "Multi-GPU ($Gpu, split=$LayerSplit)" } else { '16 GB+' }) ($effectiveMaxContext MFlashKV $kvLabel, headroom $VramHeadroomMiB MiB)"
     } else {
         if ($NoKvRamOffload) { $engineArgs += @("--no-kv-ram-offload") }
-        $engineArgs += @("--kv", $effectiveKv, "--kv-grow")
-        $modeDesc = "Desktop 16 GB+ ($effectiveMaxContext elastic $effectiveKv, headroom $VramHeadroomMiB MiB)"
+        if ($isMultiGpu) {
+            $engineArgs += @("--kv", $effectiveKv)
+            $modeDesc = "Desktop Multi-GPU ($Gpu, layer-split=$LayerSplit, $effectiveMaxContext static $effectiveKv, headroom $VramHeadroomMiB MiB)"
+        } else {
+            $engineArgs += @("--kv", $effectiveKv, "--kv-grow")
+            $modeDesc = "Desktop 16 GB+ ($effectiveMaxContext elastic $effectiveKv, headroom $VramHeadroomMiB MiB)"
+        }
     }
     if ($VramReserveMiB -gt 0) { $engineArgs += @("--vram-reserve-mib", "$VramReserveMiB") }
 }
@@ -260,6 +316,10 @@ $cfg = @{
     args         = $engineArgs
     env          = $cfgEnv
 }
+if ($isMultiGpu) {
+    $cfg["gpu"] = $Gpu
+    $cfg["layer_split"] = $LayerSplit
+}
 $cfg | ConvertTo-Json -Depth 5 | Set-Content -Path $cfgPath -Encoding UTF8
 
 Write-Host "=== Strata v4 Qwen4-35B-A3B (Desktop API Server) ===" -ForegroundColor Cyan
@@ -267,10 +327,11 @@ Write-Host "Binary   : $Exe (dual-arch sm_86 + sm_120)"
 Write-Host "Model    : $SelectedModel ($ModelName) [requested=$Model]"
 Write-Host "ModelDir : $ModelDir"
 Write-Host "PackDir  : $PackDir"
+Write-Host "PLE GGUF : $PleShard"
 Write-Host "Profile  : $(if ($ProfileLoad) { $ProfileLoad } else { '(none)' })"
 Write-Host "Drafter  : $drafterMode $(if ($drafterMode -eq 'dflash2') { "($DraftModel, HEAD=native, lookup=12)" } elseif ($drafterMode -eq 'mtp') { "($MtpDir$(if ($Simulate6GB) { ', MTP shortlist 65536' } else { '' }), lookup=12)" } else { '(disabled)' })"
 Write-Host "Mode     : $modeDesc"
-Write-Host "GPU      : $Gpu"
+Write-Host "GPU      : $Gpu $(if ($isMultiGpu) { "(layer-split=$LayerSplit)" } else { '' })"
 Write-Host "Endpoint : http://${HostAddr}:${Port}/v1/chat/completions"
 Write-Host ""
 Write-Host "Test with PowerShell:" -ForegroundColor Yellow
@@ -281,4 +342,8 @@ Invoke-RestMethod -Uri 'http://${HostAddr}:${Port}/v1/chat/completions' -Method 
 Write-Host ""
 
 $env:PYTHONPATH = Join-Path $Root "server"
-& python $ServerPy --engine strata --config $cfgPath --host $HostAddr --port $Port --no-api-key
+if ($isMultiGpu) {
+    & python $ServerPy --engine strata --config $cfgPath --gpu $Gpu --host $HostAddr --port $Port --no-api-key
+} else {
+    & python $ServerPy --engine strata --config $cfgPath --host $HostAddr --port $Port --no-api-key
+}
