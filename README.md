@@ -1,4 +1,11 @@
 <a id="top"></a>
+
+<p align="center">
+  <a href="https://github.com/garciarsdiego/capylabs-strata">
+    <img src="docs/assets/capylabs/capylabs-banner.jpg" alt="CapyLabs Strata Banner" width="100%" />
+  </a>
+</p>
+
 # CapyLabs Strata (`garciarsdiego/capylabs-strata`) — 3-Architecture Engineering Fork (`2× RTX 5060 Ti sm_120a` + `RTX 3060 6 GB sm_86` + `GTX 1060 6 GB sm_61`, v1 → v5.2)
 
 [![Lab](https://img.shields.io/badge/lab-CapyLabs-10b981)](https://github.com/garciarsdiego/capylabs-strata)
