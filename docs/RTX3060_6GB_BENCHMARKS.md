@@ -21,7 +21,7 @@
 <a id="english"></a>
 # 🇺🇸 English
 
-This document records the complete engineering evolution of the **`garciarsdiego/Strata`** fork with methodological transparency, strictly separating **real physical hardware measurements** from **documented public ranges** for other engines, including a head-to-head comparison against the sibling *from-zero* engine **`qwen4-bare`**.
+This document records the complete engineering evolution of the **`garciarsdiego/capylabs-strata`** fork with methodological transparency, strictly separating **real physical hardware measurements** from **documented public ranges** for other engines, including a head-to-head comparison against the sibling *from-zero* engine **`qwen4-bare`**.
 
 > For interactive visualization (charts, sortable heatmap table, and 1-on-1 comparator), open [`docs/benchmark_dashboard.html`](benchmark_dashboard.html).
 
@@ -236,7 +236,7 @@ Pricing rates use official published **Gemini 4 Global API** rates (flat across 
 <a id="portugues"></a>
 # 🇧🇷 Português (PT-BR)
 
-Este documento registra com transparência metodológica toda a evolução de engenharia do fork **`garciarsdiego/Strata`**, separando estritamente **medições reais em hardware físico** de **faixas documentadas** para outras engines, incluindo o comparativo direto com o motor *from-zero* **`qwen4-bare`**.
+Este documento registra com transparência metodológica toda a evolução de engenharia do fork **`garciarsdiego/capylabs-strata`**, separando estritamente **medições reais em hardware físico** de **faixas documentadas** para outras engines, incluindo o comparativo direto com o motor *from-zero* **`qwen4-bare`**.
 
 > **Ir rapidamente / Quick Jump:** [🇺🇸 Voltar para English](#english) · [1. Hardware](#pt-hardware) · [2. Evolução v1→v4](#pt-evolucao) · [3. Raio-X VRAM](#pt-vram) · [4. Comparativos](#pt-comparativo) · [5. Auditorias](#pt-auditorias) · [6. Pascal `sm_61`](#pt-pascal) · [7. Esforço & Custo IA](#pt-custo) · [↑ Menu Principal](#top)
 

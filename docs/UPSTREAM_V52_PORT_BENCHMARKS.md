@@ -20,7 +20,7 @@
 <a id="english"></a>
 # 🇺🇸 English
 
-> Engineering audit and live 3-GPU validation of **Strata v5.2** on branch `feat/upstream-cherry-v5.2` (fork `garciarsdiego/Strata`, branched from `v5.1-3gpu-lab` @ `349ea78d2`), auditing **235 upstream commits** in [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (`7f7dda380..7db50583b`) and selectively porting only the fixes, memory optimizations, and kernels that preserve our **GGUF + DFlash 2 + `MFlashKV` + `Adaptive-Looped` v3 + `sm_120a`/`sm_86`/`sm_61`** engineering stack with **zero regressions**.
+> Engineering audit and live 3-GPU validation of **Strata v5.2** on branch `feat/upstream-cherry-v5.2` (fork `garciarsdiego/capylabs-strata`, branched from `v5.1-3gpu-lab` @ `349ea78d2`), auditing **235 upstream commits** in [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (`7f7dda380..7db50583b`) and selectively porting only the fixes, memory optimizations, and kernels that preserve our **GGUF + DFlash 2 + `MFlashKV` + `Adaptive-Looped` v3 + `sm_120a`/`sm_86`/`sm_61`** engineering stack with **zero regressions**.
 
 ---
 
@@ -31,7 +31,7 @@
 
 | Attribute | Verified Value |
 | :--- | :--- |
-| **Base Fork & Branch** | `garciarsdiego/Strata` · `feat/upstream-cherry-v5.2` from `v5.1-3gpu-lab` (`349ea78d2`) |
+| **Base Fork & Branch** | `garciarsdiego/capylabs-strata` · `feat/upstream-cherry-v5.2` from `v5.1-3gpu-lab` (`349ea78d2`) |
 | **Upstream Range Audited** | `Niko1221/Strata` `7f7dda380..7db50583b` (**235 commits audited**) |
 | **Validation Fleet (3 Architectures)** | Desktop **2× RTX 5060 Ti 16 GB (`sm_120a`)** · Laptop **RTX 3060 6 GB (`sm_86`, `nb-3060`)** · Laptop **GTX 1060 6 GB (`sm_61`, `nb-1060`)** |
 | **Target Models** | `qwen4-tunadao-Q4_K_M-imatrix` (Desktop 128K `k8v4` PP2 `K=20`) · `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (Laptops 64K `k8v4` / 128K `MFlashKV`) |
@@ -150,7 +150,7 @@ Measured live on **`qwen4-tunadao`** (`128K k8v4`, PP2 `K=20`, DFlash 2, `temper
 <a id="portugues"></a>
 # 🇧🇷 Português (PT-BR)
 
-> Auditoria de engenharia e validação ao vivo em 3 GPUs da **Strata v5.2** na branch `feat/upstream-cherry-v5.2` (fork `garciarsdiego/Strata`, ramificada a partir da `v5.1-3gpu-lab` @ `349ea78d2`), auditando **235 commits do upstream** [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (`7f7dda380..7db50583b`) e portando seletivamente apenas correções, otimizações de memória e kernels que preservam nossa stack **GGUF + DFlash 2 + `MFlashKV` + `Adaptive-Looped` v3 + `sm_120a`/`sm_86`/`sm_61`** com **zero regressões**.
+> Auditoria de engenharia e validação ao vivo em 3 GPUs da **Strata v5.2** na branch `feat/upstream-cherry-v5.2` (fork `garciarsdiego/capylabs-strata`, ramificada a partir da `v5.1-3gpu-lab` @ `349ea78d2`), auditando **235 commits do upstream** [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (`7f7dda380..7db50583b`) e portando seletivamente apenas correções, otimizações de memória e kernels que preservam nossa stack **GGUF + DFlash 2 + `MFlashKV` + `Adaptive-Looped` v3 + `sm_120a`/`sm_86`/`sm_61`** com **zero regressões**.
 
 > **Ir rapidamente / Quick Jump:** [🇺🇸 Voltar para English](#english) · [1. Visão & Anti-Zebra](#pt-visao) · [2. Portados & Padrões](#pt-portados) · [3. Exclusões](#pt-excluidos) · [4. Desktop 2×5060 Ti](#pt-desktop) · [5. Notebooks 6 GB](#pt-notebooks) · [6. Gates & Binários](#pt-gates) · [↑ Menu Principal](#top)
 
@@ -163,7 +163,7 @@ Measured live on **`qwen4-tunadao`** (`128K k8v4`, PP2 `K=20`, DFlash 2, `temper
 
 | Atributo | Valor Verificado |
 | :--- | :--- |
-| **Fork & Branch Base** | `garciarsdiego/Strata` · `feat/upstream-cherry-v5.2` a partir de `v5.1-3gpu-lab` (`349ea78d2`) |
+| **Fork & Branch Base** | `garciarsdiego/capylabs-strata` · `feat/upstream-cherry-v5.2` a partir de `v5.1-3gpu-lab` (`349ea78d2`) |
 | **Faixa Auditada no Upstream** | `Niko1221/Strata` `7f7dda380..7db50583b` (**235 commits auditados**) |
 | **Frota de Validação (3 Arquiteturas)** | Desktop **2× RTX 5060 Ti 16 GB (`sm_120a`)** · Notebook **RTX 3060 6 GB (`sm_86`, `nb-3060`)** · Notebook **GTX 1060 6 GB (`sm_61`, `nb-1060`)** |
 | **Modelos Testados** | `qwen4-tunadao-Q4_K_M-imatrix` (Desktop 128K `k8v4` PP2 `K=20`) · `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (Notebooks 64K `k8v4` / 128K `MFlashKV`) |
