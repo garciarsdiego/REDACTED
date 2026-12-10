@@ -1,9 +1,10 @@
 <a id="top"></a>
-# Strata — RTX 3060 6 GB Fork (`Qwen4-35B-A3B` + 20B Engram, v1 → v4)
+# Strata — Dual-Target Engineering Fork (`RTX 3060 6 GB sm_86` + `2× RTX 5060 Ti 16 GB sm_120a`, v1 → v5)
 
-[![Version](https://img.shields.io/badge/release-v4.0--rtx3060-0ab887)](https://github.com/garciarsdiego/Strata/releases)
-[![Target GPU](https://img.shields.io/badge/GPU-RTX%203060%206GB%20sm__86-76b900)](docs/RTX3060_6GB_BENCHMARKS.md#english)
-[![Dual Arch](https://img.shields.io/badge/Desktop-RTX%205060%20Ti%20sm__120-3b82f6)](docs/RTX3060_6GB_BENCHMARKS.md#english)
+[![Version](https://img.shields.io/badge/release-v5.0--sm120--desktop-0ab887)](https://github.com/garciarsdiego/Strata/releases)
+[![Desktop GPU](https://img.shields.io/badge/Desktop-2x%20RTX%205060%20Ti%20sm__120a-3b82f6)](docs/DESKTOP_SM120_V5_BENCHMARKS.md#english)
+[![Laptop GPU](https://img.shields.io/badge/Laptop-RTX%203060%206GB%20sm__86-76b900)](docs/RTX3060_6GB_BENCHMARKS.md#english)
+[![Adaptive Looped](https://img.shields.io/badge/Qwen4-Adaptive--Looped%20v3-8b5cf6)](docs/DESKTOP_SM120_V5_BENCHMARKS.md#en-looped)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 > **Language / Idioma:** [**🇺🇸 English (below)**](#english) · [**🇧🇷 Ir para Português (PT-BR)**](#portugues)
@@ -12,30 +13,45 @@
 
 | # | 🇺🇸 English Section | 🇧🇷 Equivalente em Português |
 | :-: | :--- | :--- |
-| 1 | [Real-World Results on RTX 3060 6 GB](#en-results) | [Resultados Reais na RTX 3060 6 GB](#pt-resultados) |
-| 2 | [Key Engineering Evolution (v1 → v4)](#en-evolution) | [Principais Evoluções do Fork (v1 → v4)](#pt-evolucao) |
+| 1 | [Real-World Results (Desktop 2× RTX 5060 Ti v5 & Laptop RTX 3060 6 GB v4)](#en-results) | [Resultados Reais (Desktop 2× RTX 5060 Ti v5 & Notebook RTX 3060 6 GB v4)](#pt-resultados) |
+| 2 | [Key Engineering Evolution (v1 → v5)](#en-evolution) | [Principais Evoluções do Fork (v1 → v5)](#pt-evolucao) |
 | 3 | [How to Build (Windows + CUDA 13.3)](#en-build) | [Como Compilar (Windows + CUDA 13.3)](#pt-compilar) |
-| 4 | [Running the OpenAI / Anthropic API](#en-api) | [Como Subir a API OpenAI / Anthropic](#pt-api) |
+| 4 | [Running the OpenAI / Anthropic API & Session Logger](#en-api) | [Como Subir a API OpenAI / Anthropic e Log de Sessão](#pt-api) |
 | 5 | [Repository Branches & Tags](#en-branches) | [Branches e Tags do Repositório](#pt-branches) |
-| 6 | [AI Engineering Effort, Tokens & API Cost](#en-cost) | [Esforço de Engenharia IA, Tokens e Custo API](#pt-custo) |
+| 6 | [AI Engineering Effort, Tokens & API Cost (`v1 → v5`)](#en-cost) | [Esforço de Engenharia IA, Tokens e Custo API (`v1 → v5`)](#pt-custo) |
 | 7 | [Credits & License](#en-credits) | [Créditos e Licença](#pt-creditos) |
-| — | [Full Benchmark Report (EN/PT)](docs/RTX3060_6GB_BENCHMARKS.md#english) · [Interactive Dashboard](docs/benchmark_dashboard.html) | [Relatório Completo (PT-BR)](docs/RTX3060_6GB_BENCHMARKS.md#portugues) · [README Original (Upstream)](docs/UPSTREAM_README.md) |
+| — | [v5 Desktop 2×5060 Ti Report (EN/PT)](docs/DESKTOP_SM120_V5_BENCHMARKS.md#english) · [v4 Laptop 6 GB Report (EN/PT)](docs/RTX3060_6GB_BENCHMARKS.md#english) · [Interactive Dashboard](docs/benchmark_dashboard.html) | [Relatório Desktop v5 (PT-BR)](docs/DESKTOP_SM120_V5_BENCHMARKS.md#portugues) · [Relatório Notebook v4 (PT-BR)](docs/RTX3060_6GB_BENCHMARKS.md#portugues) · [README Original (Upstream)](docs/UPSTREAM_README.md) |
 
 ---
 
 <a id="english"></a>
 # 🇺🇸 English
 
-> Personal engineering fork of **[Niko1221/Strata](https://github.com/Niko1221/Strata)** focused on running **Qwen4-35B-A3B (`GSQ-RCO-IQ3_XXS` / `UD-Q4_K_XL`) + 20B Engram + DFlash 2** at peak throughput and up to **128K context** on a **Laptop with RTX 3060 Laptop 6 GB (`sm_86`) + Intel i7-11800H (Tiger Lake AVX-512) + 64 GB DDR4 + SATA SSD**, with a lean `47.3 MB` binary (0 runtime cuBLAS) and OpenAI / Anthropic / Responses compatible HTTP API.
+> Personal engineering fork of **[Niko1221/Strata](https://github.com/Niko1221/Strata)** running **Qwen4-35B-A3B (`GSQ-RCO-IQ3_XXS`, `UD-Q4_K_XL`, and custom `Q4_K_M-imatrix` fine-tunes) + 20B Engram + DFlash 2 + Adaptive-Looped Qwen4 v3** at up to **128K context** across two dedicated Windows 11 CUDA 13.3 builds:
+> - **Desktop (`strata-sm120.exe`, `51.89 MiB`, pure `sm_120a` + Zen 5 AVX-512/BF16):** **2× RTX 5060 Ti 16 GB** (PP2 `K=20`, 100% 10,240/10,240 VRAM experts, **261.6 tok/s** Python / **4,123.6 tok/s** prefill, **16 MiB** dynamic L2 persist, native **Adaptive-Looped v3 + `commit_p1`**, and persistent streaming `--session-log`).
+> - **Laptop (`strata-rtx3060.exe`, `45.58 MiB`, pure `sm_86`, 0 runtime cuBLAS):** **RTX 3060 Laptop 6 GB** + Intel i7-11800H (Tiger Lake AVX-512) + 64 GB DDR4 (**91.4 tok/s** Python / **701.9 tok/s** prefill, **2,887–2,964** VRAM expert slots, zero-eviction **128K `MFlashKV`** in `1.27 MiB` KV VRAM).
 
 ---
 
 <a id="en-results"></a>
-## 1. Real-World Results on RTX 3060 Laptop 6 GB (`i7-11800H` + `64 GB DDR4`)
+## 1. Real-World Results (Desktop 2× RTX 5060 Ti v5 & Laptop RTX 3060 6 GB v4)
 
 [🇧🇷 Ler esta seção em Português](#pt-resultados) · [↑ Top Menu](#top)
 
-| Scenario (`strata-rtx3060.exe`, `--no-think`) | Upstream Baseline (`#9`) | **v3 (`3bab4f60c`)** | **v4 (`88ece975f`)** | `qwen4-bare` 4.1 *(from-zero)* | `llama.cpp` 6 GB *(doc.)* |
+### 1A. Desktop — 2× RTX 5060 Ti 16 GB (`sm_120a`) + Ryzen 9 9950X + 64 GB DDR5 (`v5`, `128K k8v4`, PP2 `K=20`, DFlash 2)
+
+| Scenario (`strata-sm120.exe`, `temp=0`, `reasoning=none`) | v4 Baseline (`strata.exe`) | **v5 Default (`strata-sm120.exe`)** | Key Win / Notes |
+| :--- | :---: | :---: | :--- |
+| **`qwen4-tunadao` Python LRU+TTL (512t)** | `695.5` PP · `244.6` dec | **`711.2` PP · `261.6` dec** | **+7.0% decode** (`84.19%` draft acc, 10,240/10,240 slots) |
+| **`qwen4-tunadao` PT-BR Short (128t)** | `302.6` PP · `170.7` dec | **`338.0` PP · `175.8` dec** | **+3.0% decode** · **+11.7% PP** (exact greedy match) |
+| **`qwen4-tunadao` 11.5K Prefill (3×4K)** | `4,083.7` PP · `175.6` dec | **`4,123.6` PP · `169.8` dec** | **+4.2% dec** vs. Arm 2 @ identical 62.8% acc (`Q5_0 PLE_COMPACT`) |
+| **Combined VRAM (GPU 0 / GPU 1)** | `14,200 / 13,622 MiB` | **`13,835 / 13,416 MiB`** | **`-571 MiB` saved** (`2,216 / 2,635 MiB` free), **16 MiB L2 persist** (7.1×) |
+| **`Qwen4-35B-A3B` (`UD-Q4_K_XL`) + `Adaptive-Looped` v3** | Not supported | **`267.8` (`T=1`) / `148.4` (`adaptive`) / `149.5` (`T=3`)** | **`commit_p1` saves `936 MiB` KV VRAM**; `T=3` passes 4/4 Python asserts |
+| **Pure `sm_120a` Binary / CUDA Spills** | `130.8 MiB` / `8` violations | **`51.89 MiB` / `0` violations** *(3,600 kernels)* | **62/62 `sm_120a` ELFs, 0 PTX**, 19 speed switches auto-ON |
+
+### 1B. Laptop — RTX 3060 Laptop 6 GB (`sm_86`) + i7-11800H + 64 GB DDR4 (`v4` / `v5` zero-regression)
+
+| Scenario (`strata-rtx3060.exe`, `--no-think`) | Upstream Baseline (`#9`) | **v3 (`3bab4f60c`)** | **v4 / v5 (`d107b898e`)** | `qwen4-bare` 4.1 *(from-zero)* | `llama.cpp` 6 GB *(doc.)* |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **VRAM Expert Slots (`IQ3_XXS` 64K / 128K)** | `0` | `1,230 / 1,138` | **`2,887 / 2,895`** *(MTP: `2,964`)* | `~2,519 – 2,798` | `~0 – 500` *(≤8K)* |
 | **Python Code Decode (512 tok, DF2)** | `5.8 tok/s` | `69.2 tok/s` | **`91.4 tok/s`** *(82.6% acc)* | `31.75 tok/s` | `~8 – 15 tok/s` |
@@ -43,41 +59,33 @@
 | **General / PT-BR Decode (64K)** | `5.8 tok/s` | `44.5 – 53.4 tok/s` | **`65.2 – 77.1 tok/s`** | `27.1 – 37.3 tok/s` | `~8 – 15 tok/s` |
 | **128K Context (`MFlashKV`, 1.27 MiB KV)** | OOM | `38.9 tok/s` *(elastic)* | **`653.6` PP · `59.3 – 65.7` dec** *(0 evictions)* | `34.75 – 37.26 tok/s` | Infeasible on 6 GB |
 | **`UD-Q4_K_XL` 64K + DFlash 2** | `5.8 tok/s` | `40.4 tok/s` *(456 slots)* | **`50.5 – 67.0 tok/s`** *(`1,409` slots, 3.09×)* | `36.18 tok/s` *(128K)* | `~8 – 15 tok/s` |
-| **`sm_86-only` Binary / `sm_86` Spills** | `135 MB` | `46.3 MB` / `0` | **`47.3 MB` / `0` spills / `0` runtime cuBLAS** | `19.5 MB` / `0` | `~55 MB` |
+| **`sm_86-only` Binary / `sm_86` Spills** | `135 MB` | `46.3 MB` / `0` | **`45.58 MiB` / `0` violations** *(3,574 kernels)* | `19.5 MB` / `0` | `~55 MB` |
 
-- **Full technical report, methodology, audits, and comparisons vs. `qwen4-bare` & public engines:** [docs/RTX3060_6GB_BENCHMARKS.md](docs/RTX3060_6GB_BENCHMARKS.md#english)
-- **Interactive HTML dashboard (heatmap, ranking, 1-on-1 comparator, and v1→v4 evolution):** [docs/benchmark_dashboard.html](docs/benchmark_dashboard.html)
-- **Original upstream README (`Niko1221/Strata`):** [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md)
+- **v5 Desktop 2× RTX 5060 Ti full report (PP2 vs. EP2, Adaptive-Looped v3, zero-spill audit, streaming `--session-log`):** [docs/DESKTOP_SM120_V5_BENCHMARKS.md](docs/DESKTOP_SM120_V5_BENCHMARKS.md#english)
+- **v1→v4 Laptop RTX 3060 6 GB full report & comparisons vs. `qwen4-bare` & public engines:** [docs/RTX3060_6GB_BENCHMARKS.md](docs/RTX3060_6GB_BENCHMARKS.md#english)
+- **Interactive HTML dashboard:** [docs/benchmark_dashboard.html](docs/benchmark_dashboard.html) · **Upstream README:** [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md)
 
 ---
 
 <a id="en-evolution"></a>
-## 2. Key Engineering Evolution (v1 → v4)
+## 2. Key Engineering Evolution (v1 → v5)
 
 [🇧🇷 Ler esta seção em Português](#pt-evolucao) · [↑ Top Menu](#top)
 
-### v1 — `sm_86` Foundation + Windows SATA + Tiger Lake AVX-512 (`feat/qwen4-sm86-opt`)
-- Fixed Windows `--ple-io ram` loading bottleneck (replacing cold-mmap `VirtualLock` with `VirtualAlloc` + sequential 16 MiB `ReadFile`: `20 MB/s → 1,365 MB/s`, **58×** faster).
-- Unlocked Tiger Lake-safe AVX-512 VNNI kernels (`kq512` / `q8k_avx512`) inside CUDA builds.
-- Moved MTP experts to host-mapped `Q4_0` (`930 → 78 MiB` VRAM) and eliminated `sm_86` hot-path register spills.
+### v5 — *Blackwell `sm_120` Desktop + 2× GPU PP2 + Adaptive-Looped Qwen4 v3* (`feat/qwen4-sm120-2gpu-v5` → `main`)
+- **First-Class RTX 5060 Ti 16 GB (`sm_120a`) + Zen 5 Unlock:** Promoted 36-SM RTX 5060 Ti across `nv8211` (`sku=4`), `bw_q4` (`sku=6`, tile floor `64→36`), `fused_tile_rule`, and 36-SM `native_mmvq` (`1.75×–2.46×` on `Q4_K`/`Q6_K` `T=4`). Dynamic L2 persistence (`16.00 MiB` granted vs. `2.25 MiB` cap = **7.1×**). Dedicated `windows-sm120-only` preset (`strata-sm120.exe`, `51.89 MiB`, 62/62 pure `sm_120a` ELFs, 0 PTX, host `/arch:AVX512` + BF16).
+- **Blackwell Kernel Surgery & 0 CUDA Spills Across All 3 Presets:** Eliminated **17 `sm_120` spills (up to 56 B)** in `native_gu_swiglu_kernel` + all 3 pre-existing CUDA 13.3 unowned spills (`gdn_tc_scan_kernel`, `qsa_tree_compact_kv_layers_kernel`, `k_attn_prep_{q4,q8,h}` via 93-bit Cody-Waite `rope_sincosf`) with `tools/cuda_spill_baseline.json` untouched. Added register-resident QSA scorer (`1.56×–1.76×` at 131K ctx), 3-barrier + `__stcs` GDN verify-rollback, `gr_up75_kernel` 4 blk/SM occupancy, and opt-in `dflash2_verify_trunc_mask` (`--verify-trunc-tau`).
+- **2× RTX 5060 Ti WDDM PP2 Handoff:** Per-stage async `commit()` on both stages overlapping `DFlash2::draft`, persistent `SplitOverlapWorker` (`STRATA_SPLIT_OVERLAP=1` default ON), coalesced 2D `gather_taps`, `STRATA_HANDOFF_PIPE=4` WDDM prefill default, `add_hc_skip` multi-GPU fix (`STRATA_HC_Q8=1`), and removed false `1,000 MiB` `kDrafterMib` reserve (`-571 MiB` total VRAM saved).
+- **RAM/PLE `Q5_0`, Zen 5 2-CCD Pool & Native `Adaptive-Looped` Qwen4 v3:** GPU `ple_q5_0_dequant` + `gather_raw_compact` + 128-token dedup + IQ4_NL AVX fix + Ryzen 9 9950X 2-CCD L3 affinity + 16 GiB WDDM pin cap. Native [`rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B`](https://huggingface.co/rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B) v3 (`workspace_entry`, sparse `cross_pass_mixers.{15,19,23,27}`, 4-stream HC syndrome early-exit `tau1/tau2`, `commit_p1` saving **936 MiB** KV VRAM, OpenAI/Anthropic `loop_mode` + `loop_avg_passes`).
+- **Persistent Streaming `--session-log` & Exporter:** Atomic per-turn JSONL logger (`terminal/serve/session_log.py`) recording TPS, PP, TTFT, reasoning, draft acc, expert hit, `loop_avg_passes`, errors, and **`tool_names` even under `stream: true`**, paired with [`scripts/portable/export-session-log.py`](scripts/portable/export-session-log.py).
 
-### v2 — 6 GB DFlash 2 + 64K Elastic KV + RAM Head-Alias (`feat/qwen4-sm86-v2`)
-- **DFlash 2 (`qwen4-35b-a3b-dflash2-q4.df2p`) with host-mapped `Q4_0` codebooks (`cudaHostAllocMapped`)** + `uint4` SMEM staging (`-68.2 MiB` VRAM and **faster** than VRAM-resident: `2.05 ms/round`, `0` spills).
-- **Elastic 64K KV (`--kv-grow` 4K → 64K)** with `0 MiB` net extra VRAM and **RAM-shadowed `--prefill-head-alias`** on fixed-VA VMM (`34 ms` PCIe DMA, `fresh_tokens >= 512` threshold, `0` CUDA Graph drops).
-- O(1) `SuffixDrafter` with local `{-1,+1,-2,+2}` re-lock and `lookup_max_t=12`, plus `sm_86` TTFT calibration.
+### v4 — *RTX 3060 Max-Residency Edition* (`feat/qwen4-sm86-v4`, tag `v4.0-rtx3060`)
+- **Contiguous `NativeDense` + `STRATA_HC_Q8` arenas (`+554 MiB` real VRAM)**, **Native Ampere WMMA without `cuBLAS`** (`-248 MiB` steady / `-312 MiB` peak, `6.36×` cold prefill, `/DELAYLOAD:cublas64_13.dll`), **RAM-Tiered 128K `MFlashKV`** (`1.27 MiB` KV VRAM, `0` evictions), **NVML WDDM Guard** (`256 MiB` physical default on `6g`), **1-dispatch fused CPU Pool (`+21.1%` BW)**, **0 MB shared `65536+33` MTP Shortlist (`+171 MiB`)**, and [`tools/convert_spro_to_strp.py`](tools/convert_spro_to_strp.py).
 
-### v3 — `sm_86-only` Binary + `GSQ-RCO-IQ3_XXS` + GA106 L2 Persist (`feat/qwen4-sm86-v3`)
-- **`windows-sm86-only`** CMake preset (`strata-rtx3060.exe`, `-65.5%` binary size, **58 pure `sm_86` ELFs**, `0` PTX, `0` Blackwell code).
-- **100% AVX-512F/BW/VL/DQ/VNNI `_x4` + ZMM** coverage across all `GSQ-RCO-IQ3_XXS` quant types (`IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M` — 0 ULP, 0 Zen 5-only ops) and `+21.8%` CPU pool bandwidth.
-- Production **L2 Persistence Pinning** tuned for GA106's 3 MB L2 (`2.25 MiB` cap, `miss=Streaming`), `gdn_step_norm` at 64 regs (1 wave across 30 SMs), and **3-class DP Bucketing** (`2.67%` waste) + bucket-aware `kvg_ensure`.
-
-### v4 — *RTX 3060 Max-Residency Edition* (`feat/qwen4-sm86-v4` → `main`)
-Inspired by forensic VRAM profiling and technical exchange with the sibling from-zero project `qwen4-bare`:
-- **Contiguous `NativeDense` + `STRATA_HC_Q8` arenas + `g_hc_scratch`** (`native_dense.cpp`): eliminates 410 separate `cudaMalloc` calls and WDDM's 2 MiB allocation granularity waste (**`+554 MiB` real VRAM recovered!**).
-- **Native Ampere `mma.sync` + `ldmatrix` + 3-stage `cp.async` WMMA without `cuBLAS`** (`gemm.cu`) + `/DELAYLOAD:cublas64_13.dll` in `windows-sm86-only`: **`-248 MiB` steady VRAM (`-312 MiB` peak)**, **`6.36×` cold prefill** (zero JIT), and **`0` runtime loading of `cublas64_13.dll`**!
-- **RAM-Tiered `MFlashKV` (`--kv-ram-offload`, auto-enabled for 128K `6g`):** only **`1.27 MiB` KV VRAM** + *Deduplicated Union-Tiled PCIe Gather* with **`0` evictions** up to 128K (`1,440 tok/s` PP on 124K needle!).
-- **Additional VRAM recoveries:** lazy/ephemeral `sp.reserve_taps()` (`+80 MiB`), FP16 QSA `idx_pooled` + on-the-fly RoPE (`+56/+112 MiB`, `qsa_select.cu` **`0/88` spills**), lean `Verifier` arena (`+28 MiB`), **NVML WDDM Guard** (`256 MiB` physical default on `6g`), and recalibrated `late_mib` (`96 MiB`).
-- **Speed & MTP:** **1-dispatch fused CPU Pool with `static_slices_` + 50 ms hot-spin** (`+21.1%` 8c BW, `-100%` single-thread quant), **`Q6_K lm_head` `sm_86`** (`1.88×–1.96×` faster at `B=5..8`), **`T=1` `fused_gr_read` `q8_mixed`**, **0 MB shared `65536+33` MTP Shortlist (`+171 MiB` saved, `0-ULP`)**, and converter [`tools/convert_spro_to_strp.py`](tools/convert_spro_to_strp.py).
+### v1 → v3 — *`sm_86` Foundation, 6 GB DFlash 2 & `GSQ-RCO-IQ3_XXS`*
+- **v3 (`feat/qwen4-sm86-v3`):** `windows-sm86-only` lean binary, 100% Tiger Lake AVX-512 VNNI `_x4` coverage across all `IQ3_XXS` quants, GA106 L2 persist (`2.25 MiB`), 3-class DP bucketing.
+- **v2 (`feat/qwen4-sm86-v2`):** Host-mapped `Q4_0` DFlash 2 (`-68.2 MiB` VRAM, `2.05 ms/round`), Elastic 64K KV (`--kv-grow`), RAM-shadowed `--prefill-head-alias`, O(1) `SuffixDrafter`.
+- **v1 (`feat/qwen4-sm86-opt`):** Windows `--ple-io ram` `VirtualAlloc` + 16 MiB `ReadFile` fix (**58×** load speedup), Tiger Lake AVX-512 unlock, host-mapped MTP experts.
 
 ---
 
@@ -89,43 +97,55 @@ Inspired by forensic VRAM profiling and technical exchange with the sibling from
 Open **x64 Native Tools Command Prompt for VS 2022** (or load `vcvars64.bat`) and pick a preset:
 
 ```powershell
-# 1) Lean binary exclusively for RTX 3060 Laptop (pure sm_86-real, 47 MB, delay-loaded cuBLAS):
+# 1) Pure Blackwell Desktop binary (RTX 5060 Ti sm_120a-real + Zen 5 AVX-512, 51.9 MiB, Adaptive-Looped v3):
+cmake --preset windows-sm120-only -S engine
+cmake --build --preset windows-sm120-only --target strata
+
+# 2) Lean Laptop binary (RTX 3060 sm_86-real, 45.6 MiB, delay-loaded cuBLAS, Adaptive-Looped v3):
 cmake --preset windows-sm86-only -S engine
 cmake --build --preset windows-sm86-only --target strata
 
-# 2) Dual-arch binary (RTX 3060 sm_86 + RTX 5060 Ti sm_120):
+# 3) Dual-arch portable binary (sm_86 + sm_120/sm_120a, 132.3 MiB):
 cmake --preset windows-dual-86-120 -S engine
 cmake --build --preset windows-dual-86-120 --target strata
 
-# 3) CPU test suites (446/446 PASS):
+# 4) CPU unit tests (240/240 PASS) + CUDA spill audit (0 violations):
 cmake --preset cpu-check-native -S engine
 cmake --build --preset cpu-check-native
 ctest --preset cpu-check-native --output-on-failure
+python tools/check_cuda_spills.py --build engine/build/windows-sm120-only
+python tools/check_cuda_spills.py --build engine/build/windows-sm86-only
 ```
 
 ---
 
 <a id="en-api"></a>
-## 4. Running the OpenAI / Anthropic API Server (Scripts in [`scripts/portable/`](scripts/portable/))
+## 4. Running the OpenAI / Anthropic API & Session Logger ([`scripts/portable/`](scripts/portable/))
 
 [🇧🇷 Ler esta seção em Português](#pt-api) · [↑ Top Menu](#top)
 
-Portable launchers are versioned under [`scripts/portable/`](scripts/portable/) ([`run-laptop-6gb-api.ps1`](scripts/portable/run-laptop-6gb-api.ps1), [`run-desktop-api.ps1`](scripts/portable/run-desktop-api.ps1), [`benchmark-rtx3060-api.ps1`](scripts/portable/benchmark-rtx3060-api.ps1), and [`README-PORTABLE.md`](scripts/portable/README-PORTABLE.md)):
-
 ```powershell
-# RTX 3060 6 GB Laptop — Default v4 mode (64K elastic, auto-selects strata-rtx3060.exe + IQ3_XXS + DFlash 2):
-powershell -ExecutionPolicy Bypass -File ".\scripts\portable\run-laptop-6gb-api.ps1" `
-  -ModelDir "C:\path\to\qwen4-35b-a3b"
+# Desktop 2x RTX 5060 Ti — Max-speed 128K PP2 + DFlash 2 (auto-selects strata-sm120.exe + logs every turn):
+powershell -ExecutionPolicy Bypass -File ".\scripts\portable\run-desktop-api.ps1" `
+  -ModelDir "C:\Users\Diego\Documents\Strata\Models\qwen4-tunadao" `
+  -Gpu "0,1" -LayerSplit auto -LongContext128K -Port 8080 -LogSession
 
-# 128K Mode (auto-enables MFlashKV 1.27 MiB VRAM, 0 evictions up to 128K):
+# Desktop 2x RTX 5060 Ti — Base Qwen4-35B-A3B with Adaptive-Looped v3 (commit_p1, switchable per-request via loop_mode):
+powershell -ExecutionPolicy Bypass -File ".\scripts\portable\run-desktop-api.ps1" `
+  -ModelDir "C:\Users\Diego\Documents\Strata\Models\qwen4-35b-a3b" -Model q4_k_xl `
+  -Gpu "0,1" -LayerSplit auto -LongContext128K -Port 8080 `
+  -LoopSidecar "C:\Users\Diego\Documents\Strata\Models\qwen4-35b-a3b\loop-adaptive\loop_sidecar.safetensors" `
+  -LoopMode adaptive -LoopKvMode commit_p1 -LogSession
+
+# Laptop RTX 3060 6 GB — 64K elastic or 128K auto-MFlashKV (auto-selects strata-rtx3060.exe):
 powershell -ExecutionPolicy Bypass -File ".\scripts\portable\run-laptop-6gb-api.ps1" `
   -ModelDir "C:\path\to\qwen4-35b-a3b" -LongContext128K
 
-# Optional flags: -Model q4_k_xl | -UseMtp | -KvRamOffload | -VramHeadroomMiB 384 | -HostAddr 0.0.0.0
+# Export any JSONL session log to Markdown (TPS, PP, TTFT, streaming tool_names, loop_avg_passes, errors):
+python ".\scripts\portable\export-session-log.py" ".\logs\session-YYYYMMDD-HHMMSS.jsonl" -o session_report.md
 ```
 
-- **OpenAI API:** `http://127.0.0.1:8095/v1/chat/completions` (`model: qwen4-35b-a3b-gsq-rco-iq3_xxs`)
-- **Anthropic API:** `http://127.0.0.1:8095/v1/messages` · **Responses API:** `/v1/responses` · **Web UI:** `http://127.0.0.1:8095/`
+- **OpenAI API:** `http://127.0.0.1:8080/v1/chat/completions` · **Anthropic API:** `/v1/messages` · **Responses API:** `/v1/responses` · **Web UI:** `http://127.0.0.1:8080/`
 
 ---
 
@@ -136,31 +156,29 @@ powershell -ExecutionPolicy Bypass -File ".\scripts\portable\run-laptop-6gb-api.
 
 | Branch / Tag | Contents |
 | :--- | :--- |
-| **`main`** / **`v4.0-rtx3060`** | Latest stable release (**v4 — Max-Residency Edition**) + docs & portable scripts |
-| **`upstream-main`** | Untouched mirror of the original [`Niko1221/Strata`](https://github.com/Niko1221/Strata) base commit (`7f7dda380`) for future merges |
-| `feat/qwen4-sm86-opt` | v1 engineering history (`7aef45184`) |
-| `feat/qwen4-sm86-v2` | v2 engineering history (`fc6f7556b`) |
-| `feat/qwen4-sm86-v3` | v3 engineering history (`3bab4f60c`) |
-| `feat/qwen4-sm86-v4` | v4 engineering history (`88ece975f` + docs/scripts) |
+| **`main`** / **`v5.0-sm120-desktop`** | Latest stable release (**v5 — Blackwell `sm_120` 2×5060 Ti + Adaptive-Looped v3 + Session Log**) + all v1–v4 RTX 3060 6 GB optimizations |
+| **`v4.0-rtx3060`** | Frozen v4 release tag (*RTX 3060 Max-Residency Edition*) |
+| **`upstream-main`** | Untouched mirror of the original [`Niko1221/Strata`](https://github.com/Niko1221/Strata) base commit (`7f7dda380`) |
+| `feat/qwen4-sm120-2gpu-v5` | v5 engineering history (`d107b898e` + v5 docs) |
+| `feat/qwen4-sm86-opt` / `v2` / `v3` / `v4` | Full `v1 → v4` engineering history |
 
 ---
 
 <a id="en-cost"></a>
-## 6. AI Engineering Effort, Token Usage & Equivalent API Cost (`v1 → v4`)
+## 6. AI Engineering Effort, Token Usage & Equivalent API Cost (`v1 → v5`)
 
 [🇧🇷 Ler esta seção em Português](#pt-custo) · [↑ Top Menu](#top)
 
-Measured directly from the local execution logs (`transcript.jsonl`) across all **27 agents** of this fork (1 Coordinator + 1 Stall Monitor + 3 Research Subagents + 22 Swarm Workers across `v1 → v4`):
+Measured directly from local `transcript.jsonl` execution logs across all **39 Strata-only agents** (`+20,073 / -2,740` lines across 98 files vs. `upstream-main`):
 
-| Metric | Measured / Estimated Value | Notes |
-| :--- | :--- | :--- |
-| **Calendar Span / Active Wall-Clock** | **24.5 h** span · **11.8 h** active (`708.5 min`) | `07/12 19:04 → 08/12 19:33` (excl. idle gaps > 5 min) |
-| **Total Parallel Compute** | **20.6 agent-hours** (`19.6 h` eng. + `0.96 h` monitor) | `1.66×` average parallelism across 27 agents |
-| **Total LLM Calls & Tokens** | **3,122 calls** · **742.12 M total tokens** | `28.19 M` uncached in · `710.18 M` cached in (**96.18%** hit rate) · `3.76 M` out+think |
-| **Equivalent Official Gemini 4 API Cost** | **USD 240.24** *(with 95% cache read)* | Input: USD 80.47 · Cache: USD 104.65 · Output+Think: USD 55.12 |
-| **Without Prompt Caching** | **USD 2,228.52** | Context caching saved **USD 1,988.28 (89.2%)** |
+| Scope | Agents | LLM Calls | Active Wall-Clock | Agent-Hours | Total Tokens (Cache Hit) | Equiv. Gemini 4 API Cost | Without Caching |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`v1 → v4`** *(Laptop RTX 3060 6 GB)* | 27 | 3,122 | 11.81 h | 20.57 h | 742.12 M *(96.18%)* | **USD 240.24** | USD 2,228.52 |
+| **Post-v4 Docs / Fine-tune Prep** | *(coord)* | 26 | 0.17 h | 0.17 h | 5.12 M *(90.23%)* | **USD 3.32** | USD 18.65 |
+| **`v5`** *(Desktop 2×5060 Ti + Looped)* | 14 *(12 new)* | 906 | 2.59 h | 5.07 h | 248.82 M *(96.37%)* | **USD 77.36** | USD 739.35 |
+| **TOTAL (`v1 → v5`)** | **39** | **4,054** | **14.57 h** | **25.16 h** | **996.06 M** *(96.20%)* | **USD 320.92** | **USD 2,986.52** |
 
-> Full breakdown by phase (`v1`–`v4`), model (`gemini-4-neon` / `gemini-4-hydrogen`), and top workers: [docs/RTX3060_6GB_BENCHMARKS.md#en-cost](docs/RTX3060_6GB_BENCHMARKS.md#en-cost).
+> Context caching saved **USD 2,665.60 (89.3%)** across `v1 → v5`. Full per-phase and per-model breakdowns: [v5 Desktop Report](docs/DESKTOP_SM120_V5_BENCHMARKS.md#en-cost) · [v1–v4 Laptop Report](docs/RTX3060_6GB_BENCHMARKS.md#en-cost).
 
 ---
 
@@ -169,7 +187,7 @@ Measured directly from the local execution logs (`transcript.jsonl`) across all 
 
 [🇧🇷 Ler esta seção em Português](#pt-creditos) · [↑ Top Menu](#top)
 
-Built on top of the outstanding open-source project **[Niko1221/Strata](https://github.com/Niko1221/Strata)** (MIT License — see [LICENSE](LICENSE) and [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md)). Tested models: `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, `unsloth/Qwen4-35B-A3B-UD-Q4_K_XL`, and drafter `RadixArk/Qwen4-35B-A3B-Dflash2`.
+Built on top of **[Niko1221/Strata](https://github.com/Niko1221/Strata)** (MIT License — see [LICENSE](LICENSE) and [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md)). Blackwell kernel engineering inspired by [`lxe/inference-optimization`](https://github.com/lxe/inference-optimization/). Tested models & sidecars: `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, `unsloth/Qwen4-35B-A3B-UD-Q4_K_XL`, `garciarsdiego/qwen4-tunadaodamassa-gguf`, `RadixArk/Qwen4-35B-A3B-Dflash2`, and `rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B`.
 
 ---
 ---
@@ -177,18 +195,33 @@ Built on top of the outstanding open-source project **[Niko1221/Strata](https://
 <a id="portugues"></a>
 # 🇧🇷 Português (PT-BR)
 
-> Fork pessoal de engenharia de **[Niko1221/Strata](https://github.com/Niko1221/Strata)** focado em rodar **Qwen4-35B-A3B (`GSQ-RCO-IQ3_XXS` / `UD-Q4_K_XL`) + 20B Engram + DFlash 2** em velocidade máxima e até **128K de contexto** em um **Notebook com RTX 3060 Laptop 6 GB (`sm_86`) + Intel i7-11800H (Tiger Lake AVX-512) + 64 GB DDR4 + SSD SATA**, com binário enxuto (`47,3 MB`, 0 cuBLAS em runtime) e API OpenAI / Anthropic / Responses compatível.
+> Fork pessoal de engenharia de **[Niko1221/Strata](https://github.com/Niko1221/Strata)** rodando **Qwen4-35B-A3B (`GSQ-RCO-IQ3_XXS`, `UD-Q4_K_XL` e fine-tunes `Q4_K_M-imatrix`) + 20B Engram + DFlash 2 + Adaptive-Looped Qwen4 v3** em até **128K de contexto** com dois binários dedicados Windows 11 CUDA 13.3:
+> - **Desktop (`strata-sm120.exe`, `51,89 MiB`, `sm_120a` puro + Zen 5 AVX-512/BF16):** **2× RTX 5060 Ti 16 GB** (PP2 `K=20`, 100% dos 10.240/10.240 experts em VRAM, **261,6 tok/s** Python / **4.123,6 tok/s** prefill, **16 MiB** de L2 persistente dinâmico, **Adaptive-Looped v3 + `commit_p1`** nativo e `--session-log` persistente em streaming).
+> - **Notebook (`strata-rtx3060.exe`, `45,58 MiB`, `sm_86` puro, 0 cuBLAS em runtime):** **RTX 3060 Laptop 6 GB** + Intel i7-11800H (Tiger Lake AVX-512) + 64 GB DDR4 (**91,4 tok/s** Python / **701,9 tok/s** prefill, **2.887–2.964** slots em VRAM, **128K `MFlashKV`** com 0 evictions em `1,27 MiB` de KV VRAM).
 
-> **Ir rapidamente / Quick Jump:** [🇺🇸 Voltar para English](#english) · [1. Resultados](#pt-resultados) · [2. Evolução v1→v4](#pt-evolucao) · [3. Compilar](#pt-compilar) · [4. API](#pt-api) · [5. Branches](#pt-branches) · [6. Esforço & Custo IA](#pt-custo) · [7. Créditos](#pt-creditos) · [↑ Menu Principal](#top)
+> **Ir rapidamente / Quick Jump:** [🇺🇸 Voltar para English](#english) · [1. Resultados](#pt-resultados) · [2. Evolução v1→v5](#pt-evolucao) · [3. Compilar](#pt-compilar) · [4. API & Log](#pt-api) · [5. Branches](#pt-branches) · [6. Esforço & Custo IA](#pt-custo) · [7. Créditos](#pt-creditos) · [↑ Menu Principal](#top)
 
 ---
 
 <a id="pt-resultados"></a>
-## 1. Resultados Reais Medidos na RTX 3060 Laptop 6 GB (`i7-11800H` + `64 GB DDR4`)
+## 1. Resultados Reais (Desktop 2× RTX 5060 Ti v5 & Notebook RTX 3060 6 GB v4)
 
 [🇺🇸 Read this section in English](#en-results) · [↑ Menu Principal](#top)
 
-| Cenário (`strata-rtx3060.exe`, `--no-think`) | Baseline Upstream (`#9`) | **v3 (`3bab4f60c`)** | **v4 (`88ece975f`)** | `qwen4-bare` 4.1 *(from-zero)* | `llama.cpp` 6 GB *(doc.)* |
+### 1A. Desktop — 2× RTX 5060 Ti 16 GB (`sm_120a`) + Ryzen 9 9950X + 64 GB DDR5 (`v5`, `128K k8v4`, PP2 `K=20`, DFlash 2)
+
+| Cenário (`strata-sm120.exe`, `temp=0`, `reasoning=none`) | Baseline v4 (`strata.exe`) | **v5 Padrão (`strata-sm120.exe`)** | Destaque / Observação |
+| :--- | :---: | :---: | :--- |
+| **`qwen4-tunadao` Python LRU+TTL (512t)** | `695,5` PP · `244,6` dec | **`711,2` PP · `261,6` dec** | **+7,0% decode** (`84,19%` draft acc, 10.240/10.240 slots) |
+| **`qwen4-tunadao` PT-BR Curto (128t)** | `302,6` PP · `170,7` dec | **`338,0` PP · `175,8` dec** | **+3,0% decode** · **+11,7% PP** (paridade greedy exata) |
+| **`qwen4-tunadao` Prefill 11,5K (3×4K)** | `4.083,7` PP · `175,6` dec | **`4.123,6` PP · `169,8` dec** | **+4,2% dec** vs. Braço 2 c/ mesma acc 62,8% (`Q5_0 PLE_COMPACT`) |
+| **VRAM Combinada (GPU 0 / GPU 1)** | `14.200 / 13.622 MiB` | **`13.835 / 13.416 MiB`** | **`-571 MiB` salvos** (`2.216 / 2.635 MiB` livres), **16 MiB L2 persist** (7,1×) |
+| **`Qwen4-35B-A3B` (`UD-Q4_K_XL`) + `Adaptive-Looped` v3** | Não suportado | **`267,8` (`T=1`) / `148,4` (`adaptive`) / `149,5` (`T=3`)** | **`commit_p1` economiza `936 MiB` KV VRAM**; `T=3` passa 4/4 asserts Python |
+| **Binário `sm_120a` puro / Spills CUDA** | `130,8 MiB` / `8` violações | **`51,89 MiB` / `0` violações** *(3.600 kernels)* | **62/62 ELFs `sm_120a`, 0 PTX**, 19 speed switches auto-ON |
+
+### 1B. Notebook — RTX 3060 Laptop 6 GB (`sm_86`) + i7-11800H + 64 GB DDR4 (`v4` / `v5` zero-regressão)
+
+| Cenário (`strata-rtx3060.exe`, `--no-think`) | Baseline Upstream (`#9`) | **v3 (`3bab4f60c`)** | **v4 / v5 (`d107b898e`)** | `qwen4-bare` 4.1 *(from-zero)* | `llama.cpp` 6 GB *(doc.)* |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Slots VRAM (`IQ3_XXS` 64K / 128K)** | `0` | `1.230 / 1.138` | **`2.887 / 2.895`** *(MTP: `2.964`)* | `~2.519 – 2.798` | `~0 – 500` *(≤8K)* |
 | **Decode Código Python (512 tok, DF2)** | `5,8 tok/s` | `69,2 tok/s` | **`91,4 tok/s`** *(82,6% acc)* | `31,75 tok/s` | `~8 – 15 tok/s` |
@@ -196,41 +229,33 @@ Built on top of the outstanding open-source project **[Niko1221/Strata](https://
 | **Decode Geral / PT-BR (64K)** | `5,8 tok/s` | `44,5 – 53,4 tok/s` | **`65,2 – 77,1 tok/s`** | `27,1 – 37,3 tok/s` | `~8 – 15 tok/s` |
 | **Contexto 128K (`MFlashKV`, 1,27 MiB KV)** | OOM | `38,9 tok/s` *(elastic)* | **`653,6` PP · `59,3 – 65,7` dec** *(0 evictions)* | `34,75 – 37,26 tok/s` | Inviável em 6 GB |
 | **`UD-Q4_K_XL` 64K + DFlash 2** | `5,8 tok/s` | `40,4 tok/s` *(456 slots)* | **`50,5 – 67,0 tok/s`** *(`1.409` slots, 3,09×)* | `36,18 tok/s` *(128K)* | `~8 – 15 tok/s` |
-| **Binário `sm_86-only` / Spills `sm_86`** | `135 MB` | `46,3 MB` / `0` | **`47,3 MB` / `0` spills / `0` cuBLAS runtime** | `19,5 MB` / `0` | `~55 MB` |
+| **Binário `sm_86-only` / Spills `sm_86`** | `135 MB` | `46,3 MB` / `0` | **`45,58 MiB` / `0` violações** *(3.574 kernels)* | `19,5 MB` / `0` | `~55 MB` |
 
-- **Relatório completo, metodologia, auditorias e comparativos vs. `qwen4-bare` & engines públicas:** [docs/RTX3060_6GB_BENCHMARKS.md](docs/RTX3060_6GB_BENCHMARKS.md#portugues)
-- **Painel HTML interativo (heatmap, ranking, comparador 1-contra-1 e evolução):** [docs/benchmark_dashboard.html](docs/benchmark_dashboard.html)
-- **README original do upstream (`Niko1221/Strata`):** [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md)
+- **Relatório completo Desktop v5 (PP2 vs. EP2, Adaptive-Looped v3, zero-spill, `--session-log`):** [docs/DESKTOP_SM120_V5_BENCHMARKS.md](docs/DESKTOP_SM120_V5_BENCHMARKS.md#portugues)
+- **Relatório completo Notebook RTX 3060 6 GB v1→v4 e comparativos vs. `qwen4-bare`:** [docs/RTX3060_6GB_BENCHMARKS.md](docs/RTX3060_6GB_BENCHMARKS.md#portugues)
+- **Painel HTML interativo:** [docs/benchmark_dashboard.html](docs/benchmark_dashboard.html) · **README upstream:** [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md)
 
 ---
 
 <a id="pt-evolucao"></a>
-## 2. Principais Evoluções do Fork (v1 → v4)
+## 2. Principais Evoluções do Fork (v1 → v5)
 
 [🇺🇸 Read this section in English](#en-evolution) · [↑ Menu Principal](#top)
 
-### v1 — Fundação `sm_86` + Windows SATA + Tiger Lake AVX-512 (`feat/qwen4-sm86-opt`)
-- Fix do `--ple-io ram` no Windows (substituindo `VirtualLock` em mmap frio por `VirtualAlloc` + `ReadFile` sequencial 16 MiB: `20 MB/s → 1.365 MB/s`, **58×** mais rápido).
-- Desbloqueio dos kernels AVX-512 VNNI Tiger Lake-safe (`kq512` / `q8k_avx512`) em builds CUDA.
-- Experts do MTP em host-mapped `Q4_0` (`930 → 78 MiB` VRAM) e eliminação dos spills hot-path `sm_86`.
+### v5 — *Blackwell `sm_120` Desktop + 2× GPU PP2 + Adaptive-Looped Qwen4 v3* (`feat/qwen4-sm120-2gpu-v5` → `main`)
+- **Desbloqueio de 1ª Classe da RTX 5060 Ti 16 GB (`sm_120a`) + Zen 5:** Promoção da RTX 5060 Ti (36 SMs) em `nv8211` (`sku=4`), `bw_q4` (`sku=6`, piso `64→36`), `fused_tile_rule` e `native_mmvq` 36-SM (`1,75×–2,46×` em `Q4_K`/`Q6_K` `T=4`). Persistência L2 dinâmica (**`16,00 MiB`** concedidos vs. `2,25 MiB` = **7,1×**). Preset dedicado `windows-sm120-only` (`strata-sm120.exe`, `51,89 MiB`, 62/62 ELFs `sm_120a`, 0 PTX, host `/arch:AVX512` + BF16).
+- **Cirurgia de Kernels Blackwell & 0 Spills CUDA nos 3 Presets:** Eliminados **17 spills `sm_120` (até 56 B)** em `native_gu_swiglu_kernel` + os 3 spills pré-existentes no CUDA 13.3 (`gdn_tc_scan_kernel`, `qsa_tree_compact_kv_layers_kernel`, `k_attn_prep_{q4,q8,h}` via `rope_sincosf` Cody-Waite 93-bit) mantendo `tools/cuda_spill_baseline.json` intacto. Adicionados scorer QSA em registradores (`1,56×–1,76×` em 131K ctx), GDN verify-rollback 3-barrier + `__stcs`, `gr_up75_kernel` 4 blk/SM e `dflash2_verify_trunc_mask` opt-in (`--verify-trunc-tau`).
+- **Handoff 2× RTX 5060 Ti WDDM PP2:** `commit()` assíncrono em ambos os estágios sobreposto ao `DFlash2::draft`, `SplitOverlapWorker` persistente (`STRATA_SPLIT_OVERLAP=1` padrão ON), `gather_taps` 2D coalescido, `STRATA_HANDOFF_PIPE=4` padrão no prefill WDDM, correção de `add_hc_skip` multi-GPU (`STRATA_HC_Q8=1`) e remoção do double-charge falso de `1.000 MiB` em `kDrafterMib` (`-571 MiB` de VRAM salvos).
+- **RAM/PLE `Q5_0`, Pool Zen 5 2-CCD e `Adaptive-Looped` Qwen4 v3 Nativo:** `ple_q5_0_dequant` em GPU + `gather_raw_compact` + dedup 128 tokens + fix AVX do IQ4_NL + afinidade L3 2-CCD no Ryzen 9 9950X + pin cap WDDM de 16 GiB. Integração nativa do [`rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B`](https://huggingface.co/rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B) v3 (`workspace_entry`, `cross_pass_mixers.{15,19,23,27}`, *early-exit* por síndrome HC `tau1/tau2`, `commit_p1` economizando **936 MiB** de KV VRAM, `loop_mode` e `loop_avg_passes` na API).
+- **Logger `--session-log` em Streaming & Exportador:** Logger atômico JSONL por turno (`terminal/serve/session_log.py`) registrando TPS, PP, TTFT, reasoning, draft acc, expert hit, `loop_avg_passes`, erros e **`tool_names` mesmo em `stream: true`**, junto do [`scripts/portable/export-session-log.py`](scripts/portable/export-session-log.py).
 
-### v2 — DFlash 2 em 6 GB + 64K Elastic KV + Head-Alias em RAM (`feat/qwen4-sm86-v2`)
-- **DFlash 2 (`qwen4-35b-a3b-dflash2-q4.df2p`) com codebooks `Q4_0` em RAM mapeada (`cudaHostAllocMapped`)** + staging `uint4` em SMEM (`-68,2 MiB` VRAM e **mais rápido** que em VRAM: `2,05 ms/rodada`, `0` spills).
-- **Elastic 64K KV (`--kv-grow` 4K → 64K)** com `0 MiB` de VRAM líquida nova e **RAM-shadowed `--prefill-head-alias`** em VMM de VA fixo (`34 ms` DMA PCIe, gatilho `fresh_tokens >= 512`, `0` drops de CUDA Graphs).
-- `SuffixDrafter` O(1) com re-lock local `{-1,+1,-2,+2}` e `lookup_max_t=12`, além de calibração TTFT `sm_86`.
+### v4 — *RTX 3060 Max-Residency Edition* (`feat/qwen4-sm86-v4`, tag `v4.0-rtx3060`)
+- **Arenas contíguas `NativeDense` + `STRATA_HC_Q8` (`+554 MiB` VRAM reais)**, **WMMA Ampere nativo sem `cuBLAS`** (`-248 MiB` steady / `-312 MiB` pico, `6,36×` prefill frio, `/DELAYLOAD:cublas64_13.dll`), **`MFlashKV` RAM-Tiered 128K** (`1,27 MiB` KV VRAM, `0` evictions), **NVML WDDM Guard** (`256 MiB` físicos padrão em `6g`), **CPU Pool 1-dispatch (`+21,1%` BW)**, **MTP Shortlist `65536+33` 0 MB (`+171 MiB`)** e [`tools/convert_spro_to_strp.py`](tools/convert_spro_to_strp.py).
 
-### v3 — Binário `sm_86-only` + `GSQ-RCO-IQ3_XXS` + GA106 L2 Persist (`feat/qwen4-sm86-v3`)
-- Preset **`windows-sm86-only`** (`strata-rtx3060.exe`, `-65,5%` de tamanho, **58 ELFs `sm_86` puros**, `0` PTX, `0` Blackwell).
-- Cobertura **100% AVX-512F/BW/VL/DQ/VNNI `_x4` + ZMM** para todos os tipos de `GSQ-RCO-IQ3_XXS` (`IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M` — 0 ULP, 0 Zen 5-only) e `+21,8%` de banda no pool CPU.
-- **L2 Persistence Pinning** em produção para os 3 MB L2 da GA106 (`2,25 MiB` cap, `miss=Streaming`), `gdn_step_norm` em 64 regs (1 wave nos 30 SMs) e **Bucketing DP em 3 classes** (`2,67%` waste) + realocação bucket-aware no `kvg_ensure`.
-
-### v4 — *RTX 3060 Max-Residency Edition* (`feat/qwen4-sm86-v4` → `main`)
-Inspirada na análise forense de VRAM e no intercâmbio técnico com o projeto irmão `qwen4-bare` (*from-zero*):
-- **Arenas contíguas `NativeDense` + `STRATA_HC_Q8` + `g_hc_scratch`** (`native_dense.cpp`): elimina 410 `cudaMalloc` individuais e o desperdício de granularidade de 2 MiB no WDDM (**`+554 MiB` reais salvos!**).
-- **Native Ampere `mma.sync` + `ldmatrix` + 3-stage `cp.async` WMMA sem `cuBLAS`** (`gemm.cu`) + `/DELAYLOAD:cublas64_13.dll` em `windows-sm86-only`: **`-248 MiB` VRAM steady (`-312 MiB` pico)**, **`6,36×` prefill frio** (zero JIT) e **`0` carregamento de `cublas64_13.dll` em runtime**!
-- **`MFlashKV` RAM-Tiered (`--kv-ram-offload`, automático em 128K `6g`):** apenas **`1,27 MiB` de KV VRAM** + *Deduplicated Union-Tiled PCIe Gather* com **`0` evictions** até 128K (`1.440 tok/s` PP em agulha 124K!).
-- **Economias complementares de VRAM:** `sp.reserve_taps()` lazy/ephemeral (`+80 MiB`), QSA `idx_pooled` em FP16 + RoPE on-the-fly (`+56/+112 MiB`, `qsa_select.cu` **`0/88` spills**), `Verifier` arena enxuta (`+28 MiB`), **NVML WDDM Guard** (`256 MiB` físicos padrão em `6g`) e `late_mib` recalibrado (`96 MiB`).
-- **Velocidade & MTP:** **CPU Pool 1-dispatch fusionado com `static_slices_` + 50 ms hot-spin** (`+21,1%` BW em 8c, `-100%` quant single-thread), **`Q6_K lm_head` `sm_86`** (`1,88×–1,96×` mais rápido em `B=5..8`), **`T=1` `fused_gr_read` `q8_mixed`**, **MTP Shortlist `65536+33` compartilhado (`+171 MiB` salvos, `0-ULP`)** e conversor [`tools/convert_spro_to_strp.py`](tools/convert_spro_to_strp.py).
+### v1 → v3 — *Fundação `sm_86`, DFlash 2 em 6 GB e `GSQ-RCO-IQ3_XXS`*
+- **v3 (`feat/qwen4-sm86-v3`):** Binário enxuto `windows-sm86-only`, 100% AVX-512 VNNI `_x4` Tiger Lake em todos os quants do `IQ3_XXS`, GA106 L2 persist (`2,25 MiB`), bucketing DP em 3 classes.
+- **v2 (`feat/qwen4-sm86-v2`):** DFlash 2 `Q4_0` em RAM mapeada (`-68,2 MiB` VRAM, `2,05 ms/rodada`), Elastic 64K KV (`--kv-grow`), `--prefill-head-alias` em RAM, `SuffixDrafter` O(1).
+- **v1 (`feat/qwen4-sm86-opt`):** Fix Windows `--ple-io ram` (`VirtualAlloc` + `ReadFile` 16 MiB, **58×** mais rápido), desbloqueio AVX-512 Tiger Lake e experts MTP em host-mapped.
 
 ---
 
@@ -242,43 +267,55 @@ Inspirada na análise forense de VRAM e no intercâmbio técnico com o projeto i
 Abra o **x64 Native Tools Command Prompt for VS 2022** (ou carregue `vcvars64.bat`) e escolha o preset:
 
 ```powershell
-# 1) Binário enxuto exclusivo para RTX 3060 Laptop (sm_86-real puro, 47 MB, cuBLAS delay-loaded):
+# 1) Binário Blackwell Desktop puro (RTX 5060 Ti sm_120a-real + Zen 5 AVX-512, 51,9 MiB, Adaptive-Looped v3):
+cmake --preset windows-sm120-only -S engine
+cmake --build --preset windows-sm120-only --target strata
+
+# 2) Binário Notebook enxuto (RTX 3060 sm_86-real, 45,6 MiB, cuBLAS delay-loaded, Adaptive-Looped v3):
 cmake --preset windows-sm86-only -S engine
 cmake --build --preset windows-sm86-only --target strata
 
-# 2) Binário dual-arch (RTX 3060 sm_86 + RTX 5060 Ti sm_120):
+# 3) Binário dual-arch portátil (sm_86 + sm_120/sm_120a, 132,3 MiB):
 cmake --preset windows-dual-86-120 -S engine
 cmake --build --preset windows-dual-86-120 --target strata
 
-# 3) Suítes de testes CPU (446/446 PASS):
+# 4) Testes CPU (240/240 PASS) + auditoria CUDA spills (0 violações):
 cmake --preset cpu-check-native -S engine
 cmake --build --preset cpu-check-native
 ctest --preset cpu-check-native --output-on-failure
+python tools/check_cuda_spills.py --build engine/build/windows-sm120-only
+python tools/check_cuda_spills.py --build engine/build/windows-sm86-only
 ```
 
 ---
 
 <a id="pt-api"></a>
-## 4. Como Subir a API OpenAI / Anthropic (Scripts em [`scripts/portable/`](scripts/portable/))
+## 4. Como Subir a API OpenAI / Anthropic e Log de Sessão ([`scripts/portable/`](scripts/portable/))
 
 [🇺🇸 Read this section in English](#en-api) · [↑ Menu Principal](#top)
 
-Os launchers portáteis estão versionados em [`scripts/portable/`](scripts/portable/) ([`run-laptop-6gb-api.ps1`](scripts/portable/run-laptop-6gb-api.ps1), [`run-desktop-api.ps1`](scripts/portable/run-desktop-api.ps1), [`benchmark-rtx3060-api.ps1`](scripts/portable/benchmark-rtx3060-api.ps1) e [`README-PORTABLE.md`](scripts/portable/README-PORTABLE.md)):
-
 ```powershell
-# Notebook RTX 3060 6 GB — Modo padrão v4 (64K elástico, auto-seleciona strata-rtx3060.exe + IQ3_XXS + DFlash 2):
-powershell -ExecutionPolicy Bypass -File ".\scripts\portable\run-laptop-6gb-api.ps1" `
-  -ModelDir "C:\caminho\para\qwen4-35b-a3b"
+# Desktop 2x RTX 5060 Ti — Máxima velocidade 128K PP2 + DFlash 2 (auto-seleciona strata-sm120.exe + log por turno):
+powershell -ExecutionPolicy Bypass -File ".\scripts\portable\run-desktop-api.ps1" `
+  -ModelDir "C:\Users\Diego\Documents\Strata\Models\qwen4-tunadao" `
+  -Gpu "0,1" -LayerSplit auto -LongContext128K -Port 8080 -LogSession
 
-# Modo 128K (ativa MFlashKV 1,27 MiB VRAM automaticamente, 0 evictions até 128K):
+# Desktop 2x RTX 5060 Ti — Qwen4-35B-A3B base com Adaptive-Looped v3 (commit_p1, alternável por request via loop_mode):
+powershell -ExecutionPolicy Bypass -File ".\scripts\portable\run-desktop-api.ps1" `
+  -ModelDir "C:\Users\Diego\Documents\Strata\Models\qwen4-35b-a3b" -Model q4_k_xl `
+  -Gpu "0,1" -LayerSplit auto -LongContext128K -Port 8080 `
+  -LoopSidecar "C:\Users\Diego\Documents\Strata\Models\qwen4-35b-a3b\loop-adaptive\loop_sidecar.safetensors" `
+  -LoopMode adaptive -LoopKvMode commit_p1 -LogSession
+
+# Notebook RTX 3060 6 GB — 64K elástico ou 128K auto-MFlashKV (auto-seleciona strata-rtx3060.exe):
 powershell -ExecutionPolicy Bypass -File ".\scripts\portable\run-laptop-6gb-api.ps1" `
   -ModelDir "C:\caminho\para\qwen4-35b-a3b" -LongContext128K
 
-# Opcionais: -Model q4_k_xl | -UseMtp | -KvRamOffload | -VramHeadroomMiB 384 | -HostAddr 0.0.0.0
+# Exportar log JSONL da sessão para Markdown (TPS, PP, TTFT, tool_names em streaming, loop_avg_passes, erros):
+python ".\scripts\portable\export-session-log.py" ".\logs\session-YYYYMMDD-HHMMSS.jsonl" -o relatorio_sessao.md
 ```
 
-- **OpenAI API:** `http://127.0.0.1:8095/v1/chat/completions` (`model: qwen4-35b-a3b-gsq-rco-iq3_xxs`)
-- **Anthropic API:** `http://127.0.0.1:8095/v1/messages` · **Responses API:** `/v1/responses` · **Web UI:** `http://127.0.0.1:8095/`
+- **OpenAI API:** `http://127.0.0.1:8080/v1/chat/completions` · **Anthropic API:** `/v1/messages` · **Responses API:** `/v1/responses` · **Web UI:** `http://127.0.0.1:8080/`
 
 ---
 
@@ -289,31 +326,29 @@ powershell -ExecutionPolicy Bypass -File ".\scripts\portable\run-laptop-6gb-api.
 
 | Branch / Tag | Conteúdo |
 | :--- | :--- |
-| **`main`** / **`v4.0-rtx3060`** | Versão estável mais recente (**v4 — Max-Residency Edition**) + docs e scripts |
-| **`upstream-main`** | Espelho intacto do commit base do upstream [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (`7f7dda380`) para futuros merges |
-| `feat/qwen4-sm86-opt` | Histórico v1 (`7aef45184`) |
-| `feat/qwen4-sm86-v2` | Histórico v2 (`fc6f7556b`) |
-| `feat/qwen4-sm86-v3` | Histórico v3 (`3bab4f60c`) |
-| `feat/qwen4-sm86-v4` | Histórico v4 (`88ece975f` + docs/scripts) |
+| **`main`** / **`v5.0-sm120-desktop`** | Versão estável mais recente (**v5 — Blackwell `sm_120` 2×5060 Ti + Adaptive-Looped v3 + Session Log**) + todas as otimizações RTX 3060 6 GB (v1–v4) |
+| **`v4.0-rtx3060`** | Tag congelada da v4 (*RTX 3060 Max-Residency Edition*) |
+| **`upstream-main`** | Espelho intacto do commit base do upstream [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (`7f7dda380`) |
+| `feat/qwen4-sm120-2gpu-v5` | Histórico da v5 (`d107b898e` + docs v5) |
+| `feat/qwen4-sm86-opt` / `v2` / `v3` / `v4` | Histórico completo `v1 → v4` |
 
 ---
 
 <a id="pt-custo"></a>
-## 6. Esforço de Engenharia IA, Uso de Tokens e Custo Equivalente na API (`v1 → v4`)
+## 6. Esforço de Engenharia IA, Uso de Tokens e Custo Equivalente na API (`v1 → v5`)
 
 [🇺🇸 Read this section in English](#en-cost) · [↑ Menu Principal](#top)
 
-Medido diretamente nos logs locais de execução (`transcript.jsonl`) de todos os **27 agentes** deste fork (1 Coordenador + 1 Monitor de Stall + 3 Subagentes de Pesquisa + 22 Workers de Swarm nas fases `v1 → v4`):
+Medido diretamente nos logs locais (`transcript.jsonl`) de todos os **39 agentes exclusivos do fork Strata** (`+20.073 / -2.740` linhas em 98 arquivos vs. `upstream-main`):
 
-| Métrica | Valor Medido / Estimado | Observação |
-| :--- | :--- | :--- |
-| **Janela / Tempo Ativo (*Wall-Clock*)** | **24,5 h** totais · **11,8 h** ativos (`708,5 min`) | `07/12 19:04 → 08/12 19:33` (descontando pausas > 5 min) |
-| **Esforço Paralelo Total** | **20,6 horas-agente** (`19,6 h` eng. + `0,96 h` monitor) | `1,66×` paralelismo médio em 27 agentes |
-| **Chamadas de LLM & Tokens** | **3.122 chamadas** · **742,12 M tokens totais** | `28,19 M` input novo · `710,18 M` cache (**96,18%** *hit rate*) · `3,76 M` output+think |
-| **Custo Equivalente API Gemini 4** | **USD 240,24** *(com leitura de cache 95%)* | Input: USD 80,47 · Cache: USD 104,65 · Output+Think: USD 55,12 |
-| **Sem Prompt Caching** | **USD 2.228,52** | O cache de contexto economizou **USD 1.988,28 (89,2%)** |
+| Escopo | Agentes | Chamadas LLM | Wall-Clock Ativo | Horas-Agente | Tokens Totais (Cache Hit) | Custo API Gemini 4 Est. | Sem Cache |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`v1 → v4`** *(Notebook RTX 3060 6 GB)* | 27 | 3.122 | 11,81 h | 20,57 h | 742,12 M *(96,18%)* | **USD 240,24** | USD 2.228,52 |
+| **Pós-v4 Docs / Prep Fine-tune** | *(coord)* | 26 | 0,17 h | 0,17 h | 5,12 M *(90,23%)* | **USD 3,32** | USD 18,65 |
+| **`v5`** *(Desktop 2×5060 Ti + Looped)* | 14 *(12 novos)* | 906 | 2,59 h | 5,07 h | 248,82 M *(96,37%)* | **USD 77,36** | USD 739,35 |
+| **TOTAL (`v1 → v5`)** | **39** | **4.054** | **14,57 h** | **25,16 h** | **996,06 M** *(96,20%)* | **USD 320,92** | **USD 2.986,52** |
 
-> Detalhamento completo por fase (`v1`–`v4`), modelo (`gemini-4-neon` / `gemini-4-hydrogen`) e maiores workers: [docs/RTX3060_6GB_BENCHMARKS.md#pt-custo](docs/RTX3060_6GB_BENCHMARKS.md#pt-custo).
+> O cache de contexto economizou **USD 2.665,60 (89,3%)** ao longo da `v1 → v5`. Detalhamento completo por fase e modelo: [Relatório Desktop v5](docs/DESKTOP_SM120_V5_BENCHMARKS.md#pt-custo) · [Relatório Notebook v1–v4](docs/RTX3060_6GB_BENCHMARKS.md#pt-custo).
 
 ---
 
@@ -322,4 +357,4 @@ Medido diretamente nos logs locais de execução (`transcript.jsonl`) de todos o
 
 [🇺🇸 Read this section in English](#en-credits) · [↑ Menu Principal](#top)
 
-Baseado no excelente projeto open-source **[Niko1221/Strata](https://github.com/Niko1221/Strata)** (licença MIT — veja [LICENSE](LICENSE) e [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md)). Modelos testados: `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, `unsloth/Qwen4-35B-A3B-UD-Q4_K_XL` e drafter `RadixArk/Qwen4-35B-A3B-Dflash2`.
+Baseado no excelente projeto open-source **[Niko1221/Strata](https://github.com/Niko1221/Strata)** (licença MIT — veja [LICENSE](LICENSE) e [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md)). Otimizações de kernels Blackwell inspiradas em [`lxe/inference-optimization`](https://github.com/lxe/inference-optimization/). Modelos e sidecars testados: `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, `unsloth/Qwen4-35B-A3B-UD-Q4_K_XL`, `garciarsdiego/qwen4-tunadaodamassa-gguf`, `RadixArk/Qwen4-35B-A3B-Dflash2` e `rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B`.

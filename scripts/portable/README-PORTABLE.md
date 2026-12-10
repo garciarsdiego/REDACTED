@@ -1,18 +1,20 @@
-# Strata v4 Qwen4-35B-A3B Portable Package ("RTX 3060 Max-Residency Edition")
+# Strata v5 Qwen4-35B-A3B Portable Package ("Blackwell sm_120 Desktop + RTX 3060 6 GB Max-Residency Edition")
 
-Self-contained portable distribution of our `feat/qwen4-sm86-v4` fork of [Niko1221/Strata](https://github.com/Niko1221/Strata), engineered for maximum VRAM expert residency and zero-eviction 128K context running **Qwen4-35B-A3B** (`GSQ-RCO-IQ3_XXS` and `UD-Q4_K_XL`) with **DFlash2** or **0-MiB MTP shortlist** speculative decoding on a **6 GB VRAM Laptop** (RTX 3060 Laptop `sm_86`, Intel Core i7-11800H Tiger Lake AVX-512F/BW/VL/DQ/VNNI + WAITPKG, 64 GB DDR4-3200, SATA SSD with zero SSD streaming during inference) as well as **Desktop Blackwell GPUs** (RTX 5060 Ti 16 GB `sm_120`).
+Self-contained portable distribution of our `v5.0-sm120-desktop` (`main` / `feat/qwen4-sm120-2gpu-v5`) fork of [Niko1221/Strata](https://github.com/Niko1221/Strata), shipping dedicated CUDA 13.3 static-runtime binaries for both **Desktop Blackwell (`2× RTX 5060 Ti 16 GB sm_120a` + Ryzen 9 9950X Zen 5 + Adaptive-Looped Qwen4 v3)** and **6 GB VRAM Laptops (`RTX 3060 Laptop sm_86` + Intel i7-11800H Tiger Lake AVX-512)**, plus persistent streaming `--session-log` + Markdown exporter.
 
 ## Contents
 
-- `strata-rtx3060.exe` (**`47.30 MB` / `45.11 MiB`**, `-65.5%` vs dual-arch) — Dedicated **`sm_86`-only** CUDA 13.3 static-runtime binary for RTX 3060 (`strata 0.1.75.2`, `q4_lite` geometry; **`58 sm_86` ELFs ONLY**, `0 sm_120`, `0 sm_120a`, `0 PTX`, `0` cuBLASLt/MXFP8 dead code; eager imports ONLY `KERNEL32.dll` and `ADVAPI32.dll` with **`cublas64_13.dll` strictly delay-loaded**; **`0` CUDA spill violations** across all `3,188` kernels; **0 Zen 5-only / AVX512-BF16 / FP16 / AMX / VEX-AVXVNNI instructions** across `1,957,562` `.text` instructions — 100% Tiger Lake i7-11800H safe, with CPUID-guarded WAITPKG `umonitor`/`umwait`).
-- `strata.exe` (**`137.21 MB` / `130.85 MiB`**) — Dual-arch CUDA 13.3 static-runtime binary (`58 sm_86`, `58 sm_120`, `4 sm_120a` ELFs) for Desktop RTX 5060 Ti (`sm_120`) and cross-GPU fallback.
+- `strata-sm120.exe` (**`51.89 MiB`**) — Dedicated **`sm_120a`-only** Blackwell + Zen 5 (`/arch:AVX512` + `AVX512_BF16`) binary (`62 × sm_120a` ELFs ONLY, `0 sm_86`, `0 PTX`, `STRATA_WITH_LOOP=1`, **`0` CUDA spill violations** across all `3,600` kernels, dynamic `16.00 MiB` L2 persist, 36-SM `native_mmvq`, `Q5_0 PLE_COMPACT`). Auto-selected by `run-desktop-api.ps1` on pure `12.x` GPUs.
+- `strata-rtx3060.exe` (**`45.58 MiB`**) — Dedicated **`sm_86`-only** binary for RTX 3060 Laptop (`58 × sm_86` ELFs ONLY, `0 sm_120`, `0 PTX`, `STRATA_WITH_LOOP=1`, hard imports ONLY `KERNEL32.dll` + `ADVAPI32.dll` with **`cublas64_13.dll` strictly `/DELAYLOAD`**, **`0` CUDA spill violations** across all `3,574` kernels; 100% Tiger Lake i7-11800H safe). Auto-selected by `run-laptop-6gb-api.ps1` on `sm_86`.
+- `strata.exe` (**`132.32 MiB`**) — Dual-arch portable binary (`sm_86` + `sm_120`/`sm_120a`, `STRATA_WITH_LOOP=1`, **`0` CUDA spill violations** across all `7,178` entries) for mixed-GPU setups or `-UseDualArch`.
+- `export-session-log.py` — Converts `--session-log` JSONL files (capturing TPS, PP, TTFT, reasoning tokens, draft acc, expert hit, `loop_avg_passes`, errors, and streamed `tool_names`) into Markdown reports (`-o report.md`) or `--json`.
 - `cublas64_13.dll`, `cublasLt64_13.dll` — Bundled CUDA 13.3 cuBLAS runtime DLLs (`binary_deps.py` PASS + clean-`PATH` `C:\Windows\System32` launch PASS on both binaries; zero CUDA Toolkit or VC++ Redistributable installs required).
 - `qwen4-35b-a3b-dflash2-q4.df2p` (`212.34 MiB`) — Packed Q4_0 DFlash2 speculative drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`, `--q4_0 --q4_0-selector`, 81 tensors, 5 layers, taps `19,23,27,31,35`).
 - `expert-profile-40x256.iq3xxs.calibrated.bin` (`81,944 B`) — Bundled Strata `STRP` v1 calibrated routing profile for `GSQ-RCO-IQ3_XXS` so even if a user did not copy a profile into `iq3_xxs\`, the ExpertCache starts hot from token 0.
 - `draft_vocab_latin.bin` (`248 KB`) — Optional 62,102-token Latin pruned draft vocabulary (default uses `STRATA_DF2_HEAD=native` for full 248K multilingual/code coverage at 0 extra head VRAM).
 - `server/` — Self-contained Strata OpenAI/Anthropic-compatible HTTP API server (`serve/server.py`, `strata_control/drafting.py`, `tools/`).
 - `run-laptop-6gb-api.ps1` — Drive-letter-independent 6 GB Laptop launcher with `-Model auto|iq3_xxs|q4_k_xl`, automatic `strata-rtx3060.exe` selection on `sm_86` (auto-fallback to `strata.exe` on other GPUs or `-UseDualArch`), NVML **`256 MiB`** default physical WDDM headroom (`-VramHeadroomMiB`, `128..4096`), **`-LongContext128K`** auto-MFlashKV (`~1.27 MiB` KV VRAM, 0 ExpertCache evictions on both `iq3_xxs` and `q4_k_xl`), opt-in `-KvRamOffload` / `-NoKvRamOffload`, `-UseMtp` (`--mtp-shortlist 65536`, `0 MiB` `dhead_`), DFlash2 + `lookup=12`, RAM-shadowed `--prefill-head-alias`, `--ple-io ram`, and 12 GiB RAM prefix cache.
-- `run-desktop-api.ps1` — 16 GB+ Desktop launcher (`strata.exe`) with `-Model auto|iq3_xxs|q4_k_xl`, `-LongContext128K`, `-KvRamOffload` / `-NoKvRamOffload`, `-VramHeadroomMiB` (`384` desktop / `256` under `-Simulate6GB`), `-UseMtp`, and `-Simulate6GB`.
+- `run-desktop-api.ps1` — Desktop launcher auto-selecting `strata-sm120.exe` on pure Blackwell `12.x` GPUs (`-UseDualArch` fallback to `strata.exe`), supporting `-Gpu "0,1" -LayerSplit auto` (2× GPU PP2), `-Topology layer_split|peer_device`, custom fine-tune GGUF/PLE (`-PleGguf`, `-ModelName`, `ple-source.txt`), **Adaptive-Looped Qwen4 v3** (`-LoopSidecar`, `-LoopMode off|adaptive|max_depth`, `-LoopTau1`, `-LoopTau2`, `-LoopKvMode commit_p1|per_pass`), and persistent streaming session logs (`-LogSession`, `-SessionLog <path>`).
 - `requirements-server.txt`, `notices/nvidia-cuda-runtime.txt`, `LICENSE`.
 
 ## Prerequisites & Copying `GSQ-RCO-IQ3_XXS`
@@ -57,17 +59,33 @@ Self-contained portable distribution of our `feat/qwen4-sm86-v4` fork of [Niko12
 .\run-laptop-6gb-api.ps1 -Gpu 0 -Port 8095 -LongContext128K -NoKvRamOffload -UseDualArch
 ```
 
-### Desktop (RTX 5060 Ti 16 GB `sm_120`)
+### Desktop (2× RTX 5060 Ti 16 GB `sm_120a`, Ryzen 9 9950X, 64 GB DDR5)
 
 ```powershell
-# Default v4: auto-detects GSQ-RCO-IQ3_XXS (10,240/10,240 100% VRAM residency!) on GPU 1 with 384 MiB WDDM headroom
-.\run-desktop-api.ps1 -Gpu 1 -Port 8095
+# Default v5 on 2x RTX 5060 Ti (auto-selects strata-sm120.exe, 128K k8v4, PP2 K=20, DFlash 2, 100% VRAM experts + session log):
+.\run-desktop-api.ps1 -ModelDir "C:\Users\Diego\Documents\Strata\Models\qwen4-tunadao" `
+  -Gpu "0,1" -LayerSplit auto -LongContext128K -Port 8080 -LogSession
 
-# 128K long context, opt-in MFlashKV, or simulated 6 GB laptop cap
+# Base Qwen4-35B-A3B (UD-Q4_K_XL) with native Adaptive-Looped v3 (commit_p1 saves 936 MiB KV VRAM):
+.\run-desktop-api.ps1 -ModelDir "C:\Users\Diego\Documents\Strata\Models\qwen4-35b-a3b" -Model q4_k_xl `
+  -Gpu "0,1" -LayerSplit auto -LongContext128K -Port 8080 `
+  -LoopSidecar "C:\Users\Diego\Documents\Strata\Models\qwen4-35b-a3b\loop-adaptive\loop_sidecar.safetensors" `
+  -LoopMode adaptive -LoopKvMode commit_p1 -LogSession
+
+# Export session log JSONL to Markdown report (TPS, PP, TTFT, streaming tool_names, loop_avg_passes, errors):
+python .\export-session-log.py .\logs\session-YYYYMMDD-HHMMSS.jsonl -o session_report.md
+
+# Single GPU 16 GB or simulated 6 GB laptop cap:
 .\run-desktop-api.ps1 -Gpu 1 -Port 8095 -LongContext128K
-.\run-desktop-api.ps1 -Gpu 1 -Port 8095 -Simulate6GB
 .\run-desktop-api.ps1 -Gpu 1 -Port 8095 -Simulate6GB -LongContext128K
 ```
+
+## What's New in v5 ("Blackwell `sm_120` Desktop + 2× GPU PP2 + Adaptive-Looped Qwen4 v3")
+
+- **`strata-sm120.exe` (`51.89 MiB`, 62/62 pure `sm_120a` ELFs, 0 PTX, 0 spills across 3,600 kernels):** First-class 36-SM RTX 5060 Ti unlock (`nv8211 sku=4`, `bw_q4 sku=6`, 36-SM `native_mmvq` `1.75×–2.46×` on `Q4_K`/`Q6_K`), dynamic `16.00 MiB` L2 persistence (7.1× old cap), register-resident QSA block scorer (`1.56×–1.76×` at 131K), 3-barrier + `__stcs` GDN rollback, 0-spill `native_gu_swiglu_kernel` (17 `sm_120` spills eliminated), and `gr_up75_kernel` 4 blk/SM occupancy.
+- **2× RTX 5060 Ti WDDM PP2 (`K=20`) Speedups & `-571 MiB` VRAM Saved:** Per-stage async `commit()` overlapping `DFlash2::draft`, persistent `SplitOverlapWorker` (`STRATA_SPLIT_OVERLAP=1` default ON), coalesced 2D `gather_taps`, `STRATA_HANDOFF_PIPE=4` WDDM prefill default, GPU `ple_q5_0_dequant` + `gather_raw_compact`, 16 GiB WDDM pin cap, and fixed `1,000 MiB` false draft-head reserve (`qwen4-tunadao` `128K k8v4`: **261.6 tok/s** Python +7.0%, **175.8 tok/s** PT-BR +3.0%, **4,123.6 tok/s** 11.5K PP, `13,835 / 13,416 MiB` VRAM).
+- **Native `Adaptive-Looped-Qwen4-35B-A3B` v3 + `commit_p1`:** Full `workspace_entry` + sparse `cross_pass_mixers.{15,19,23,27}` + 4-stream HC syndrome early-exit (`tau1=2.536153`, `tau2=2.607781`) + `commit_p1` saving **936 MiB** KV VRAM, controllable per-request via `loop_mode: "off" | "adaptive" | "max_depth"` and reported via `loop_avg_passes`.
+- **Persistent Streaming `--session-log` + `export-session-log.py`:** Atomic per-turn JSONL logger capturing `tool_names` even across `stream: true` deltas, TPS, PP, TTFT, reasoning tokens, draft acc, expert hit, `loop_avg_passes`, and errors.
 
 ## What's New in v4 ("RTX 3060 Max-Residency Edition", Tier 1 + Tier 2)
 
