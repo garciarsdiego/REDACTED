@@ -42,6 +42,7 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <memory>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -102,7 +103,7 @@ struct VerifyHits {
 
 class Verifier {
 public:
-    Verifier() = default;
+    Verifier();
     ~Verifier();
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
@@ -396,6 +397,15 @@ public:
     /// the session from another stream or the host afterwards (a new request, a checkpoint, a snapshot, the prompt
     /// path, the end of a run) calls wait_commit() first.  STRATA_COMMIT_SYNC=1 keeps the wait.
     static void set_commit_async(bool on);
+    /// Layer split: allow async commit on the final stage (next_ == nullptr) so its commit overlaps DFlash2/MTP
+    /// drafting on the final GPU.  STRATA_COMMIT_SYNC=1 always forces synchronous commits.
+    static void set_commit_async_last_stage(bool on);
+    /// Layer split: allow async commit on distinct-GPU stages (final stage, plus earlier stages when `all_stages`
+    /// is true; each stage's next window orders behind its commit on cs_ via commit_done_ with zero host sync,
+    /// and wait_commit() drains every stage in the chain).  STRATA_COMMIT_ASYNC_SPLIT=0|last|1 overrides.
+    static void set_commit_async_split(bool on, bool all_stages = true);
+    /// Per-stage async commit override: -1 = global/env policy (default), 0 = force sync, 1 = allow async.
+    void set_stage_commit_async(int mode) { stage_commit_async_ = mode; }
     /// Waits for the last commit graph when commit() did not (an event recorded after it, not the whole device);
     /// false with `err` when it failed.  Free when nothing is pending.
     bool wait_commit(std::string& err);
@@ -708,9 +718,11 @@ private:
     bool handoff_failed(std::string& err) const;   ///< the bounded hand-off wait timed out in the last window
     int prelaunched_ = 0;                ///< prelaunch ran for a window of this size: run skips staging + launch
     /// The overlapped split: stage this window's inputs and launch its graph now (the graph waits on the hand-off
-    /// flag); `run` then only serves the host side.  Called on a helper thread while the previous stage runs.
+    /// flag); `run` then only serves the host side.  Called on a persistent helper thread while the previous stage runs.
     bool prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err);
     bool chain_overlap() const;          ///< this stage hands off through a flag to a next stage that waits on it
+    struct SplitOverlapWorker;           ///< persistent worker thread for STRATA_SPLIT_OVERLAP=1 (lazily created)
+    std::unique_ptr<SplitOverlapWorker> split_worker_;
     Verifier* next_ = nullptr;
     void* next_user_ = nullptr;
 #ifdef STRATA_WITH_LOOP
@@ -845,6 +857,12 @@ private:
     float* tap_scratch_ = nullptr;                ///< one row's streams, [hc][n_embd]
     cudaStream_t tap_cs_ = nullptr;               ///< gather_taps: this stage's copies of its taps (lazily created on device_)
     cudaEvent_t tap_ev_ = nullptr;
+    float* tap_stage_h_ = nullptr;                ///< gather_taps (no P2P): pinned host staging [max_t][n_taps][n_embd]
+    size_t tap_stage_bytes_ = 0;
+    cudaEvent_t tap_stage_ev_ = nullptr;          ///< recorded on landing_device wait_stream after H2D from tap_stage_h_
+    int tap_stage_ev_dev_ = -1;
+    int tap_p2p_dev_ = -1;                        ///< cached P2P peer device (-1 = unchecked)
+    bool tap_p2p_ok_ = false;                     ///< cached P2P access result for tap_p2p_dev_
     float* h_tap_ = nullptr;     float* m_tap_ = nullptr;       ///< the mapped copy of tap_dev_
     std::FILE* tap_file_ = nullptr;
     bool tap_split_ = false;                      ///< STRATA_TAP_FILE on a layer split - this (first) stage gathers the chain's taps to the host
@@ -881,6 +899,9 @@ private:
     void pcie_balance_window(int64_t steps, int G);
     cudaEvent_t commit_done_ = nullptr;   // recorded after an async commit (set_commit_async); see wait_commit
     bool commit_pending_ = false;
+    int stage_commit_async_ = -1;         // -1 = global/env policy, 0 = force sync, 1 = allow async
+    bool wait_commit_self(std::string& err);
+    bool commit_async_active() const;
     cudaStream_t copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)
     using FlagSet = strata::core::FlagRaise;
 #ifdef STRATA_WITH_LOOP

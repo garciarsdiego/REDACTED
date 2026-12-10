@@ -287,12 +287,15 @@ public:
 
     /// LAYER SPLIT (multi-GPU): this prompt path runs layers [layer_begin, layer_end) (-1: to the last) on the
     /// device `init` runs on.  A stage that does not start at layer 0 reads each chunk's residual rows from the
-    /// previous stage instead of embedding the tokens; a stage that does not end at the last layer copies its rows
-    /// to pinned host buffers (two, allocated by `init`) and runs `next` on them - on a thread, so the next stage
-    /// reads chunk c while this one reads chunk c + 1.  `on_chunk` belongs on the last stage.  Set before `init`.
+    /// previous stage instead of embedding the tokens; a stage that does not end at the last layer hands its rows
+    /// to `next` on a persistent pinned worker thread (async P2P when cudaDeviceCanAccessPeer holds; otherwise
+    /// STRATA_HANDOFF_PIPE=4 pieced pinned D2H/H2D by default on Windows CUDA WDDM, =0 for blocking A/B), so the
+    /// next stage reads chunk c while this one reads chunk c + 1.  `on_chunk` belongs on the last stage.  Set before `init`.
     void set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next) {
         stage_lb_ = layer_begin; stage_le_ = layer_end; next_ = next;
     }
+    /// Resolved STRATA_HANDOFF_PIPE piece count (4 by default on Windows CUDA WDDM; 0 when disabled or non-WDDM unset).
+    static int handoff_pipe_default_pieces();
 
 #ifdef STRATA_WITH_LOOP
     /// CYCLIC LAYER SPLIT (a looped adapter with a stage boundary inside its recurrent core): `paths[s]` is stage s's
