@@ -29,12 +29,13 @@
 #include <vector>
 #include <stdexcept>
 
-#if defined(__AVX__) && !defined(__AVX2__)
+#if defined(__AVX512F__) || defined(__AVX2__) || defined(__AVX__) || defined(__SSE4_1__) || \
+    (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))
 #include <immintrin.h>
 #endif
 
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-#include <xmmintrin.h>
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)
+#include <intrin.h>
 #endif
 
 #if defined(_WIN32)
@@ -138,25 +139,113 @@ void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const 
 
 namespace {
 const int8_t kIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__) && \
+    !defined(__AVX512F__) && !defined(__AVX2__) && !defined(__AVX__)
+#define STRATA_PLE_RUNTIME_SIMD 1
+#define STRATA_PLE_NOINLINE __declspec(noinline)
+enum class PleSimdTier : int { Scalar = 0, Sse41 = 1, Avx2 = 2, Avx512 = 3 };
+PleSimdTier detect_ple_simd_tier() {
+    static const PleSimdTier tier = [] {
+        int r0[4] = {0, 0, 0, 0};
+        __cpuidex(r0, 0, 0);
+        if (r0[0] < 1) return PleSimdTier::Scalar;
+        int r1[4] = {0, 0, 0, 0};
+        __cpuidex(r1, 1, 0);
+        const bool sse41 = ((r1[2] >> 19) & 1) != 0;
+        const bool ssse3 = ((r1[2] >> 9) & 1) != 0;
+        const bool osxsave = ((r1[2] >> 27) & 1) != 0;
+        const bool avx = ((r1[2] >> 28) & 1) != 0;
+        if (!sse41 || !ssse3) return PleSimdTier::Scalar;
+        if (osxsave && avx && r0[0] >= 7) {
+            const unsigned long long xcr0 = _xgetbv(0);
+            const bool ymm_ok = (xcr0 & 0x6ull) == 0x6ull;
+            const bool zmm_ok = (xcr0 & 0xE6ull) == 0xE6ull;
+            int r7[4] = {0, 0, 0, 0};
+            __cpuidex(r7, 7, 0);
+            const bool avx2 = ((r7[1] >> 5) & 1) != 0;
+            const bool avx512f = ((r7[1] >> 16) & 1) != 0;
+            if (zmm_ok && avx512f) return PleSimdTier::Avx512;
+            if (ymm_ok && avx2) return PleSimdTier::Avx2;
+        }
+        return PleSimdTier::Sse41;
+    }();
+    return tier;
 }
+#else
+#define STRATA_PLE_RUNTIME_SIMD 0
+#define STRATA_PLE_NOINLINE
+#endif
 
-int iq4nl_code(int code) { return kIq4Nl[code & 15]; }
-
-void iq4nl_dequant_row(const uint8_t* row, float* out160) {
+STRATA_PLE_NOINLINE void iq4nl_dequant_row_scalar(const uint8_t* row, float* out160) {
     for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
         const uint8_t* blk = row + (size_t) b * 18;
         uint16_t dbits;
         std::memcpy(&dbits, blk, 2);
         const float d = f32_from_f16(dbits);
         const uint8_t* qs = blk + 2;
-        // The halves use the same scalar multiply order, including signed zero and non-finite scales.
-#if defined(__AVX__) && !defined(__AVX2__)
-        const __m128i table = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kIq4Nl));
-        const __m128i mask = _mm_set1_epi8(15);
-        const __m128i codes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs));
+        // SPLIT HALVES: qs[j] holds elements j and j+16, not 2j and 2j+1.
+        for (int j = 0; j < 16; ++j) {
+            out160[b * 32 + j] = d * (float) kIq4Nl[qs[j] & 0x0F];
+            out160[b * 32 + j + 16] = d * (float) kIq4Nl[qs[j] >> 4];
+        }
+    }
+}
+
+#if defined(__AVX512F__) || STRATA_PLE_RUNTIME_SIMD
+STRATA_PLE_NOINLINE void iq4nl_dequant_row_avx512(const uint8_t* row, float* out160) {
+    const __m128i table = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kIq4Nl));
+    const __m128i mask = _mm_set1_epi8(15);
+    for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+        const uint8_t* blk = row + (size_t) b * 18;
+        uint16_t dbits;
+        std::memcpy(&dbits, blk, 2);
+        const __m512 scale = _mm512_set1_ps(f32_from_f16(dbits));
+        const __m128i codes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 2));
+        const __m128i lo8 = _mm_shuffle_epi8(table, _mm_and_si128(codes, mask));
+        const __m128i hi8 = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(codes, 4), mask));
+        _mm512_storeu_ps(out160 + b * 32, _mm512_mul_ps(scale, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo8))));
+        _mm512_storeu_ps(out160 + b * 32 + 16, _mm512_mul_ps(scale, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi8))));
+    }
+}
+#endif
+
+#if defined(__AVX2__) || STRATA_PLE_RUNTIME_SIMD
+STRATA_PLE_NOINLINE void iq4nl_dequant_row_avx2(const uint8_t* row, float* out160) {
+    const __m128i table = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kIq4Nl));
+    const __m128i mask = _mm_set1_epi8(15);
+    for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+        const uint8_t* blk = row + (size_t) b * 18;
+        uint16_t dbits;
+        std::memcpy(&dbits, blk, 2);
+        const __m256 scale = _mm256_set1_ps(f32_from_f16(dbits));
+        const __m128i codes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 2));
+        const __m128i lo8 = _mm_shuffle_epi8(table, _mm_and_si128(codes, mask));
+        const __m128i hi8 = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(codes, 4), mask));
+        _mm256_storeu_ps(out160 + b * 32,
+                         _mm256_mul_ps(scale, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo8))));
+        _mm256_storeu_ps(out160 + b * 32 + 8,
+                         _mm256_mul_ps(scale, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo8, 8)))));
+        _mm256_storeu_ps(out160 + b * 32 + 16,
+                         _mm256_mul_ps(scale, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi8))));
+        _mm256_storeu_ps(out160 + b * 32 + 24,
+                         _mm256_mul_ps(scale, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi8, 8)))));
+    }
+}
+#endif
+
+#if defined(__AVX__) || defined(__SSE4_1__) || STRATA_PLE_RUNTIME_SIMD
+STRATA_PLE_NOINLINE void iq4nl_dequant_row_sse41(const uint8_t* row, float* out160) {
+    const __m128i table = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kIq4Nl));
+    const __m128i mask = _mm_set1_epi8(15);
+    for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+        const uint8_t* blk = row + (size_t) b * 18;
+        uint16_t dbits;
+        std::memcpy(&dbits, blk, 2);
+        const __m128 scale = _mm_set1_ps(f32_from_f16(dbits));
+        const __m128i codes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 2));
         __m128i lo = _mm_shuffle_epi8(table, _mm_and_si128(codes, mask));
         __m128i hi = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(codes, 4), mask));
-        const __m128 scale = _mm_set1_ps(d);
         for (int j = 0; j < 16; j += 4) {
             _mm_storeu_ps(out160 + b * 32 + j,
                           _mm_mul_ps(scale, _mm_cvtepi32_ps(_mm_cvtepi8_epi32(lo))));
@@ -165,14 +254,152 @@ void iq4nl_dequant_row(const uint8_t* row, float* out160) {
             lo = _mm_srli_si128(lo, 4);
             hi = _mm_srli_si128(hi, 4);
         }
-#else
-        // SPLIT HALVES: qs[j] holds elements j and j+16, not 2j and 2j+1.
-        for (int j = 0; j < 16; ++j) {
-            out160[b * 32 + j] = d * (float) kIq4Nl[qs[j] & 0x0F];
-            out160[b * 32 + j + 16] = d * (float) kIq4Nl[qs[j] >> 4];
-        }
-#endif
     }
+}
+#endif
+
+STRATA_PLE_NOINLINE void q5_0_dequant_row_scalar(const uint8_t* row, float* out160) {
+    for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+        strata::dequantize_q5_0(row + (size_t) b * 22, out160 + b * 32);
+    }
+}
+
+#if defined(__AVX512F__) || STRATA_PLE_RUNTIME_SIMD
+STRATA_PLE_NOINLINE void q5_0_dequant_row_avx512(const uint8_t* row, float* out160) {
+    const __m128i mask15 = _mm_set1_epi8(15);
+    const __m512i v16 = _mm512_set1_epi32(16);
+    for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+        const uint8_t* blk = row + (size_t) b * 22;
+        uint16_t dbits;
+        uint32_t qh;
+        std::memcpy(&dbits, blk, 2);
+        std::memcpy(&qh, blk + 2, 4);
+        const __m512 scale = _mm512_set1_ps(f32_from_f16(dbits));
+        const __m128i codes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 6));
+        const __m512i lo4 = _mm512_cvtepu8_epi32(_mm_and_si128(codes, mask15));
+        const __m512i hi4 = _mm512_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(codes, 4), mask15));
+        // bit==1: (lo4 | 16) - 16 = lo4; bit==0: lo4 - 16
+        const __mmask16 mlo = (const __mmask16) (~(qh & 0xFFFFu));
+        const __mmask16 mhi = (const __mmask16) (~(qh >> 16));
+        const __m512i lo_q = _mm512_mask_sub_epi32(lo4, mlo, lo4, v16);
+        const __m512i hi_q = _mm512_mask_sub_epi32(hi4, mhi, hi4, v16);
+        _mm512_storeu_ps(out160 + b * 32, _mm512_mul_ps(_mm512_cvtepi32_ps(lo_q), scale));
+        _mm512_storeu_ps(out160 + b * 32 + 16, _mm512_mul_ps(_mm512_cvtepi32_ps(hi_q), scale));
+    }
+}
+#endif
+
+#if defined(__AVX2__) || STRATA_PLE_RUNTIME_SIMD
+STRATA_PLE_NOINLINE void q5_0_dequant_row_avx2(const uint8_t* row, float* out160) {
+    const __m128i mask15 = _mm_set1_epi8(15);
+    const __m128i shuf_lo = _mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+    const __m128i shuf_hi = _mm_setr_epi8(2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
+    const __m128i bitmask = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i neg16 = _mm_set1_epi8(static_cast<char>(-16));
+    for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+        const uint8_t* blk = row + (size_t) b * 22;
+        uint16_t dbits;
+        uint32_t qh;
+        std::memcpy(&dbits, blk, 2);
+        std::memcpy(&qh, blk + 2, 4);
+        const __m256 scale = _mm256_set1_ps(f32_from_f16(dbits));
+        const __m128i qh_v = _mm_cvtsi32_si128((int) qh);
+        const __m128i codes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 6));
+        const __m128i lo4 = _mm_and_si128(codes, mask15);
+        const __m128i hi4 = _mm_and_si128(_mm_srli_epi16(codes, 4), mask15);
+        // bit==0 -> 0xF0 (-16) ORed with lo4 (0..15) = (int8_t)(lo4 - 16); bit==1 -> 0x00 | lo4 = (int8_t)lo4
+        const __m128i lo_z = _mm_cmpeq_epi8(_mm_and_si128(_mm_shuffle_epi8(qh_v, shuf_lo), bitmask), zero);
+        const __m128i hi_z = _mm_cmpeq_epi8(_mm_and_si128(_mm_shuffle_epi8(qh_v, shuf_hi), bitmask), zero);
+        const __m128i lo_s8 = _mm_or_si128(lo4, _mm_and_si128(lo_z, neg16));
+        const __m128i hi_s8 = _mm_or_si128(hi4, _mm_and_si128(hi_z, neg16));
+        _mm256_storeu_ps(out160 + b * 32,
+                         _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_s8)), scale));
+        _mm256_storeu_ps(out160 + b * 32 + 8,
+                         _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo_s8, 8))), scale));
+        _mm256_storeu_ps(out160 + b * 32 + 16,
+                         _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_s8)), scale));
+        _mm256_storeu_ps(out160 + b * 32 + 24,
+                         _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi_s8, 8))), scale));
+    }
+}
+#endif
+
+#if defined(__AVX__) || defined(__SSE4_1__) || STRATA_PLE_RUNTIME_SIMD
+STRATA_PLE_NOINLINE void q5_0_dequant_row_sse41(const uint8_t* row, float* out160) {
+    const __m128i mask15 = _mm_set1_epi8(15);
+    const __m128i shuf_lo = _mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+    const __m128i shuf_hi = _mm_setr_epi8(2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
+    const __m128i bitmask = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i neg16 = _mm_set1_epi8(static_cast<char>(-16));
+    for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+        const uint8_t* blk = row + (size_t) b * 22;
+        uint16_t dbits;
+        uint32_t qh;
+        std::memcpy(&dbits, blk, 2);
+        std::memcpy(&qh, blk + 2, 4);
+        const __m128 scale = _mm_set1_ps(f32_from_f16(dbits));
+        const __m128i qh_v = _mm_cvtsi32_si128((int) qh);
+        const __m128i codes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 6));
+        const __m128i lo4 = _mm_and_si128(codes, mask15);
+        const __m128i hi4 = _mm_and_si128(_mm_srli_epi16(codes, 4), mask15);
+        const __m128i lo_z = _mm_cmpeq_epi8(_mm_and_si128(_mm_shuffle_epi8(qh_v, shuf_lo), bitmask), zero);
+        const __m128i hi_z = _mm_cmpeq_epi8(_mm_and_si128(_mm_shuffle_epi8(qh_v, shuf_hi), bitmask), zero);
+        __m128i lo = _mm_or_si128(lo4, _mm_and_si128(lo_z, neg16));
+        __m128i hi = _mm_or_si128(hi4, _mm_and_si128(hi_z, neg16));
+        for (int j = 0; j < 16; j += 4) {
+            _mm_storeu_ps(out160 + b * 32 + j,
+                          _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi8_epi32(lo)), scale));
+            _mm_storeu_ps(out160 + b * 32 + j + 16,
+                          _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi8_epi32(hi)), scale));
+            lo = _mm_srli_si128(lo, 4);
+            hi = _mm_srli_si128(hi, 4);
+        }
+    }
+}
+#endif
+}  // namespace
+
+int iq4nl_code(int code) { return kIq4Nl[code & 15]; }
+
+void iq4nl_dequant_row(const uint8_t* row, float* out160) {
+    // The halves use the same scalar multiply order, including signed zero and non-finite scales.
+#if defined(__AVX512F__)
+    iq4nl_dequant_row_avx512(row, out160);
+#elif defined(__AVX2__)
+    iq4nl_dequant_row_avx2(row, out160);
+#elif defined(__AVX__) || defined(__SSE4_1__)
+    iq4nl_dequant_row_sse41(row, out160);
+#elif STRATA_PLE_RUNTIME_SIMD
+    switch (detect_ple_simd_tier()) {
+        case PleSimdTier::Avx512: iq4nl_dequant_row_avx512(row, out160); break;
+        case PleSimdTier::Avx2:   iq4nl_dequant_row_avx2(row, out160);   break;
+        case PleSimdTier::Sse41:  iq4nl_dequant_row_sse41(row, out160);  break;
+        default:                  iq4nl_dequant_row_scalar(row, out160); break;
+    }
+#else
+    iq4nl_dequant_row_scalar(row, out160);
+#endif
+}
+
+void q5_0_dequant_row(const uint8_t* row, float* out160) {
+#if defined(__AVX512F__)
+    q5_0_dequant_row_avx512(row, out160);
+#elif defined(__AVX2__)
+    q5_0_dequant_row_avx2(row, out160);
+#elif defined(__AVX__) || defined(__SSE4_1__)
+    q5_0_dequant_row_sse41(row, out160);
+#elif STRATA_PLE_RUNTIME_SIMD
+    switch (detect_ple_simd_tier()) {
+        case PleSimdTier::Avx512: q5_0_dequant_row_avx512(row, out160); break;
+        case PleSimdTier::Avx2:   q5_0_dequant_row_avx2(row, out160);   break;
+        case PleSimdTier::Sse41:  q5_0_dequant_row_sse41(row, out160);  break;
+        default:                  q5_0_dequant_row_scalar(row, out160); break;
+    }
+#else
+    q5_0_dequant_row_scalar(row, out160);
+#endif
 }
 
 namespace {
@@ -231,13 +458,14 @@ void dequant_blocks(const uint8_t* row, float /*scale*/, float* out160) {
     for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) Block(row + (size_t) b * BlockBytes, out160 + b * 32);
 }
 void dequant_iq4_nl(const uint8_t* row, float, float* out160) { iq4nl_dequant_row(row, out160); }
+void dequant_q5_0(const uint8_t* row, float, float* out160) { q5_0_dequant_row(row, out160); }
 void dequant_fp8(const uint8_t* row, float scale, float* out160) { fp8_e4m3_dequant_row(row, scale, out160); }
 void dequant_bf16(const uint8_t* row, float, float* out160) { bf16_dequant_row(row, out160); }
 void dequant_nvfp4(const uint8_t* row, float scale, float* out160) { nvfp4_row_dequant(row, scale, out160); }
 
 const PleFormatInfo kPleFormats[] = {
     {PleFormat::IQ4_NL, "IQ4_NL", "IQ4_NL", PLE_ROW_BYTES, false, dequant_iq4_nl},
-    {PleFormat::Q5_0, "Q5_0", "Q5_0", (PLE_HEAD_DIM / 32) * 22, false, dequant_blocks<strata::dequantize_q5_0, 22>},
+    {PleFormat::Q5_0, "Q5_0", "Q5_0", PLE_ROW_BYTES_Q5_0, false, dequant_q5_0},
     {PleFormat::F8_E4M3, "F8_E4M3", "I8", PLE_ROW_BYTES_FP8, true, dequant_fp8},
     // Ordinary GGUFs ship the table in other types: Unsloth's UD-Q6_K_XL and Swift-1.5 Q4_K_L as Q8_0, a Q5_K_M finetune as Q5_1
     {PleFormat::Q5_1, "Q5_1", "Q5_1", PLE_ROW_BYTES_Q5_1, false, dequant_blocks<strata::dequantize_q5_1, 24>},
@@ -710,6 +938,8 @@ bool PleTable::unlock() {
     return true;
 }
 const char* PleTable::format() const { return impl_->fmt->name; }
+PleFormat PleTable::format_id() const { return impl_->fmt->id; }
+uint32_t PleTable::row_bytes() const { return impl_->rb; }
 PleIo PleTable::mode() const { return impl_->mode; }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
 uint64_t PleTable::table_bytes() const { return impl_->n_rows * (uint64_t) impl_->rb; }
@@ -825,7 +1055,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             }
         }
         wait_prefetches();
-        if (strata::core::rdna23_cpu_active() && n >= 512) {   // (false on a refused card and in a CUDA build: generate.cpp clears the gate)
+        if (n_tokens >= 64 || (strata::core::rdna23_cpu_active() && n >= 512)) {
             std::vector<uint32_t> unique_rows;
             unique_rows.reserve(n);
             std::vector<uint32_t> row_map(n);
@@ -862,33 +1092,56 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                     h = (h + 1u) & mask;
                 }
             }
-            std::vector<uint8_t> raw(unique_rows.size() * impl_->rb);
-            const auto ticket = impl_->reader.issue(unique_rows.data(), unique_rows.size(), raw.data());
+            const size_t nu = unique_rows.size();
+            std::vector<uint8_t> raw(nu * impl_->rb);
+            const auto ticket = impl_->reader.issue(unique_rows.data(), nu, raw.data());
             if (!impl_->reader.collect(ticket, err)) return false;
-            if (!Impl::check_on() && n >= 2048) {
-                const unsigned n_thr = std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
+            // Decode each unique row ONCE, then scatter into output (bit-identical to per-row decode).
+            std::vector<float> unique_f32(nu * (size_t) PLE_HEAD_DIM);
+            const unsigned max_thr = std::thread::hardware_concurrency();
+            const unsigned dec_thr = (!Impl::check_on() && nu >= 1024 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
+            if (dec_thr > 1u) {
                 std::vector<std::thread> workers;
-                workers.reserve(n_thr);
-                const size_t chunk = (n + n_thr - 1) / n_thr;
-                for (unsigned t = 0; t < n_thr; ++t) {
-                    const size_t i0 = (size_t) t * chunk;
-                    if (i0 >= n) break;
-                    const size_t i1 = std::min(n, i0 + chunk);
-                    workers.emplace_back([&, i0, i1]() {
-                        for (size_t i = i0; i < i1; ++i) {
-                            impl_->decode(raw.data() + (size_t) row_map[i] * impl_->rb, out + i * PLE_HEAD_DIM);
-                        }
-                    });
-                }
+                workers.reserve(dec_thr - 1u);
+                auto dec_work = [&](unsigned tid) {
+                    const size_t u0 = (nu * tid) / dec_thr;
+                    const size_t u1 = (nu * (tid + 1u)) / dec_thr;
+                    for (size_t u = u0; u < u1; ++u)
+                        impl_->decode(raw.data() + u * impl_->rb, unique_f32.data() + u * PLE_HEAD_DIM);
+                };
+                for (unsigned tid = 1u; tid < dec_thr; ++tid) workers.emplace_back(dec_work, tid);
+                dec_work(0u);
                 for (auto& w : workers) w.join();
             } else {
-                for (size_t i = 0; i < n; ++i) {
-                    const uint8_t* src = raw.data() + (size_t) row_map[i] * impl_->rb;
-                    impl_->decode(src, out + i * PLE_HEAD_DIM);
-                    if (Impl::check_on()) impl_->check_row("gather_batch", rows[i], src, out + i * PLE_HEAD_DIM);
+                for (size_t u = 0; u < nu; ++u) {
+                    const uint8_t* src = raw.data() + u * impl_->rb;
+                    float* dst_u = unique_f32.data() + u * PLE_HEAD_DIM;
+                    impl_->decode(src, dst_u);
+                    if (Impl::check_on()) impl_->check_row("gather_batch", unique_rows[u], src, dst_u);
                 }
             }
-            impl_->bytes_read += (uint64_t) unique_rows.size() * impl_->rb;
+            const unsigned sc_thr = (n >= 2048 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
+            if (sc_thr > 1u) {
+                std::vector<std::thread> workers;
+                workers.reserve(sc_thr - 1u);
+                auto sc_work = [&](unsigned tid) {
+                    const size_t i0 = (n * tid) / sc_thr;
+                    const size_t i1 = (n * (tid + 1u)) / sc_thr;
+                    for (size_t i = i0; i < i1; ++i)
+                        std::memcpy(out + i * PLE_HEAD_DIM,
+                                    unique_f32.data() + (size_t) row_map[i] * PLE_HEAD_DIM,
+                                    (size_t) PLE_HEAD_DIM * sizeof(float));
+                };
+                for (unsigned tid = 1u; tid < sc_thr; ++tid) workers.emplace_back(sc_work, tid);
+                sc_work(0u);
+                for (auto& w : workers) w.join();
+            } else {
+                for (size_t i = 0; i < n; ++i)
+                    std::memcpy(out + i * PLE_HEAD_DIM,
+                                unique_f32.data() + (size_t) row_map[i] * PLE_HEAD_DIM,
+                                (size_t) PLE_HEAD_DIM * sizeof(float));
+            }
+            impl_->bytes_read += (uint64_t) nu * impl_->rb;
             return true;
         }
         std::vector<uint8_t> raw(n * impl_->rb);
@@ -908,32 +1161,190 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     // is what the stall watchdog stops.  Ask the OS for the next window's pages in one go (PrefetchVirtualMemory /
     // MADV_WILLNEED, a hint that cannot change a value: an unfetched page is faulted by the read) while this window is read.
     constexpr size_t kWin = 4096;   // rows a window
-    auto hint = [&](size_t a, size_t b) {
+    auto hint_arr = [&](const uint32_t* arr, size_t a, size_t b) {
         if (impl_->data == nullptr || !g_ple_prefetch || impl_->locked || impl_->faulted) return;
 #if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
         ULONG_PTR k = 0;
         for (size_t i = a; i < b; ++i) {
-            if (rows[i] >= impl_->n_rows) continue;
-            ranges[k].VirtualAddress = (PVOID) (impl_->data + (size_t) rows[i] * impl_->rb);
+            if (arr[i] >= impl_->n_rows) continue;
+            ranges[k].VirtualAddress = (PVOID) (impl_->data + (size_t) arr[i] * impl_->rb);
             ranges[k].NumberOfBytes = impl_->rb;
             ++k;
         }
         if (k > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), k, ranges, 0);
 #else
         for (size_t i = a; i < b; ++i) {
-            if (rows[i] >= impl_->n_rows) continue;
-            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows[i] * impl_->rb);
+            if (arr[i] >= impl_->n_rows) continue;
+            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) arr[i] * impl_->rb);
             const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
             (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
         }
 #endif
     };
+    auto hint = [&](size_t a, size_t b) { hint_arr(rows, a, b); };
+
+    // Per-chunk row deduplication for large chunks (n_tokens >= 64, lxe: engram-prefill-chunk-dedup-and-prefetch):
+    // gather and decode each unique row ID once from the huge table (up to 3x fewer random DRAM/page reads), then
+    // scatter bit-identically into `out`.
+    const unsigned max_thr = std::thread::hardware_concurrency();
+    if (impl_->data != nullptr && n_tokens >= 64) {
+        std::vector<uint32_t> unique_rows;
+        unique_rows.reserve(n);
+        std::vector<uint32_t> row_map(n);
+        size_t cap = 1024;
+        while (cap < n * 2) cap <<= 1;
+        const uint32_t mask = (uint32_t) (cap - 1);
+        std::vector<uint32_t> ht_key(cap, 0xFFFFFFFFu), ht_val(cap, 0u);
+        uint32_t sentinel_idx = 0xFFFFFFFFu;
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t r = rows[i];
+            if (r == 0xFFFFFFFFu) {
+                if (sentinel_idx == 0xFFFFFFFFu) {
+                    sentinel_idx = (uint32_t) unique_rows.size();
+                    unique_rows.push_back(r);
+                }
+                row_map[i] = sentinel_idx;
+                continue;
+            }
+            uint32_t h = (r * 0x9e3779b1u) & mask;
+            for (;;) {
+                const uint32_t k = ht_key[h];
+                if (k == 0xFFFFFFFFu) {
+                    const uint32_t idx = (uint32_t) unique_rows.size();
+                    ht_key[h] = r;
+                    ht_val[h] = idx;
+                    unique_rows.push_back(r);
+                    row_map[i] = idx;
+                    break;
+                }
+                if (k == r) {
+                    row_map[i] = ht_val[h];
+                    break;
+                }
+                h = (h + 1u) & mask;
+            }
+        }
+        const size_t nu = unique_rows.size();
+        const bool in_ram = impl_->locked || (impl_->ram_buf != nullptr);
+        if (nu < n && (!in_ram || nu * 10 <= n * 9)) {
+            const uint8_t* data = impl_->data;
+            const uint64_t n_rows = impl_->n_rows;
+            const size_t rb = impl_->rb;
+            std::vector<float> unique_f32(nu * (size_t) PLE_HEAD_DIM);
+            const auto decode_u = [&](uint32_t row, float* dst) {
+                if (row >= n_rows) {
+                    std::memset(dst, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                    return false;
+                }
+                impl_->decode(data + (size_t) row * rb, dst);
+                return true;
+            };
+            std::atomic<uint64_t> valid_rows{0};
+            const unsigned dec_thr = (nu >= 1024 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
+            if (in_ram || impl_->faulted) {
+                if (dec_thr > 1u) {
+                    const unsigned use_thr = std::min<unsigned>(dec_thr, (unsigned) ((nu + 255) / 256));
+                    std::vector<std::thread> workers;
+                    workers.reserve(use_thr - 1u);
+                    auto work = [&](unsigned tid) {
+                        const size_t lo = (nu * tid) / use_thr;
+                        const size_t hi = (nu * (tid + 1u)) / use_thr;
+                        constexpr size_t kPf = 8;
+                        uint64_t ok = 0;
+                        for (size_t u = lo; u < hi; ++u) {
+                            if (u + kPf < hi && unique_rows[u + kPf] < n_rows) {
+                                const char* p = (const char*) (data + (size_t) unique_rows[u + kPf] * rb);
+#if defined(__GNUC__) || defined(__clang__)
+                                __builtin_prefetch(p, 0, 0);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+                                _mm_prefetch(p, _MM_HINT_T0);
+#endif
+                            }
+                            ok += decode_u(unique_rows[u], unique_f32.data() + u * PLE_HEAD_DIM) ? 1u : 0u;
+                        }
+                        valid_rows.fetch_add(ok, std::memory_order_relaxed);
+                    };
+                    for (unsigned tid = 1u; tid < use_thr; ++tid) workers.emplace_back(work, tid);
+                    work(0u);
+                    for (auto& th : workers) th.join();
+                } else {
+                    constexpr size_t kPf = 8;
+                    uint64_t ok = 0;
+                    for (size_t u = 0; u < nu; ++u) {
+                        if (u + kPf < nu && unique_rows[u + kPf] < n_rows) {
+                            const char* p = (const char*) (data + (size_t) unique_rows[u + kPf] * rb);
+#if defined(__GNUC__) || defined(__clang__)
+                            __builtin_prefetch(p, 0, 0);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+                            _mm_prefetch(p, _MM_HINT_T0);
+#endif
+                        }
+                        ok += decode_u(unique_rows[u], unique_f32.data() + u * PLE_HEAD_DIM) ? 1u : 0u;
+                    }
+                    valid_rows.store(ok, std::memory_order_relaxed);
+                }
+            } else {
+                hint_arr(unique_rows.data(), 0, std::min(nu, kWin));
+                for (size_t w = 0; w < nu; w += kWin) {
+                    if (w + kWin < nu) hint_arr(unique_rows.data(), w + kWin, std::min(nu, w + 2 * kWin));
+                    const size_t e = std::min(nu, w + kWin);
+                    const size_t cnt = e - w;
+                    const unsigned use_thr = std::min<unsigned>(dec_thr, (unsigned) ((cnt + 255) / 256));
+                    if (use_thr <= 1u) {
+                        uint64_t ok = 0;
+                        for (size_t u = w; u < e; ++u)
+                            ok += decode_u(unique_rows[u], unique_f32.data() + u * PLE_HEAD_DIM) ? 1u : 0u;
+                        valid_rows.fetch_add(ok, std::memory_order_relaxed);
+                    } else {
+                        std::vector<std::thread> workers;
+                        workers.reserve(use_thr - 1u);
+                        auto work = [&](unsigned tid) {
+                            const size_t lo = w + (cnt * tid) / use_thr;
+                            const size_t hi = w + (cnt * (tid + 1u)) / use_thr;
+                            uint64_t ok = 0;
+                            for (size_t u = lo; u < hi; ++u)
+                                ok += decode_u(unique_rows[u], unique_f32.data() + u * PLE_HEAD_DIM) ? 1u : 0u;
+                            valid_rows.fetch_add(ok, std::memory_order_relaxed);
+                        };
+                        for (unsigned tid = 1u; tid < use_thr; ++tid) workers.emplace_back(work, tid);
+                        work(0u);
+                        for (auto& th : workers) th.join();
+                    }
+                    strata::core::progress_beat();
+                }
+            }
+            const unsigned sc_thr = (n >= 2048 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
+            if (sc_thr > 1u) {
+                std::vector<std::thread> workers;
+                workers.reserve(sc_thr - 1u);
+                auto sc_work = [&](unsigned tid) {
+                    const size_t i0 = (n * tid) / sc_thr;
+                    const size_t i1 = (n * (tid + 1u)) / sc_thr;
+                    for (size_t i = i0; i < i1; ++i)
+                        std::memcpy(out + i * PLE_HEAD_DIM,
+                                    unique_f32.data() + (size_t) row_map[i] * PLE_HEAD_DIM,
+                                    (size_t) PLE_HEAD_DIM * sizeof(float));
+                };
+                for (unsigned tid = 1u; tid < sc_thr; ++tid) workers.emplace_back(sc_work, tid);
+                sc_work(0u);
+                for (auto& th : workers) th.join();
+            } else {
+                for (size_t i = 0; i < n; ++i)
+                    std::memcpy(out + i * PLE_HEAD_DIM,
+                                unique_f32.data() + (size_t) row_map[i] * PLE_HEAD_DIM,
+                                (size_t) PLE_HEAD_DIM * sizeof(float));
+            }
+            strata::core::progress_beat();
+            impl_->bytes_read += valid_rows.load(std::memory_order_relaxed) * (uint64_t) rb;
+            return true;
+        }
+    }
+
     // Parallelize large in-memory/mmap prompt batches (n >= 2048 rows = >= 128 tokens) across up to 8 CPU threads:
     // each row reads immutable `impl_->data` and writes disjoint `out + i * PLE_HEAD_DIM` via `impl_->decode`, so the
     // decoded floats are bit-for-bit identical to the serial loop while eliminating the ~40 ms single-thread FP8/BF16
     // PLE dequant stall on NVFP4 and non-IQ4_NL tables.
-    const unsigned max_thr = std::thread::hardware_concurrency();
     const unsigned n_thr = (impl_->data != nullptr && n >= 2048 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
     if (n_thr > 1u) {
         // Only a LOCKED table is sure to be in RAM. One touched at open but not locked (RLIMIT_MEMLOCK too small) is
@@ -1049,13 +1460,30 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     return true;
 }
 
-bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
+bool PleTable::gather_raw_compact(const uint32_t* rows, size_t n_tokens, uint8_t* dst,
+                                  uint32_t& row_bytes_out, std::string& err) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
-    if (impl_->data == nullptr || impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES) return false;
+    row_bytes_out = 0;
+    if (impl_->data == nullptr) return false;
+    const PleFormat fid = impl_->fmt->id;
+    if (fid != PleFormat::IQ4_NL && fid != PleFormat::Q5_0) return false;
+    const uint32_t rb = impl_->rb;
+    if ((fid == PleFormat::IQ4_NL && rb != (uint32_t) PLE_ROW_BYTES) ||
+        (fid == PleFormat::Q5_0 && rb != (uint32_t) PLE_ROW_BYTES_Q5_0)) {
+        err = "PleTable::gather_raw_compact: unexpected row byte width";
+        return false;
+    }
+    row_bytes_out = rb;
+    if (n_tokens == 0) return true;
+    if (rows == nullptr || dst == nullptr) {
+        err = "PleTable::gather_raw_compact: null rows or dst pointer";
+        return false;
+    }
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
-    for (size_t i = 0; i < n; ++i) {
-        uint8_t* o = out + i * PLE_ROW_BYTES;
-        if (rows[i] >= impl_->n_rows) {
+    const uint8_t* data = impl_->data;
+    const uint64_t n_rows = impl_->n_rows;
+    auto write_zero_row = [&](uint8_t* o) {
+        if (fid == PleFormat::IQ4_NL) {
             // a row past the table reads as +0.0f (read_row): scale 0 and code 8 (value +1) in every nibble decode to +0.0f
             // on the device, where all-zero bytes would decode to -0.0f (scale 0 times code 0's value -127)
             for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
@@ -1063,10 +1491,141 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
                 std::memset(blk, 0, 2);
                 std::memset(blk + 2, 0x88, 16);
             }
-        } else std::memcpy(o, impl_->data + (size_t) rows[i] * PLE_ROW_BYTES, PLE_ROW_BYTES);
+        } else {
+            // Q5_0 out-of-table row -> +0.0f bitwise: scale +0.0f (2 B), qh = 0xFFFFFFFF (4 B), qs = 0x00 (16 B)
+            // gives q5 = 16 for every element, so (float)(16 - 16) * (+0.0f) = +0.0f (all-zero bytes would give -0.0f).
+            for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+                uint8_t* blk = o + (size_t) b * 22;
+                std::memset(blk, 0, 2);
+                std::memset(blk + 2, 0xFF, 4);
+                std::memset(blk + 6, 0, 16);
+            }
+        }
+    };
+
+    if (n_tokens >= 64) {
+        std::vector<uint32_t> unique_rows;
+        unique_rows.reserve(n);
+        std::vector<uint32_t> row_map(n);
+        size_t cap = 1024;
+        while (cap < n * 2) cap <<= 1;
+        const uint32_t mask = (uint32_t) (cap - 1);
+        std::vector<uint32_t> ht_key(cap, 0xFFFFFFFFu), ht_val(cap, 0u);
+        uint32_t sentinel_idx = 0xFFFFFFFFu;
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t r = rows[i];
+            if (r == 0xFFFFFFFFu) {
+                if (sentinel_idx == 0xFFFFFFFFu) {
+                    sentinel_idx = (uint32_t) unique_rows.size();
+                    unique_rows.push_back(r);
+                }
+                row_map[i] = sentinel_idx;
+                continue;
+            }
+            uint32_t h = (r * 0x9e3779b1u) & mask;
+            for (;;) {
+                const uint32_t k = ht_key[h];
+                if (k == 0xFFFFFFFFu) {
+                    const uint32_t idx = (uint32_t) unique_rows.size();
+                    ht_key[h] = r;
+                    ht_val[h] = idx;
+                    unique_rows.push_back(r);
+                    row_map[i] = idx;
+                    break;
+                }
+                if (k == r) {
+                    row_map[i] = ht_val[h];
+                    break;
+                }
+                h = (h + 1u) & mask;
+            }
+        }
+        const size_t nu = unique_rows.size();
+        if (nu < n) {
+            std::vector<uint8_t> unique_raw(nu * (size_t) rb);
+            const unsigned max_thr = std::thread::hardware_concurrency();
+            const unsigned g_thr = (nu >= 1024 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
+            auto gather_u = [&](size_t u0, size_t u1) {
+                constexpr size_t kPf = 8;
+                for (size_t u = u0; u < u1; ++u) {
+                    if (u + kPf < u1 && unique_rows[u + kPf] < n_rows) {
+                        const char* p = (const char*) (data + (size_t) unique_rows[u + kPf] * (size_t) rb);
+#if defined(__GNUC__) || defined(__clang__)
+                        __builtin_prefetch(p, 0, 0);
+                        if (rb > 64) __builtin_prefetch(p + 64, 0, 0);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+                        _mm_prefetch(p, _MM_HINT_T0);
+                        if (rb > 64) _mm_prefetch(p + 64, _MM_HINT_T0);
+#endif
+                    }
+                    const uint32_t r = unique_rows[u];
+                    uint8_t* o = unique_raw.data() + u * (size_t) rb;
+                    if (r >= n_rows) write_zero_row(o);
+                    else std::memcpy(o, data + (size_t) r * (size_t) rb, rb);
+                }
+            };
+            if (g_thr > 1u) {
+                std::vector<std::thread> workers;
+                workers.reserve(g_thr - 1u);
+                for (unsigned tid = 1u; tid < g_thr; ++tid) {
+                    const size_t u0 = (nu * tid) / g_thr;
+                    const size_t u1 = (nu * (tid + 1u)) / g_thr;
+                    workers.emplace_back(gather_u, u0, u1);
+                }
+                gather_u(0, nu / g_thr);
+                for (auto& w : workers) w.join();
+            } else {
+                gather_u(0, nu);
+            }
+            const unsigned s_thr = (n >= 4096 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
+            auto scatter = [&](size_t i0, size_t i1) {
+                for (size_t i = i0; i < i1; ++i)
+                    std::memcpy(dst + i * (size_t) rb, unique_raw.data() + (size_t) row_map[i] * (size_t) rb, rb);
+            };
+            if (s_thr > 1u) {
+                std::vector<std::thread> workers;
+                workers.reserve(s_thr - 1u);
+                for (unsigned tid = 1u; tid < s_thr; ++tid) {
+                    const size_t i0 = (n * tid) / s_thr;
+                    const size_t i1 = (n * (tid + 1u)) / s_thr;
+                    workers.emplace_back(scatter, i0, i1);
+                }
+                scatter(0, n / s_thr);
+                for (auto& w : workers) w.join();
+            } else {
+                scatter(0, n);
+            }
+            impl_->bytes_read += (uint64_t) nu * (uint64_t) rb;
+            return true;
+        }
     }
-    impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES;
+
+    constexpr size_t kPf = 8;
+    for (size_t i = 0; i < n; ++i) {
+        if (i + kPf < n && rows[i + kPf] < n_rows) {
+            const char* p = (const char*) (data + (size_t) rows[i + kPf] * (size_t) rb);
+#if defined(__GNUC__) || defined(__clang__)
+            __builtin_prefetch(p, 0, 0);
+            if (rb > 64) __builtin_prefetch(p + 64, 0, 0);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+            _mm_prefetch(p, _MM_HINT_T0);
+            if (rb > 64) _mm_prefetch(p + 64, _MM_HINT_T0);
+#endif
+        }
+        uint8_t* o = dst + i * (size_t) rb;
+        if (rows[i] >= n_rows) write_zero_row(o);
+        else std::memcpy(o, data + (size_t) rows[i] * (size_t) rb, rb);
+    }
+    impl_->bytes_read += (uint64_t) n * (uint64_t) rb;
     return true;
+}
+
+bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    if (impl_->fmt->id != PleFormat::IQ4_NL) return false;
+    uint32_t rb = 0;
+    std::string err;
+    return gather_raw_compact(rows, n_tokens, out, rb, err);
 }
 
 void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_delay_us(us); }

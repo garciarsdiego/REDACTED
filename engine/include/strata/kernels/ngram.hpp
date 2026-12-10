@@ -49,7 +49,8 @@ inline constexpr float NG_RMS_EPS = 1e-6f;
 // The table: [160, 320001536] IQ4_NL.  ne0 = 160 is the FAST axis, so one row is 160 contiguous elements =
 // 5 blocks of 32 at 18 bytes = 90 bytes.  The head-slowest flatten then makes 16 rows exactly n_embd = 2560.
 inline constexpr uint64_t PLE_TABLE_ROWS = 320001536ull;
-inline constexpr int PLE_ROW_BYTES = (PLE_HEAD_DIM / 32) * 18;           // 90: an IQ4_NL row
+inline constexpr int PLE_ROW_BYTES = (PLE_HEAD_DIM / 32) * 18;           // 72 (dim 128) / 90 (dim 160): an IQ4_NL row
+inline constexpr int PLE_ROW_BYTES_Q5_0 = (PLE_HEAD_DIM / 32) * 22;      // 88 (dim 128) / 110 (dim 160): a Q5_0 row (qwen4-tunadao)
 inline constexpr int PLE_ROW_BYTES_FP8 = PLE_HEAD_DIM;                   // 160: an F8_E4M3 row, one byte a value
 inline constexpr int PLE_ROW_BYTES_Q5_1 = (PLE_HEAD_DIM / 32) * 24;     // 120: a Q5_1 row (a Q5_K_M finetune)
 inline constexpr int PLE_ROW_BYTES_Q8_0 = (PLE_HEAD_DIM / 32) * 34;     // 170: a Q8_0 row (UD-Q6_K_XL, Swift-1.5 Q4_K_L)
@@ -134,7 +135,7 @@ void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const 
 /// codebook value; at 3cf03257 they do not, and the difference would shift every one of the 51.2e9 elements.
 int iq4nl_code(int code);
 
-/// One 90-byte row -> 160 floats.  The canonical rule `value = cb[code] * scale + offset` with offset 0,
+/// One 90-byte row -> 160 floats (or 72-byte row -> 128 floats in q4_lite).  The canonical rule `value = cb[code] * scale + offset` with offset 0,
 /// because IQ4_NL has no min term (`has_offset` is false in the manifest).
 ///
 /// THE NIBBLE ORDER IS SPLIT-HALF, NOT INTERLEAVED, and that is the trap here.  `dequantize_row_iq4_nl` is
@@ -143,6 +144,14 @@ int iq4nl_code(int code);
 /// so byte j carries elements j and j+16 - NOT 2j and 2j+1, which is the natural reading and which produces
 /// a perfectly plausible embedding of the wrong 160 values.
 void iq4nl_dequant_row(const uint8_t* row, float* out160);
+
+/// One Q5_0 PLE row (PLE_ROW_BYTES_Q5_0 bytes: PLE_HEAD_DIM/32 blocks of 22 bytes) -> PLE_HEAD_DIM floats.
+/// Vectorized AVX-512 / AVX2 / SSE4.1 decode, bit-identical to `strata::dequantize_q5_0`.
+void q5_0_dequant_row(const uint8_t* row, float* out160);
+
+/// STRATA_PLE_COMPACT: `rows` raw Q5_0 PLE rows (PleTable::gather_raw_compact, PLE_ROW_BYTES_Q5_0 each) to
+/// PLE_HEAD_DIM floats each, bit-identical to CPU `dequantize_q5_0` / `q5_0_dequant_row`, on `stream`.
+void ple_q5_0_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream);
 
 /// One FP8 row -> 160 floats: each byte an E4M3 value (the "fn" variant: no infinities, 0x7F/0xFF are NaN), times the
 /// table's one scale. This is the table as Qwen3.8-Flash-Next ships it (`...ngram_embedding.shard_k`, F8_E4M3, and
@@ -204,9 +213,14 @@ public:
     /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  Not
     /// while a single-token `issue` is pending.  The mapped mode gathers row by row.
     bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
-    /// STRATA_PLE_COMPACT: the same rows as their raw IQ4_NL bytes (n_tokens x 16 rows of PLE_ROW_BYTES; a row past the
-    /// table: scale 0 and code 8 everywhere, which decode to the +0.0f gather_batch writes) for ple_iq4nl_dequant on the device.  False (nothing
-    /// written) unless the table is in memory (--ple-io ram / mmap) and IQ4_NL.
+    /// STRATA_PLE_COMPACT: the same rows as their raw compact bytes (`n_tokens * 16` rows of `row_bytes_out` each)
+    /// for device dequantization (`ple_iq4nl_dequant` for `PleFormat::IQ4_NL`, `ple_q5_0_dequant` for `PleFormat::Q5_0`).
+    /// Out-of-table rows are encoded to decode to `+0.0f` bitwise on both CPU and GPU. Performs per-chunk row
+    /// deduplication for `n_tokens >= 64`. Returns false (leaving `row_bytes_out = 0`) unless the table is resident in
+    /// memory (`--ple-io ram` / mmap) and formatted as `IQ4_NL` or `Q5_0`.
+    bool gather_raw_compact(const uint32_t* rows, size_t n_tokens, uint8_t* dst,
+                            uint32_t& row_bytes_out, std::string& err) const;
+    /// STRATA_PLE_COMPACT: wrapper around `gather_raw_compact` for `PleFormat::IQ4_NL` tables only.
     bool gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out) const;
 
     /// Fault injection (Direct mode): every row read completes no earlier than `us` after issue.
@@ -230,8 +244,10 @@ public:
     /// Bytes of the whole table (rows x row bytes) while open; 0 when closed.  The residency policy in
     /// generate.cpp sizes the table with this before it decides to keep it in RAM.
     uint64_t table_bytes() const;
-    /// "IQ4_NL" or "F8_E4M3" (a GGUF from tools/ple_fp8_pack.py: type I8, strata.ple.format = f8_e4m3).
+    /// "IQ4_NL", "Q5_0", "F8_E4M3", ...
     const char* format() const;
+    PleFormat format_id() const;
+    uint32_t row_bytes() const;
 
     /// 16 row indices -> 2560 floats.  The gathered rows are flattened HEAD-SLOWEST: row h's 160 values
     /// occupy `out[h*160, (h+1)*160)`, which is what `ggml_get_rows` does and what makes the result a plain
