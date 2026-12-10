@@ -1,13 +1,13 @@
-# Strata v5.1 Qwen4-35B-A3B Portable Package ("3-GPU Lab: Blackwell sm_120 + Ampere RTX 3060 6 GB + Pascal GTX 1060 6 GB")
+# Strata v5.2 Qwen4-35B-A3B Portable Package ("3-GPU Lab + Selective Upstream Port @ 7db50583b")
 
-Self-contained portable distribution of our `v5.1-3gpu-lab` (`main` / `feat/qwen4-v5.1-3060-1060`) fork of [Niko1221/Strata](https://github.com/Niko1221/Strata), shipping dedicated CUDA static-runtime binaries for **Desktop Blackwell (`2× RTX 5060 Ti 16 GB sm_120a` + Zen 5)**, **Ampere 6 GB Laptops (`RTX 3060 Laptop sm_86` + Tiger Lake AVX-512)**, and **Pascal 6 GB Laptops (`GTX 1060 6 GB sm_61` + Coffee Lake AVX2 + 32 GB RAM + NVMe via CUDA 12.9)**, plus native **Adaptive-Looped Qwen4 v3** and persistent streaming `--session-log` + Markdown exporter.
+Self-contained portable distribution of our `v5.2` (`feat/upstream-cherry-v5.2`, branched from `v5.1-3gpu-lab` @ `349ea78d2`, selectively ported from [`Niko1221/Strata @ 7db50583b`](https://github.com/Niko1221/Strata)) fork, shipping dedicated CUDA static-runtime binaries for **Desktop Blackwell (`2× RTX 5060 Ti 16 GB sm_120a` + Zen 5)**, **Ampere 6 GB Laptops (`RTX 3060 Laptop sm_86` + Tiger Lake AVX-512)**, and **Pascal 6 GB Laptops (`GTX 1060 6 GB sm_61` + Coffee Lake AVX2 + 32 GB RAM + NVMe via CUDA 12.9)**, plus native **Adaptive-Looped Qwen4 v3** and persistent streaming `--session-log` + Markdown exporter.
 
 ## Contents
 
-- `strata-sm120.exe` (**`51.89 MiB`**) — Dedicated **`sm_120a`-only** Blackwell + Zen 5 (`/arch:AVX512` + `AVX512_BF16`) binary (`62 × sm_120a` ELFs ONLY, `0 sm_86`, `0 PTX`, `STRATA_WITH_LOOP=1`, **`0` CUDA spill violations** across all `3,600` kernels). Auto-selected by `run-desktop-api.ps1` on pure `12.x` GPUs.
-- `strata-rtx3060.exe` (**`45.63 MiB`**) — Dedicated **`sm_86`-only** binary for RTX 3060 Laptop (`58 × sm_86` ELFs ONLY, `0 sm_120`, `0 PTX`, `STRATA_WITH_LOOP=1`, hard imports ONLY `KERNEL32.dll` + `ADVAPI32.dll` with **`cublas64_13.dll` strictly `/DELAYLOAD`**, **`0` CUDA spill violations** across all `3,574` kernels; 100% Tiger Lake i7-11800H safe). Auto-selected by `run-laptop-6gb-api.ps1` on `sm_86`.
-- `strata-gtx1060.exe` (**`47.12 MiB`**) — Dedicated **`sm_61`-only** Pascal binary built with CUDA 12.9 (`60 × sm_61` ELFs, `STRATA_EXPERIMENTAL_SM60=ON`, `STRATA_WITH_LOOP=1`, native `sm_61` `nv_defaults`, `38.1 tok/s` Python 512t & `128K MFlashKV` on 2016 GTX 1060 6 GB!). Auto-selected by `run-laptop-6gb-api.ps1` on `CC 6.1` (ship alongside `cublas64_12.dll` / `cublasLt64_12.dll` / `cudart64_12.dll`).
-- `strata.exe` (**`132.44 MiB`**) — Dual-arch portable binary (`sm_86` + `sm_120`/`sm_120a`, `STRATA_WITH_LOOP=1`, **`0` CUDA spill violations** across all `7,178` entries) for mixed-GPU setups or `-UseDualArch`.
+- `strata-sm120.exe` (**`52.36 MiB`**) — Dedicated **`sm_120a`-only** Blackwell + Zen 5 (`/arch:AVX512` + `AVX512_BF16`) binary (`62 × sm_120a` ELFs ONLY, `0 sm_86`, `0 PTX`, `STRATA_WITH_LOOP=1`, **`0` CUDA spill violations** across all CUDA 13.3 kernels). Auto-selected by `run-desktop-api.ps1` on pure `12.x` GPUs.
+- `strata-rtx3060.exe` (**`46.03 MiB`**) — Dedicated **`sm_86`-only** binary for RTX 3060 Laptop (`58 × sm_86` ELFs ONLY, `0 sm_120`, `0 PTX`, `STRATA_WITH_LOOP=1`, hard imports ONLY `KERNEL32.dll` + `ADVAPI32.dll` with **`cublas64_13.dll` strictly `/DELAYLOAD`**, **`0` CUDA spill violations**; 100% Tiger Lake i7-11800H safe). Auto-selected by `run-laptop-6gb-api.ps1` on `sm_86`.
+- `strata-gtx1060.exe` (**`47.33 MiB`**) — Dedicated **`sm_61`-only** Pascal binary built with CUDA 12.9 (`60 × sm_61` ELFs, `STRATA_EXPERIMENTAL_SM60=ON`, `STRATA_WITH_LOOP=1`, native `sm_61` `nv_defaults`, `39.5 tok/s` `think-code` & `128K MFlashKV` on 2016 GTX 1060 6 GB!). Auto-selected by `run-laptop-6gb-api.ps1` on `CC 6.1` (ship alongside `cublas64_12.dll` / `cublasLt64_12.dll` / `cudart64_12.dll`).
+- `strata.exe` (**`133.44 MiB`**) — Dual-arch portable binary (`sm_86` + `sm_120`/`sm_120a`, `STRATA_WITH_LOOP=1`, **`0` CUDA spill violations**) for mixed-GPU setups or `-UseDualArch`.
 - `export-session-log.py` — Converts `--session-log` JSONL files (capturing TPS, PP, TTFT, reasoning tokens, draft acc, expert hit, `loop_avg_passes`, errors, and streamed `tool_names`) into Markdown reports (`-o report.md`) or `--json`.
 - `cublas64_13.dll`, `cublasLt64_13.dll` — Bundled CUDA 13.3 cuBLAS runtime DLLs (`binary_deps.py` PASS + clean-`PATH` `C:\Windows\System32` launch PASS on both binaries; zero CUDA Toolkit or VC++ Redistributable installs required).
 - `qwen4-35b-a3b-dflash2-q4.df2p` (`212.34 MiB`) — Packed Q4_0 DFlash2 speculative drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`, `--q4_0 --q4_0-selector`, 81 tensors, 5 layers, taps `19,23,27,31,35`).
@@ -80,6 +80,21 @@ python .\export-session-log.py .\logs\session-YYYYMMDD-HHMMSS.jsonl -o session_r
 .\run-desktop-api.ps1 -Gpu 1 -Port 8095 -LongContext128K
 .\run-desktop-api.ps1 -Gpu 1 -Port 8095 -Simulate6GB -LongContext128K
 ```
+
+## What's New in v5.2 ("Selective Upstream Port from `Niko1221/Strata @ 7db50583b`")
+
+Selectively ported from 235 audited upstream commits (`7f7dda380..7db50583b`) on top of `v5.1-3gpu-lab`, preserving our GGUF + DFlash 2 + `MFlashKV` + `Adaptive-Looped` v3 stack and zero-spill CUDA budget (`241/241` `cpu-check-native`, `45/45` Python `unittest`, `0` CUDA spills across all 3 CUDA 13.3 presets, `12/12` `qsa_parity` on `sm_120a` & `sm_61`):
+
+- **P0 Reliability Fixes (Always ON):**
+  - `EMPTY-0229` (`frontend.py`): `_quoted_think_end` tracks code-fence state, fixing empty replies on `GSQ-RCO-IQ3_XXS` when ```` ``` ```` is glued to `</think>` (`244.6 tok/s` Desktop, `62.5 tok/s` RTX 3060, `39.5 tok/s` GTX 1060).
+  - Web Monitor 1-token decode guards + About card `NaN` fix (`app.js`), Windows `WinError 32` state-file cleanup retry (`runtime.py`), `/health` dead-engine check (`runner.py`), and DFlash 2 OOM narrow-window retry preserving `STRATA_VERIFY_TRUNC_TAU` (`generate.cpp`).
+- **Promoted Default-ON Switches (Verified via Live 3-GPU A/B):**
+  - `STRATA_Q4_ELASTIC_IX` (**default ON** whenever CUDA VMM is available; opt-out **`STRATA_Q4_ELASTIC_IX=0`**): Indexer-only `ElasticPool` (`kvg.ix_only`) stacked with `FP16 idx_pooled` + `+64` tail-block guard for both `--kv-grow` and `MFlashKV` (`>= 64K`). 100% lossless; reclaims **+52 expert slots (+60 MiB VRAM)** at 128K `MFlashKV` on **both** RTX 3060 (`2,909 -> 2,961`) and GTX 1060 (`2,699 -> 2,751`), and **+17 slots** at 64K `k8v4` on RTX 3060 (`2,901 -> 2,918`).
+  - `STRATA_QSA_K8V4_TC` (**default ON** on `sm_80+`, skipped on `sm_61`; opt-out **`STRATA_QSA_K8V4_TC=0`** or **`STRATA_EXACT=1`**): `m16n8k32` IMMA `k8v4` prompt attention (`0` spills). Delivers **+7.2%** (`3,980.0 -> 4,265.5 tok/s`) at 11.2K and **+11.8%** (`5,014.3 -> 5,606.9 tok/s`) at 38.6K on 2× RTX 5060 Ti (identical greedy output), and **+7.5%** (`1,184.0 -> 1,273.2 tok/s`) at 20K on RTX 3060.
+- **New Opt-In Switches (Default OFF):**
+  - `STRATA_QSA_LSA_SCAN=1` (default threshold `STRATA_QSA_LSA_MIN_TOK=65536`; `SORT_OUT=true` + `FP16 idx_pooled` + `sm_61` FP32 fallback; kept opt-in since <64K is slower).
+  - `STRATA_QSA_VERIFY_SHARE=1` (lossy verify anchor sharing `M=2..9`, `kv_mode == 0` single-stream only; disabled by `STRATA_EXACT=1` or `STRATA_QSA_VERIFY_SHARE_EXACT=1`).
+  - `--prefill-yield-tokens N` / `STRATA_PREFILL_YIELD_TOKENS=N` (plus `STRATA_PREFILL_YIELD_TOKENS_EXACT=1`; engine-only CLI/env cutting p99 ITL under `--serve --batch >= 2` with `0%` single-stream overhead).
 
 ## What's New in v5 ("Blackwell `sm_120` Desktop + 2× GPU PP2 + Adaptive-Looped Qwen4 v3")
 

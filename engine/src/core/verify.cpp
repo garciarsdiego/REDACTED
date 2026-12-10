@@ -11,6 +11,7 @@
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/core/q4_arch_switch.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/pending_cuda_error.hpp"
@@ -89,6 +90,13 @@ bool nv8211_batch_wide() {
 #else
     return strata::nv8211_current();
 #endif
+}
+inline bool qsa_verify_share_enabled() {
+    if (strata::core::q4_arch_exact() || strata::core::q4_arch_env_on("STRATA_QSA_VERIFY_SHARE_EXACT")) return false;
+    return strata::core::q4_arch_flag("STRATA_QSA_VERIFY_SHARE", /*lossy=*/true);
+}
+inline bool qsa_verify_share_anchor_only() {
+    return strata::core::q4_arch_env_on("STRATA_QSA_VERIFY_SHARE_ANCHOR");
 }
 }  // namespace
 #include "strata/core/halo_q4.hpp"
@@ -1385,7 +1393,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const strata::kernels::QsaShapes s = shapes_of(g);
     cap_ = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     max_blocks_ = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);
+    const int64_t scratch_cap = qsa_verify_share_enabled() ? (cap_ + 16) : cap_;
+    attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(scratch_cap, s);
 
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
     const uint64_t C = (uint64_t) g.ssm_conv_channels, ZV = (uint64_t) g.ssm_value_dim, HV = (uint64_t) g.ssm_v_heads;
@@ -1676,7 +1685,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             qfull_ = u.take<float>(T * NH * 2 * HD); qcur_ = u.take<float>(T * NH * HD);
             kcur_ = u.take<float>(T * NKV * HD); vcur_ = u.take<float>(T * NKV * HD);
             qidx_ = u.take<float>(T * IQ * ID);
-            scores_ = u.take<float>(T * (uint64_t) max_blocks_); sel_ = u.take<int32_t>(T * (uint64_t) cap_);
+            const uint64_t sel_elems = qsa_verify_share_enabled()
+                ? std::max<uint64_t>(T * (uint64_t) cap_, (uint64_t) (cap_ + 17))
+                : T * (uint64_t) cap_;
+            scores_ = u.take<float>(T * (uint64_t) max_blocks_); sel_ = u.take<int32_t>(sel_elems);
             if (select_long_on() && strata::kernels::qsa_topk_multi_scratch_ints(T) > 0)   // STRATA_SELECT_LONG only
                 topk_scratch_ = u.take<int32_t>((uint64_t) strata::kernels::qsa_topk_multi_scratch_ints(T));
             attn_ = u.take<float>(T * NH * HD); attn32_ = u.take<float>(T * NH * HD);
@@ -3249,6 +3261,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const int km = slot_ss(t).qsa_states[qi].kv_mode;
                     rows_ok = km != 1 && km != 3;
                 }
+                const bool verify_share_ctx_ok = std::getenv("STRATA_QSA_VERIFY_SHARE") != nullptr || st.max_cells >= 32768;
+                const bool use_verify_share =
+                    !batch_rec_ && !tree_rec_ && st.kv_mode == 0 && n >= 2 && n <= 9 && qsa_verify_share_enabled() &&
+                    verify_share_ctx_ok &&
+                    ((uint64_t) n * strata::kernels::qsa_decode_attn_scratch_floats(cap_ + 16, s) <=
+                     (uint64_t) n * (uint64_t) attn_scratch_floats_) &&
+                    ((size_t) n * (size_t) cap_ > (size_t) (cap_ + 16));
                 auto idx_select = [&](cudaStream_t ns) {
                     if (batch_rec_) {
                         const int n_rows = te - tb;
@@ -3393,6 +3412,37 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             qsa_block_topk(scores_ + (size_t) first * max_blocks_, step_ + first * kStepCount, m,
                                            max_blocks_, cap_, s, sel_ + (size_t) first * cap_, ns);
                         }
+                        return;
+                    }
+                    if (use_verify_share) {
+                        qsa_verify_mean_qi(qidx_ + tb * IQ * ID, attn_ + tb * NH * HD, n, (int) (IQ * ID),
+                                           qsa_verify_share_anchor_only(), ns);
+                        if (sel_long_) {
+                            if (st.idx_pooled_fp16)
+                                qsa_block_scores_fp16(st.idx_pooled_f16(), st.idx_dead, attn_ + tb * NH * HD,
+                                                      step_ + tb * kStepCount, 1, max_blocks_, s,
+                                                      scores_ + (size_t) tb * max_blocks_, ns);
+                            else
+                                qsa_block_scores_long(st.idx_pooled, st.idx_dead, attn_ + tb * NH * HD,
+                                                      step_ + tb * kStepCount, 1, max_blocks_, s,
+                                                      scores_ + (size_t) tb * max_blocks_, ns, -1);
+                            qsa_block_topk_long(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, 1,
+                                                max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, ns, -1, topk_scratch_);
+                        } else {
+                            if (st.idx_pooled_fp16)
+                                qsa_block_scores_fp16(st.idx_pooled_f16(), st.idx_dead, attn_ + tb * NH * HD,
+                                                      step_ + tb * kStepCount, 1, max_blocks_, s,
+                                                      scores_ + (size_t) tb * max_blocks_, ns);
+                            else
+                                qsa_block_scores(st.idx_pooled, st.idx_dead, attn_ + tb * NH * HD,
+                                                 step_ + tb * kStepCount, 1, max_blocks_, s,
+                                                 scores_ + (size_t) tb * max_blocks_, ns);
+                            qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, 1,
+                                           max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, ns);
+                        }
+                        int32_t* d_shared_n = sel_ + (size_t) tb * cap_ + (size_t) n * cap_ - 1;
+                        qsa_verify_union_tail(sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, (int) (cap_ + 16),
+                                              d_shared_n, ns);
                         return;
                     }
                     if (sel_long_) {   // STRATA_SELECT_LONG: the long-context window graphs (the same ids)
@@ -3835,7 +3885,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, attn_step, n, cap_, cs);
                 stamp(l, 12, grp);
                 if (qbr) join(0);   // the query, for attention
-                if (st.kv_mode == 3) {
+                if (use_verify_share) {
+                    const QsaAttnPools pools = qsa_attn_pools(st);
+                    int32_t* d_shared_n = sel_ + (size_t) tb * cap_ + (size_t) n * cap_ - 1;
+                    strata::dispatch::notef("qsa layer: verify shared decode attention (n=%d kv_rot=%ld)", n,
+                                            (long) st.kv_rot);
+                    qsa_decode_attn_verify_shared(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, d_shared_n,
+                                                  attn_step, cap_, s,
+                                                  attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                                                  attn_ + tb * NH * HD, n, cs);
+                } else if (st.kv_mode == 3) {
                     if (!qsa_mflash_attend_batch(st, *g_, qcur_ + tb * NH * HD, sel_ + (size_t) tb * cap_,
                                                  attn_step, n, cap_,
                                                  attn_scratch_ + (size_t) tb * attn_scratch_floats_,

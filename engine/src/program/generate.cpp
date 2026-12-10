@@ -132,6 +132,7 @@
 #include "strata/core/native_dense.hpp"
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/batch_read.hpp"
+#include "prefill_yield.hpp"   // STRATA_PREFILL_YIELD_TOKENS (header-only rules)
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
 #include "strata/program/split_rules.hpp"
@@ -1386,6 +1387,10 @@ struct Options {
     /// the batched path)
     int64_t short_read = 64;
     bool short_read_set = false;       // --short-read given: the class default (Prefill::short_read_default) does not apply
+    /// --prefill-yield-tokens N (--serve --batch, opt-in): a prompt read beside decoding slots goes in N-token pieces
+    /// with one decode step for every slot between two (prefill_yield.hpp).  -1 = not given (STRATA_PREFILL_YIELD_TOKENS
+    /// decides; unset = off), 0 = off.
+    int64_t prefill_yield_tokens = -1;
     bool prefill_head_alias = false;   // lend the native output head's VRAM to prompt buffers between request phases
     /// --pipeline-windows N (--serve, a layer split on exactly two GPUs; opt-in): 1 = a prompt's short reads through
     /// the verify windows run with the stages overlapped (stage 0 reads window K+1 while stage 1 reads window K);
@@ -1621,6 +1626,9 @@ void usage() {
                  "  --short-read N       --serve: read at most N fresh text tokens through the decode windows instead\n"
                  "                       of the batched prompt path (default 64, or 24 on Windows Strix Halo with a\n"
                  "                       UD-Q4_K_XL set, where the batched path is quicker from 26 tokens; 0 = off)\n"
+                 "  --prefill-yield-tokens N  --serve --batch: a prompt read beside decoding slots goes in pieces of N\n"
+                 "                       tokens (on the prompt chunk grid) with ONE decode step for every slot between\n"
+                 "                       two (default: STRATA_PREFILL_YIELD_TOKENS, unset = off; 0 = off)\n"
                  "  --prefill-head-alias --serve: unload the native output head while each fresh prompt is read,\n"
                  "                       then release prompt buffers and reload it before decode\n"
                  "  --suffix-draft N     prompt lookup: draft from an earlier repeat of the last N+ tokens of context\n"
@@ -4635,6 +4643,7 @@ int main(int argc, char** argv) {
         else if (a == "--turn-token") o.turn_token = std::atoll(next("--turn-token"));
         else if (a == "--tail-role-token") o.tail_role_token = std::atoll(next("--tail-role-token"));
         else if (a == "--short-read") { o.short_read = std::max(0LL, std::atoll(next("--short-read"))); o.short_read_set = true; }
+        else if (a == "--prefill-yield-tokens") o.prefill_yield_tokens = std::max(0LL, std::atoll(next("--prefill-yield-tokens")));
         else if (a == "--prefill-head-alias") o.prefill_head_alias = true;
         else if (a == "--pipeline-windows") o.pipeline_windows = std::max(0, std::min(2, std::atoi(next("--pipeline-windows"))));
         else if (a == "--no-trim-stage-weights") { o.trim_stage_weights = false; o.trim_stage_flag = 0; }
@@ -13116,6 +13125,7 @@ int main(int argc, char** argv) {
     // fit, the cache simply holds fewer experts while a long one is live.
     struct KvGrow {
         bool on = false;                  // the pools are elastic: every request's cells are mapped before it runs
+        bool ix_only = false;             // MFlashKV (mode 3) elastic indexer-only pool: grows idx_pooled VMM without touching ExpertCache
         bool from_cache = false;          // ... and the expert cache gives them its slots (else new VRAM only)
         int64_t top = 0, lo = 0;          // slots [lo, top) hold no expert; their whole chunks may be with the K/V
         int64_t init_top = 0;             // startup prompt-loan boundary (restored on kvg_trim)
@@ -13140,12 +13150,20 @@ int main(int argc, char** argv) {
             strata::core::qsa_kv_elastic(), xcache.vmm_range() != nullptr, d_res != nullptr && !host_res.empty(),
             srcp != nullptr, top, kvg.floor);
         kvg.on = s.on;
+        kvg.ix_only = !s.on && strata::core::qsa_kv_elastic_any();
         kvg.from_cache = s.from_cache;
-        if (!kvg.on) return;
+        if (!kvg.on && !kvg.ix_only) return;
         kvg.top = kvg.lo = kvg.init_top = top;
         kvg.max_top = (max_top_slots >= top && max_top_slots <= xcache.slots()) ? max_top_slots : top;
         kvg.cells = strata::core::qsa_kv_elastic_cells();
-        if (!kvg.from_cache) return;
+        if (!kvg.from_cache) {
+            if (kvg.ix_only)
+                std::fprintf(stderr, "strata generate: elastic indexer: %lld of %lld cells in VRAM (%.2f of %.2f MiB, step %lld)\n",
+                             (long long) kvg.cells, (long long) o.max_context,
+                             (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1048576.0,
+                             (double) strata::core::qsa_kv_elastic_full_bytes() / 1048576.0, (long long) kvg.step);
+            return;
+        }
         std::fprintf(stderr, "strata generate: elastic K/V: %lld of %lld cells in VRAM (%.2f of %.2f GiB, step %lld); the expert "
                              "cache (%lld slots, floor %lld) gives the K/V room below slot %lld%s as the context grows\n",
                      (long long) kvg.cells, (long long) o.max_context,
@@ -13157,7 +13175,7 @@ int main(int argc, char** argv) {
     // Room for `cells` cells (rounded up to a step).  `quiesce` must leave nothing running on the device and land
     // the adaptive tier's swaps (a swap in flight could still be writing a slot given up here).
     auto kvg_ensure = [&](int64_t cells, const std::function<void()>& quiesce) -> bool {
-        if (!kvg.on || cells <= kvg.cells) return true;
+        if ((!kvg.on && !kvg.ix_only) || cells <= kvg.cells) return true;
         const int64_t target = strata::core::kv_grow_target(cells, kvg.step, o.max_context);
         const int64_t need = strata::core::qsa_kv_elastic_need(target);
         if (need == 0) { kvg.cells = strata::core::qsa_kv_elastic_cells(); return true; }
@@ -13329,12 +13347,17 @@ int main(int argc, char** argv) {
         kvg.fresh += fresh;
         kvg.cells = strata::core::qsa_kv_elastic_cells();
         ++kvg.grows;
-        std::fprintf(stderr, "strata: K/V grown to %lld cells (%.2f GiB); the expert cache gave %lld slots for it, "
-                             "%lld hotter experts moved to colder ones' slots (%lld of %lld slots hold experts)%s\n",
-                     (long long) kvg.cells, (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
-                     (long long) gave, (long long) moved, (long long) (kvg.lo + (xcache.slots() - kvg.top)),
-                     (long long) xcache.slots(),
-                     fresh > 0 ? " - and new VRAM, the cache being at its floor" : "");
+        if (kvg.ix_only && !kvg.from_cache) {
+            std::fprintf(stderr, "strata: elastic indexer grown to %lld cells (%.2f MiB mapped)\n",
+                         (long long) kvg.cells, (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1048576.0);
+        } else {
+            std::fprintf(stderr, "strata: K/V grown to %lld cells (%.2f GiB); the expert cache gave %lld slots for it, "
+                                 "%lld hotter experts moved to colder ones' slots (%lld of %lld slots hold experts)%s\n",
+                         (long long) kvg.cells, (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
+                         (long long) gave, (long long) moved, (long long) (kvg.lo + (xcache.slots() - kvg.top)),
+                         (long long) xcache.slots(),
+                         fresh > 0 ? " - and new VRAM, the cache being at its floor" : "");
+        }
         if (!ok)
             std::fprintf(stderr, "strata: the K/V could not grow to %lld cells (%s)\n", (long long) target,
                          cudaGetErrorString(cudaGetLastError()));
@@ -18539,6 +18562,7 @@ int main(int argc, char** argv) {
         const int S_mtp_narrow = o.draft_auto ? std::min(S_mtp_wide, std::max(2, o.draft_mtp_spec)) : S_mtp_wide;
         int S_mtp = S_mtp_wide;   // this request's (set when it starts)
         int S_look = S;   // --draft auto: the widest window a prompt-lookup draft may make for this request (the MTP requests keep the MTP's width, as without DFlash2)
+        int df2_serve_win_cap = S;   // lowered at runtime if a DFlash2 verify window graph capture runs out of VRAM
         if (use_mtp && S_mtp < S) mtp.set_max_drafts(S_mtp - 1);
         // --pipeline-windows 2 loads the drafter with 8 rows: the serial loop's chain keeps its own length
         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
@@ -18967,6 +18991,7 @@ int main(int argc, char** argv) {
         const bool batch_df2_defer = [] { const char* e = std::getenv("STRATA_BATCH_DF2_DEFER"); return !(e != nullptr && e[0] == '0'); }();
         const bool batch_wide_df2 = batch_df2 && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT &&
                                     ([] { const char* e = std::getenv("STRATA_BATCH_WIDE_DF2"); return e != nullptr ? e[0] != '0' : g_nv8211_main; }());
+        int batch_df2_win_cap = (int) strata::kernels::kVerifyMaxT;   // lowered at runtime if a wide batch DFlash2 graph capture runs out of VRAM
         const bool batch_sfx_on = batch_df2 && o.suffix_draft > 0 &&
                                   ([] { const char* e = std::getenv("STRATA_BATCH_SUFFIX"); return !(e != nullptr && e[0] == '0'); }());
         const int batch_df2_skip_min = [] {
@@ -19388,6 +19413,7 @@ int main(int argc, char** argv) {
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
         auto batch_step = [&]() -> bool {
+        retry_batch_df2:
             int S = 0;
             int rows[strata::kernels::kVerifyMaxT] = {};
             int32_t tok[strata::kernels::kVerifyMaxT] = {}, outb[strata::kernels::kVerifyMaxT] = {};
@@ -19397,8 +19423,9 @@ int main(int argc, char** argv) {
             // Each MTP slot uses two rows; rotate slots when more than four are active.
             int A = 0;
             // Wide DFlash2+Suffix batch uses the full kVerifyMaxT window (up to 16 or 32 rows across active slots!)
-            const int win_cap = (batch_df2 && batch_wide_df2) ? (int) strata::kernels::kVerifyMaxT
-                              : batch_mtp ? batch_max_t() : (int) strata::kernels::kVerifyMaxT;
+            const int win_cap = batch_df2
+                                    ? std::min(batch_df2_win_cap, batch_wide_df2 ? (int) strata::kernels::kVerifyMaxT : batch_max_t())
+                                    : batch_mtp ? batch_max_t() : (int) strata::kernels::kVerifyMaxT;
             int nrow[strata::kernels::kVerifyMaxT] = {};   // the rows slot a (the a-th active) holds: its token and its drafts
             int df2_extra[64] = {};
             bool used_sfx[64] = {};
@@ -19481,6 +19508,7 @@ int main(int argc, char** argv) {
 #endif
             }
             // When all active slots fit in one window, always pack in canonical ascending slot order (0, 1, ...) so CUDA graphs are reused 100%!
+            const size_t saved_next_slot = next_slot;
             const size_t start_slot = (batch_df2 && batch_wide_df2 && nact_all > 0 && nact_all <= win_cap) ? 0 : next_slot;
             for (size_t offset = 0; offset < bs.size(); ++offset) {
                 const int b = (int) ((start_slot + offset) % bs.size());
@@ -19582,8 +19610,29 @@ int main(int argc, char** argv) {
                 const int64_t from = std::max<int64_t>(ps.reply0, (int64_t) ps.ids.size() - ps.pen_n);
                 ver.set_slot_history(rows[t], ps.ids.data() + from, (int64_t) ps.ids.size() - from);
             }
+            if (kvg.ix_only) {
+                int64_t max_pos = 0;
+                for (int t = 0; t < S; ++t) max_pos = std::max(max_pos, pos[t]);
+                if (max_pos + 64 > kvg.cells &&
+                    !kvg_ensure(max_pos + 64, [&] {
+                        if (in_prompt_read) cudaDeviceSynchronize();
+                        else adapt_quiesce();
+                    })) {
+                    std::printf("ERR the elastic indexer cannot grow: no VRAM is left\n");
+                    return false;
+                }
+            }
             const Clock::time_point w0 = Clock::now();
             if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
+                if (batch_df2 && !drive.d.failed && S > A && err.find("out of memory") != std::string::npos) {
+                    batch_df2_win_cap = S - 1;
+                    std::fprintf(stderr, "strata batch: not enough VRAM left for an %d-row verify window: batch windows are %d rows at most from here\n",
+                                 S, batch_df2_win_cap);
+                    err.clear();
+                    next_slot = saved_next_slot;
+                    strata::core::progress().busy.store(was_busy);
+                    goto retry_batch_df2;
+                }
                 std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                 return false;
             }
@@ -21586,8 +21635,8 @@ int main(int argc, char** argv) {
                 }
                 if (!req_df2 && !req_min_p_set && o.draft_mtp_min_p >= 0.0) req_spec_min_p = o.draft_mtp_min_p;
                 if (req_df2 != policy_is_df2) { std::swap(policy, policy_idle); policy_is_df2 = req_df2; }
-                S_mtp = req_df2 ? S_mtp_wide : S_mtp_narrow;
-                S_look = req_df2 ? S : std::min(S, S_mtp_narrow);
+                S_mtp = req_df2 ? std::min(S_mtp_wide, df2_serve_win_cap) : S_mtp_narrow;
+                S_look = req_df2 ? std::min(S, df2_serve_win_cap) : std::min(S, S_mtp_narrow);
                 if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
             }
             if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
@@ -21834,7 +21883,7 @@ int main(int argc, char** argv) {
             // short follow-ups (< head_alias_min_tokens, e.g. 37-tok chat turns) keep native_head resident (0 ms overhead).
             if (o.prefill_head_alias && !native_head.loaded() && head_restore() != 0) return 1;
             auto kv_quiesce = adapt_quiesce;
-            if (kvg.on) {   // the elastic K/V: this prompt's cells (it gives back what it does not need below)
+            if (kvg.on || kvg.ix_only) {   // the elastic K/V (or MFlashKV elastic indexer): this prompt's cells (it gives back what it does not need below)
                 // a failed growth may leave the tier half-changed: the engine stops (as for any CUDA failure)
                 if (!kvg_ensure(n + 256, kv_quiesce)) {
                     std::printf("ERR the K/V cannot grow to this prompt: no VRAM is left\n");
@@ -22412,7 +22461,7 @@ int main(int argc, char** argv) {
 #else
                 conversations.wants((int64_t) live.size()) && !conversations.has_reuse_for(live) &&
 #endif
-                stages.empty() && o.batch == 0 && !kvg.on) {
+                stages.empty() && o.batch == 0 && !kvg.on && !kvg.ix_only) {
                 swap_t0 = Clock::now();
                 struct SwapStage {
                     SwapStage() { strata::core::progress_at("request: parking the previous conversation"); }
@@ -24005,6 +24054,113 @@ int main(int argc, char** argv) {
                         q0 = q;   // done, or the give-way was not taken there: the rest goes on the same way
                     }
                     return true;
+                }
+                // Opt-in: STRATA_PREFILL_YIELD_TOKENS=N / --prefill-yield-tokens N (unset / 0: this block is skipped and
+                // nothing below changes).  Beside decoding writer slots the read goes in sub-pieces of N tokens on the
+                // read's chunk grid (prefill_yield.hpp: the plan's chunk, else the buffers'), and between two sub-pieces
+                // every writer runs exactly ONE decode step - off the pipeline one batch window (batch_step); on the
+                // pipelined groups one window per active group (pump), then the pipeline is drained before the next
+                // sub-piece.  Token-budgeted: no timer.  A BYIELD is taken at a sub-piece end on the grid.  With no
+                // writer decoding (from the start, or once the last one finished) the rest of the read goes on below,
+                // as before.  STRATA_PREFILL_YIELD_TOKENS_EXACT=1: whole grid chunks only (the reader reads the same
+                // chunks as off; the writers' rows never depend on the read) and off where the read lends expert slots.
+                // STRATA_PIPED_CONCURRENT (above) and STRATA_BATCH_CONCURRENT_READ win when they are on.
+                static const int64_t py_tokens = strata::program::prefill_yield::tokens_setting(
+                    o.prefill_yield_tokens, std::getenv("STRATA_PREFILL_YIELD_TOKENS"), std::getenv("STRATA_Q4_ARCH"));
+                if (py_tokens > 0) {
+                    namespace pyr = strata::program::prefill_yield;
+                    static const bool py_exact = pyr::exact_setting(std::getenv("STRATA_PREFILL_YIELD_TOKENS_EXACT"));
+                    pyr::ReadState py_rs;
+                    py_rs.tokens = py_tokens;
+                    py_rs.exact = py_exact;
+                    py_rs.writers = batch_on();
+                    py_rs.text_only = req_imgs.empty();
+                    py_rs.other_concurrent = conc1;
+                    py_rs.lends_experts = !o.no_prefill_borrow;
+                    py_rs.grid = planned ? plan.chunk : C;
+                    const int64_t py_piece = pyr::sub_piece(py_rs);
+                    if (py_piece > 0) {
+                        const int64_t py_a = a0;
+                        const auto py_t0 = Clock::now();
+                        const int64_t py_rows0 = pipe_rows;
+                        int64_t py_pieces = 0, py_rounds = 0, py_stuck = 0;
+                        double py_dec_ms = 0.0;
+                        int64_t q = a0;
+                        while (q < b0) {
+                            const int64_t r = pyr::piece_end(q, b0, py_piece);
+                            if (!run(q, r)) return false;
+                            ++py_pieces;
+                            q = r;
+                            if (q >= b0) break;
+                            int ys = -1;
+                            const bool grid_pt = pyr::on_grid(py_a, q, py_rs.grid);
+                            {   // a BSTOP that came meanwhile ends its slot at its next window; a BYIELD (on the grid) is
+                                // for this read
+                                std::lock_guard<std::mutex> lk(in_mu);
+                                for (auto it = in_lines.begin(); it != in_lines.end();) {
+                                    if (it->rfind("BSTOP ", 0) == 0) {
+                                        const int b = std::atoi(it->c_str() + 6);
+                                        if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+                                        it = in_lines.erase(it);
+                                    } else if (grid_pt && ys < 0 && it->rfind("BYIELD ", 0) == 0) {
+                                        ys = std::atoi(it->c_str() + 7);
+                                        it = in_lines.erase(it);
+                                    } else {
+                                        ++it;
+                                    }
+                                }
+                            }
+                            if (ys >= 0 && give_way(ys, q, e)) return false;
+                            if (!batch_on()) break;   // the last writer finished: the rest goes on below, as before
+                            const auto td = Clock::now();
+                            in_prompt_read = true;
+                            if (piped) {   // one window per active group, then nothing in flight before the next piece
+                                pyr::PipedRound round(pg.size());
+                                round.start([&](int gi) { return group_active(gi); });
+                                for (bool over = !round.owes_any(); !over;) {
+                                    if (!pump(true)) {
+                                        in_prompt_read = false; batch_fatal = true; e = "a pipelined batch window failed";
+                                        return false;
+                                    }
+                                    over = round.after_pump([&](int gi) { return pg[(size_t) gi].inflight; },
+                                                            [&](int gi) { return group_active(gi); }, pipe_inflight());
+                                }
+                                if (!pipe_drain()) {
+                                    in_prompt_read = false; batch_fatal = true; e = "a pipelined batch window failed";
+                                    return false;
+                                }
+                                if (round.stuck) ++py_stuck;
+                            } else if (!batch_step()) {
+                                in_prompt_read = false; batch_fatal = true; e = "a batch window failed";
+                                return false;
+                            }
+                            in_prompt_read = false;
+                            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - td).count();
+                            ++il_parts;
+                            il_ms += ms;
+                            ++py_rounds;
+                            py_dec_ms += ms;
+                            if (trace) {
+                                std::fprintf(stderr, "strata trace: prefill yield: read to %lld, then one decode step "
+                                                     "(%.1f ms)\n", (long long) q, ms);
+                                std::fflush(stderr);
+                            }
+                        }
+                        if (py_rounds > 0 || py_stuck > 0)   // (a read of one piece had no step to report)
+                            std::fprintf(stderr, "strata batch: prefill yield (%lld-token pieces%s): read %lld tokens in %lld "
+                                                 "pieces in %.0f ms; %lld decode steps between them (%.0f ms%s%s)\n",
+                                         (long long) py_piece, py_exact ? ", exact" : "", (long long) (q - py_a),
+                                         (long long) py_pieces,
+                                         std::chrono::duration<double, std::milli>(Clock::now() - py_t0).count(),
+                                         (long long) py_rounds, py_dec_ms,
+                                         piped ? (", " + std::to_string((long long) (pipe_rows - py_rows0)) + " rows").c_str()
+                                               : "",
+                                         py_stuck > 0 ? (", " + std::to_string((long long) py_stuck) +
+                                                         " rounds where a group could not start").c_str()
+                                                      : "");
+                        if (q >= b0) return true;
+                        a0 = q;   // no writer decodes any more: the rest of the read goes on below, as before
+                    }
                 }
                 // Opt-in (#1906): on the pipelined slot groups a read goes in pieces of STRATA_PIPED_READ_PIECE tokens
                 // (whole chunks).  A piece's end has the pipeline drained, so a waiting shorter request can take
@@ -25663,7 +25819,7 @@ int main(int argc, char** argv) {
                     const int sx = policy.explore_window(T, std::min<int>(S_mtp, (int) drafts.size() + 1));
                     if (sx > 0 && p + sx <= o.max_context) { T = sx; win_forced = true; }
                 }
-                const int T_mtp = T;
+                int T_mtp = T;
                 T += chain_n;
                 const bool timed_round = !first_window;
                 const Clock::time_point round0 = Clock::now();
@@ -25841,8 +25997,8 @@ int main(int argc, char** argv) {
                     cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
                                cudaMemcpyHostToDevice);
                 }
-                // the elastic K/V: the window's cells and the drafter's beyond them
-                if (kvg.on && p + T + 64 > kvg.cells &&
+                // the elastic K/V (or MFlashKV elastic indexer): the window's cells and the drafter's beyond them
+                if ((kvg.on || kvg.ix_only) && p + T + 64 > kvg.cells &&
                     !kvg_ensure(p + T + 64, adapt_quiesce)) {
                     std::printf("ERR the K/V cannot grow: no VRAM is left\n");
                     return 1;
@@ -25857,7 +26013,36 @@ int main(int argc, char** argv) {
                 if (req_df2 && !first_window && !from_sfx && T > 1) ver.set_draft_probs(dprob.data(), T - 1);
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
-                if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
+                bool run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
+                while (!run_ok && !drive.d.failed && req_df2 && T > 1 && !first_window && !merged && !gated_proposal &&
+                       err.find("out of memory") != std::string::npos) {
+                    --T;
+                    T_mtp = std::min(T_mtp, T);
+                    chain_n = std::max(0, T - T_mtp);
+                    df2_serve_win_cap = T;
+                    S_mtp = std::min(S_mtp, T);
+                    S_look = std::min(S_look, T);
+                    policy.disable(T + 1);
+                    std::fprintf(stderr, "strata serve: not enough VRAM left for a %d-token verify window: windows are %d tokens at most from here\n", T + 1, T);
+                    err.clear();
+                    drive.d.layers = 0;
+                    drive.d.experts = 0;
+                    drive.d.failed = false;
+                    if (hist_n > 0) {
+                        strata::kernels::penalty_rows(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), window.data(), T,
+                                                      hist_n, hist_stage.data());
+                        const strata::core::OnDevice on_h(hist_dev);
+                        cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice);
+                    }
+                    // Mandatory anti-zebra fix: Verifier::stage() resets draft_probs_n_ = 0 before capture_t(T),
+                    // so re-stage draft probs before retrying with reduced T (preserves STRATA_VERIFY_TRUNC_TAU).
+                    if (req_df2 && !first_window && !from_sfx && T > 1) {
+                        ver.set_draft_probs(dprob.data(), T - 1);
+                    }
+                    run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
+                }
+                if (!run_ok || drive.d.failed) {
                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                     return 1;

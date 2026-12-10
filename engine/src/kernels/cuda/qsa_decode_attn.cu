@@ -1977,4 +1977,389 @@ bool qsa_prompt_attn_rx6700_batch(const float* q, const QsaAttnPools& pools, con
 #endif
 }
 
+namespace {
+
+constexpr int kVerifyShareMax = 9;
+constexpr int kVerifyMGrp = 2;   // 2 verify rows/CTA: scalarized acc0/acc1 -> 0 reg spills / 0 local mem even at G=12
+
+__global__ void __launch_bounds__(256)
+k_qsa_verify_mean_qi(const float* __restrict__ qi, float* __restrict__ out, int n, int qw, bool anchor_only) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= qw) return;
+    if (anchor_only || n <= 1) {
+        out[i] = qi[i];
+        return;
+    }
+    float acc = 0.0f;
+    for (int m = 0; m < n; ++m) acc += qi[(size_t) m * qw + i];
+    out[i] = acc * (1.0f / (float) n);
+}
+
+__global__ void __launch_bounds__(256)
+k_qsa_verify_union_tail(int32_t* __restrict__ sel_ids, const int32_t* __restrict__ steps, int n, int max_out,
+                        int32_t* __restrict__ d_shared_n) {
+    __shared__ int32_t s_ids[2080];
+    __shared__ int32_t s_cnt;
+    const int t = threadIdx.x;
+    const int32_t p0 = steps[kStepPos];
+    const int32_t w0 = steps[kStepWidth];
+    const int32_t tail_lo = (p0 >= 4) ? ((p0 - 4) & ~3) : 0;
+    const int32_t tail_hi = p0 + n - 1;
+    if (t == 0) {
+        int32_t cnt = 0;
+        const int32_t lim = w0 < 2064 ? w0 : 2064;
+        for (int32_t i = 0; i < lim; ++i) {
+            const int32_t c = sel_ids[i];
+            if (c < tail_lo && cnt < 2080) s_ids[cnt++] = c;
+        }
+        for (int32_t c = tail_lo; c <= tail_hi; ++c) {
+            if (cnt < max_out && cnt < 2080) s_ids[cnt++] = c;
+        }
+        s_cnt = cnt;
+        *d_shared_n = cnt;
+    }
+    __syncthreads();
+    const int32_t cnt = s_cnt;
+    for (int32_t i = t; i < cnt; i += blockDim.x) sel_ids[i] = s_ids[i];
+}
+
+__device__ __forceinline__ float verify_reduce_g(const float (&part)[16], int lane) {
+    float r8[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const bool hi = (lane & 16) != 0;
+        r8[i] = (hi ? part[i + 8] : part[i]) + __shfl_xor_sync(0xffffffffu, hi ? part[i] : part[i + 8], 16);
+    }
+    float r4[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const bool hi = (lane & 8) != 0;
+        r4[i] = (hi ? r8[i + 4] : r8[i]) + __shfl_xor_sync(0xffffffffu, hi ? r8[i] : r8[i + 4], 8);
+    }
+    float r2[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const bool hi = (lane & 4) != 0;
+        r2[i] = (hi ? r4[i + 2] : r4[i]) + __shfl_xor_sync(0xffffffffu, hi ? r4[i] : r4[i + 2], 4);
+    }
+    const bool hi2 = (lane & 2) != 0;
+    const float r1 = (hi2 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffffu, hi2 ? r2[0] : r2[1], 2);
+    return r1 + __shfl_xor_sync(0xffffffffu, r1, 1);
+}
+
+__device__ __forceinline__ int verify_head_of_lane(int lane) {
+    return ((lane >> 4) & 1) * 8 + ((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1);
+}
+
+template <int KV_MODE>
+__device__ __forceinline__ float load_v1_shared(const QsaAttnPools& p, long long row, int d) {
+    if constexpr (KV_MODE == 0) {
+        return __half2float(__ushort_as_half(__ldg(p.v_pool + row * HD + d)));
+    } else if constexpr (KV_MODE == 1) {
+        const float sc = __half2float(__ushort_as_half(__ldg(p.v_scale + row * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP)));
+        return Q8_CODE(p, __ldg(p.v_q + row * HD + d)) * sc;
+    } else {
+        constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
+        const int b = d / QK4_0;
+        const int rem = d % QK4_0;
+        const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(p.v_q4 + row * bytes_per_head) + b;
+        const float sc = __half2float(__ushort_as_half(__ldg(&blk->d)));
+        const int j = rem < 16 ? rem : (rem - 16);
+        const uint8_t byte = __ldg(blk->qs + j);
+        const int nibble = (rem < 16) ? ((byte & 0x0F) - 8) : ((byte >> 4) - 8);
+        return (float) nibble * sc;
+    }
+}
+
+template <int KV_MODE>
+__global__ void __launch_bounds__(THREADS)
+attn_verify_shared_chunk_kernel(const float* q_, QsaAttnPools p,
+                                const int32_t* shared_ids_,
+                                const int32_t* d_shared_n_,
+                                const int32_t* steps_,
+                                int n_kv_heads, int page_size, float scale,
+                                float* part_acc_,
+                                float* part_m_,
+                                float* part_l_,
+                                int n_chunks, int n_q, long long scratch_stride) {
+    pdl_trigger();
+    pdl_wait();
+    const float* STRATA_PDL_RESTRICT_SM90 q = q_;
+    const int32_t* STRATA_PDL_RESTRICT_SM90 shared_ids = shared_ids_;
+    const int32_t* STRATA_PDL_RESTRICT_SM90 d_shared_n = d_shared_n_;
+    const int32_t* STRATA_PDL_RESTRICT_SM90 steps = steps_;
+    float* STRATA_PDL_RESTRICT_SM90 part_acc = part_acc_;
+    float* STRATA_PDL_RESTRICT_SM90 part_m = part_m_;
+    float* STRATA_PDL_RESTRICT_SM90 part_l = part_l_;
+    const int chunk = blockIdx.x;
+    const int kvh = blockIdx.y;
+    const int m0 = (int) blockIdx.z * kVerifyMGrp;
+    const int nm = min(kVerifyMGrp, n_q - m0);
+    if (nm <= 0) return;
+
+    const int t = threadIdx.x;
+    const int lane = t & 31;
+    const int warp = t >> 5;
+    const int n_head = n_kv_heads * G;
+
+    const int raw_ids = __ldg(d_shared_n);
+    const int max_ids = n_chunks * CHUNK;
+    const int n_ids = raw_ids < max_ids ? raw_ids : max_ids;
+    const int c0 = chunk * CHUNK;
+    const int n_here = min(CHUNK, n_ids - c0);
+    if (n_here <= 0) {
+        if (t < G) {
+            const int slot0 = kvh * n_chunks + chunk;
+            part_m[(size_t) m0 * scratch_stride + slot0 * G + t] = -FLT_MAX;
+            part_l[(size_t) m0 * scratch_stride + slot0 * G + t] = 0.0f;
+            if (nm == 2) {
+                part_m[(size_t) (m0 + 1) * scratch_stride + slot0 * G + t] = -FLT_MAX;
+                part_l[(size_t) (m0 + 1) * scratch_stride + slot0 * G + t] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    __shared__ __align__(16) float sq[kVerifyMGrp][G][HD];   // 16 KiB (G=8) / 24 KiB (G=12)
+    __shared__ float sp[kVerifyMGrp][G][CHUNK];              //  4 KiB (G=8) /  6 KiB (G=12)
+    __shared__ long long srow[CHUNK];
+    __shared__ int32_t scell[CHUNK];
+    __shared__ int32_t s_max_pos[kVerifyMGrp];
+    __shared__ int s_n_here;
+
+    if (t == 0) s_n_here = n_here;
+
+    // Stage nm verify queries for this KV head into SMEM (0 global Q reads inside score loop!)
+    for (int mi = 0; mi < nm; ++mi) {
+        const float* qm = q + (size_t) (m0 + mi) * (size_t) n_head * HD + (size_t) (kvh * G) * HD;
+        for (int i = t; i < G * HD; i += THREADS) sq[mi][i / HD][i % HD] = qm[i];
+    }
+    if (t < CHUNK) {
+        long long r = -1;
+        int32_t cell = 0x7fffffff;
+        if (t < n_here) {
+            cell = __ldg(shared_ids + c0 + t);
+            const long long page = (long long) __ldg(p.page_table + cell / page_size);
+            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+        }
+        srow[t] = r;
+        scell[t] = cell;
+    }
+    if (t < nm) s_max_pos[t] = __ldg(steps + (size_t) (m0 + t) * kStepCount + kStepPos);
+    __syncthreads();
+
+    // Score pass: load each K cell ONCE into registers and evaluate nm verify rows from SMEM using 16-shuffle reduce
+    const int hd = verify_head_of_lane(lane);
+    for (int c = warp; c < CHUNK; c += WARPS) {
+        if (c >= n_here || srow[c] < 0) {
+            if (lane < G) {
+                sp[0][lane][c] = -FLT_MAX;
+                if (nm == 2) sp[1][lane][c] = -FLT_MAX;
+            }
+            continue;
+        }
+        float k8[8];
+        load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
+        const int32_t cell_pos = scell[c];
+#pragma unroll 1
+        for (int mi = 0; mi < nm; ++mi) {
+            if (cell_pos > s_max_pos[mi]) {
+                if (lane < G) sp[mi][lane][c] = -FLT_MAX;
+                continue;
+            }
+            float part[16];
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+                const float4 qa = *reinterpret_cast<const float4*>(&sq[mi][h][lane * 8]);
+                const float4 qb = *reinterpret_cast<const float4*>(&sq[mi][h][lane * 8 + 4]);
+                part[h] = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
+                          k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
+            }
+#pragma unroll
+            for (int h = G; h < 16; ++h) part[h] = 0.0f;
+            const float s = verify_reduce_g(part, lane);
+            if ((lane & 1) == 0 && hd < G) sp[mi][hd][c] = s * scale;
+        }
+    }
+    __syncthreads();
+
+    // Per-(verify row, head) chunk softmax; reuse sq storage for cell-major probabilities spt[mi][c][h]
+    float (*const spt)[CHUNK][G] = reinterpret_cast<float (*)[CHUNK][G]>(&sq[0][0][0]);
+    const int total_mh = nm * G;
+    for (int mh = warp; mh < total_mh; mh += WARPS) {
+        const int mi = mh / G;
+        const int h = mh % G;
+        const int m = m0 + mi;
+        const float a = sp[mi][h][lane];
+        const float b = sp[mi][h][lane + 32];
+        const float mx = warp_max(fmaxf(a, b));
+        const bool va = (lane < n_here && srow[lane] >= 0 && scell[lane] <= s_max_pos[mi] && a > -FLT_MAX * 0.5f);
+        const bool vb = (lane + 32 < n_here && srow[lane + 32] >= 0 && scell[lane + 32] <= s_max_pos[mi] && b > -FLT_MAX * 0.5f);
+        const float ea = va ? __expf(a - mx) : 0.0f;
+        const float eb = vb ? __expf(b - mx) : 0.0f;
+        spt[mi][lane][h] = ea;
+        spt[mi][lane + 32][h] = eb;
+        const float l = warp_sum(ea + eb);
+        if (lane == 0) {
+            const int slot_s = (int) blockIdx.y * n_chunks + (int) blockIdx.x;
+            part_m[(size_t) m * scratch_stride + slot_s * G + h] = (l > 0.0f) ? mx : -FLT_MAX;
+            part_l[(size_t) m * scratch_stride + slot_s * G + h] = l;
+        }
+    }
+    __syncthreads();
+
+    // Value accumulation: load each V element ONCE across nm verify rows; scalarized acc0/acc1 keeps G=12 in registers
+    // (1-cell-at-a-time fold avoids keeping 4x 64-bit row indices + 4x V live across 24 accumulators -> 0 spills on sm_86/sm_120)
+    const int n_here_v = s_n_here;
+    float acc0[G], acc1[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) {
+        acc0[h] = 0.0f;
+        acc1[h] = 0.0f;
+    }
+#pragma unroll 1
+    for (int c = 0; c < n_here_v; ++c) {
+        const long long r = srow[c];
+        if (r < 0) continue;
+        const float v = load_v1_shared<KV_MODE>(p, r, t);
+        fold_cell<G>(acc0, spt[0][c], v);
+        if (nm == 2) fold_cell<G>(acc1, spt[1][c], v);
+    }
+    {
+        const int slot_w = (int) blockIdx.y * n_chunks + (int) blockIdx.x;
+        const int m0_w = (int) blockIdx.z * kVerifyMGrp;
+        float* dst0 = part_acc + (size_t) m0_w * scratch_stride;
+#pragma unroll
+        for (int h = 0; h < G; ++h) dst0[((size_t) slot_w * G + h) * HD + t] = acc0[h];
+        if (nm == 2) {
+            float* dst1 = part_acc + (size_t) (m0_w + 1) * scratch_stride;
+#pragma unroll
+            for (int h = 0; h < G; ++h) dst1[((size_t) slot_w * G + h) * HD + t] = acc1[h];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(HD)
+attn_verify_shared_merge_kernel(const float* part_acc_,
+                                const float* part_m_,
+                                const float* part_l_,
+                                const int32_t* d_shared_n_,
+                                int n_chunks, float* attn_,
+                                long long scratch_stride) {
+    pdl_trigger();
+    pdl_wait();
+    const float* STRATA_PDL_RESTRICT_SM90 part_acc = part_acc_;
+    const float* STRATA_PDL_RESTRICT_SM90 part_m = part_m_;
+    const float* STRATA_PDL_RESTRICT_SM90 part_l = part_l_;
+    const int32_t* STRATA_PDL_RESTRICT_SM90 d_shared_n = d_shared_n_;
+    float* STRATA_PDL_RESTRICT_SM90 attn = attn_;
+    const int head = blockIdx.x;
+    const int m = blockIdx.y;
+    const int n_head = gridDim.x;
+    const int kvh = head / G;
+    const int h = head % G;
+    const int d = threadIdx.x;
+    const int n_ids = __ldg(d_shared_n);
+    const int n_act = n_ids > 0 ? min(n_chunks, (n_ids + CHUNK - 1) / CHUNK) : 0;
+
+    part_acc += (size_t) m * scratch_stride;
+    part_m += (size_t) m * scratch_stride;
+    part_l += (size_t) m * scratch_stride;
+    attn += (size_t) m * (size_t) n_head * HD;
+
+    float M = -FLT_MAX;
+    for (int c = 0; c < n_act; ++c) {
+        const int slot = kvh * n_chunks + c;
+        M = fmaxf(M, part_m[slot * G + h]);
+    }
+    float L = 0.0f;
+    float out = 0.0f;
+    if (M > -FLT_MAX * 0.5f) {
+        for (int c = 0; c < n_act; ++c) {
+            const int slot = kvh * n_chunks + c;
+            const float mc = part_m[slot * G + h];
+            const float lc = part_l[slot * G + h];
+            if (lc > 0.0f && mc > -FLT_MAX * 0.5f) {
+                const float w = __expf(mc - M);
+                L = fmaf(lc, w, L);
+                out = fmaf(part_acc[((size_t) slot * G + h) * HD + d], w, out);
+            }
+        }
+    }
+    attn[(size_t) head * HD + d] = L > 0.0f ? (out / L) : 0.0f;
+}
+
+}  // namespace
+
+void qsa_verify_mean_qi(const float* qi, float* out, int n_q, int qw, bool anchor_only, void* stream) {
+    if (n_q < 1 || qw <= 0 || !qi || !out) return;
+    k_qsa_verify_mean_qi<<<(unsigned) ((qw + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        qi, out, n_q, qw, anchor_only);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_verify_mean_qi: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+void qsa_verify_union_tail(int32_t* sel_ids, const int32_t* steps, int n_q, int max_out, int32_t* d_shared_n,
+                           void* stream) {
+    if (n_q < 1 || max_out <= 0 || !sel_ids || !steps || !d_shared_n) return;
+    k_qsa_verify_union_tail<<<1, 256, 0, (cudaStream_t) stream>>>(sel_ids, steps, n_q, max_out, d_shared_n);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_verify_union_tail: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+bool qsa_decode_attn_verify_shared(const float* q, const QsaAttnPools& pools, const int32_t* shared_ids,
+                                   const int32_t* d_shared_n, const int32_t* steps, int64_t cap, const QsaShapes& s,
+                                   float* scratch, float* attn, int64_t n_q, void* stream) {
+    if (n_q < 2 || n_q > kVerifyShareMax || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv ||
+        cap <= 0 || !q || !shared_ids || !d_shared_n || !steps || !pools.page_table || !scratch || !attn) {
+        return false;
+    }
+    const int kv_mode = attn_kv_mode(pools);
+    if (kv_mode == 3 ? (!pools.k_scale || !pools.v_q4)
+                     : (kv_mode == 2 ? (!pools.v_q4) : (kv_mode == 1 ? (!pools.v_q || !pools.k_scale || !pools.v_scale)
+                                                                     : (!pools.k_pool || !pools.v_pool)))) {
+        return false;
+    }
+    const int64_t cap_shared = cap + 16;
+    const int n_chunks = (int) ((cap_shared + CHUNK - 1) / CHUNK);
+    const long long stride = (long long) qsa_decode_attn_scratch_floats(cap_shared, s);
+    float* part_acc = scratch;
+    float* part_m = scratch + (size_t) n_chunks * s.n_head * HD;
+    float* part_l = part_m + (size_t) n_chunks * s.n_head;
+    const float scale = 1.0f / sqrtf((float) HD);
+    const unsigned m_groups = (unsigned) ((n_q + kVerifyMGrp - 1) / kVerifyMGrp);
+    const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, m_groups);
+    cudaStream_t st = (cudaStream_t) stream;
+    if (kv_mode == 3)
+        launch_pdl(attn_verify_shared_chunk_kernel<3>, grid, dim3(THREADS), 0, st, q, pools, shared_ids, d_shared_n,
+                   steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) n_q,
+                   stride);
+    else if (kv_mode == 2)
+        launch_pdl(attn_verify_shared_chunk_kernel<2>, grid, dim3(THREADS), 0, st, q, pools, shared_ids, d_shared_n,
+                   steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) n_q,
+                   stride);
+    else if (kv_mode == 1)
+        launch_pdl(attn_verify_shared_chunk_kernel<1>, grid, dim3(THREADS), 0, st, q, pools, shared_ids, d_shared_n,
+                   steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) n_q,
+                   stride);
+    else
+        launch_pdl(attn_verify_shared_chunk_kernel<0>, grid, dim3(THREADS), 0, st, q, pools, shared_ids, d_shared_n,
+                   steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) n_q,
+                   stride);
+    launch_pdl(attn_verify_shared_merge_kernel, dim3((unsigned) s.n_head, (unsigned) n_q), dim3(HD), 0, st,
+               part_acc, part_m, part_l, d_shared_n, n_chunks, attn, stride);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_decode_attn_verify_shared: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+}
+
 }  // namespace strata::kernels

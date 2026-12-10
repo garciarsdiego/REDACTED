@@ -255,6 +255,7 @@ struct QsaState {
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
     float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim) FP32, or FP16 when idx_pooled_fp16 == true
     bool idx_pooled_fp16 = false;    ///< true: idx_pooled holds uint16_t IEEE FP16 rows (half the VRAM)
+    bool idx_pooled_elastic = false; ///< true: idx_pooled lives in an ElasticPool VMM range (kv_elastic)
     uint16_t* idx_pooled_f16() const { return reinterpret_cast<uint16_t*>(idx_pooled); }
     float* idx_pooled_allocation = nullptr;
     size_t idx_pooled_allocation_bytes = 0;
@@ -300,6 +301,10 @@ void qsa_set_kv_resident(int64_t cells);
 /// captured graphs stay valid.  Set before sizing and initializing the session and the drafter.
 void qsa_set_kv_elastic(bool enabled, int64_t init_cells);
 bool qsa_kv_elastic();
+/// True when any elastic pool (full KV+indexer or MFlashKV indexer-only) is active in this session.
+bool qsa_kv_elastic_any();
+/// STRATA_Q4_ELASTIC_IX (exact; also active when STRATA_Q4_ARCH=1): allocate/grow idx_pooled in VMM chunks.
+bool qsa_elastic_ix_enabled();
 /// Cells every elastic state can hold now (INT64_MAX when none is elastic).
 int64_t qsa_kv_elastic_cells();
 /// Chunks still to map for every elastic state to hold `cells` cells.

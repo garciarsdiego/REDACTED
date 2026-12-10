@@ -2,6 +2,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/core/tap_plan.hpp"
+#include "strata/core/q4_arch_switch.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
 #include "strata/prefill/copy_events.hpp"
 #include "strata/prefill/timer_marks.hpp"
@@ -6301,21 +6302,43 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                                     steps0, nb, m.sel_batch, m.max_blocks, s,
                                                                                     m.sel_scores, m.attn, tp_bytes, m.cs, active));
 #endif
-                        if (st.idx_pooled_fp16) {
-                            if (!tp_call && (old_sel || !strata::kernels::qsa_block_scores_tc_fp16(st.idx_pooled_f16(), st.idx_dead, m.q_idx + t0 * kIdxQW,
-                                                                                                  steps0, nb, m.max_blocks, s, m.sel_scores,
-                                                                                                  m.cs, active)))
-                                strata::kernels::qsa_block_scores_fp16(st.idx_pooled_f16(), st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
-                                                                       m.max_blocks, s, m.sel_scores, m.cs, active);
-                        } else {
-                            if (!tp_call && (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
-                                                                                 steps0, nb, m.max_blocks, s, m.sel_scores,
-                                                                                 m.cs, active)))
-                                strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
-                                                                  m.max_blocks, s, m.sel_scores, m.cs, active);
+                        bool lsa_done = false;
+#if !defined(STRATA_GPU_METAL)
+                        {
+                            static const bool lsa_on = strata::core::q4_arch_flag("STRATA_QSA_LSA_SCAN", /*lossy=*/false);
+                            static const int64_t lsa_min = strata::kernels::qsa_lsa_min_blocks();
+                            const uint64_t sel_bytes = (uint64_t) m.sel_batch * (uint64_t) m.max_blocks * sizeof(float);
+                            if (lsa_on && !old_sel && !tp_call && active >= lsa_min &&
+                                sel_bytes >= strata::kernels::qsa_lsa_scratch_bytes(nb)) {
+                                lsa_done = st.idx_pooled_fp16
+                                    ? strata::kernels::qsa_block_select_lsa_fp16(
+                                          st.idx_pooled_f16(), st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
+                                          m.max_blocks, m.cap, s, m.sel_ids + t0 * m.cap, m.cs, active,
+                                          m.sel_scores, sel_bytes)
+                                    : strata::kernels::qsa_block_select_lsa(
+                                          st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
+                                          m.max_blocks, m.cap, s, m.sel_ids + t0 * m.cap, m.cs, active,
+                                          m.sel_scores, sel_bytes);
+                            }
                         }
-                        strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
-                                                        m.sel_ids + t0 * m.cap, m.cs, active);
+#endif
+                        if (!lsa_done) {
+                            if (st.idx_pooled_fp16) {
+                                if (!tp_call && (old_sel || !strata::kernels::qsa_block_scores_tc_fp16(st.idx_pooled_f16(), st.idx_dead, m.q_idx + t0 * kIdxQW,
+                                                                                                      steps0, nb, m.max_blocks, s, m.sel_scores,
+                                                                                                      m.cs, active)))
+                                    strata::kernels::qsa_block_scores_fp16(st.idx_pooled_f16(), st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
+                                                                           m.max_blocks, s, m.sel_scores, m.cs, active);
+                            } else {
+                                if (!tp_call && (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
+                                                                                     steps0, nb, m.max_blocks, s, m.sel_scores,
+                                                                                     m.cs, active)))
+                                    strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
+                                                                      m.max_blocks, s, m.sel_scores, m.cs, active);
+                            }
+                            strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
+                                                            m.sel_ids + t0 * m.cap, m.cs, active);
+                        }
 #if !defined(STRATA_GPU_METAL)
                         // STRATA_SELECT_TWO_PASS_CHECK=1 (diagnostic, one GPU): today's scores and ids for the same
                         // queries, compared with the two-pass ones (counts at the prompt's end).  Their buffers are the
@@ -11008,21 +11031,43 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             const int64_t active = (int64_t) m.steps_host[(size_t) ((q0 + nb - 1) * strata::kernels::kStepCount +
                                                                                     strata::kernels::kStepNBid)] + 1;
                             static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
-                            if (st.idx_pooled_fp16) {
-                                if (old_sel || !strata::kernels::qsa_block_scores_tc_fp16(st.idx_pooled_f16(), st.idx_dead, m.q_idx + q0 * 512,
-                                                                                          steps0, nb, m.max_blocks, s, m.sel_scores,
-                                                                                          cs, active))
-                                    strata::kernels::qsa_block_scores_fp16(st.idx_pooled_f16(), st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
-                                                                           m.max_blocks, s, m.sel_scores, cs, active);
-                            } else {
-                                if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512,
-                                                                                     steps0, nb, m.max_blocks, s, m.sel_scores,
-                                                                                     cs, active))
-                                    strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
-                                                                      m.max_blocks, s, m.sel_scores, cs, active);
+                            bool lsa_done = false;
+#if !defined(STRATA_GPU_METAL)
+                            {
+                                static const bool lsa_on = strata::core::q4_arch_flag("STRATA_QSA_LSA_SCAN", /*lossy=*/false);
+                                static const int64_t lsa_min = strata::kernels::qsa_lsa_min_blocks();
+                                const uint64_t sel_bytes = (uint64_t) m.sel_batch * (uint64_t) m.max_blocks * sizeof(float);
+                                if (lsa_on && !old_sel && active >= lsa_min &&
+                                    sel_bytes >= strata::kernels::qsa_lsa_scratch_bytes(nb)) {
+                                    lsa_done = st.idx_pooled_fp16
+                                        ? strata::kernels::qsa_block_select_lsa_fp16(
+                                              st.idx_pooled_f16(), st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
+                                              m.max_blocks, m.cap, s, m.sel_ids + q0 * m.cap, cs, active,
+                                              m.sel_scores, sel_bytes)
+                                        : strata::kernels::qsa_block_select_lsa(
+                                              st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
+                                              m.max_blocks, m.cap, s, m.sel_ids + q0 * m.cap, cs, active,
+                                              m.sel_scores, sel_bytes);
+                                }
                             }
-                            strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
-                                                            m.sel_ids + q0 * m.cap, cs, active);
+#endif
+                            if (!lsa_done) {
+                                if (st.idx_pooled_fp16) {
+                                    if (old_sel || !strata::kernels::qsa_block_scores_tc_fp16(st.idx_pooled_f16(), st.idx_dead, m.q_idx + q0 * 512,
+                                                                                              steps0, nb, m.max_blocks, s, m.sel_scores,
+                                                                                              cs, active))
+                                        strata::kernels::qsa_block_scores_fp16(st.idx_pooled_f16(), st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
+                                                                               m.max_blocks, s, m.sel_scores, cs, active);
+                                } else {
+                                    if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512,
+                                                                                         steps0, nb, m.max_blocks, s, m.sel_scores,
+                                                                                         cs, active))
+                                        strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
+                                                                          m.max_blocks, s, m.sel_scores, cs, active);
+                                }
+                                strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
+                                                                m.sel_ids + q0 * m.cap, cs, active);
+                            }
                         }
                         const bool mflash_union = mflash && (p0 + T > mf_gather.cap_cells);
                         if (mflash && !mflash_union && p0 > 0) {

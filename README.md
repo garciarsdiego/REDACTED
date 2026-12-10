@@ -1,7 +1,7 @@
 <a id="top"></a>
-# Strata — 3-Architecture Engineering Fork (`2× RTX 5060 Ti sm_120a` + `RTX 3060 6 GB sm_86` + `GTX 1060 6 GB sm_61`, v1 → v5.1)
+# Strata — 3-Architecture Engineering Fork (`2× RTX 5060 Ti sm_120a` + `RTX 3060 6 GB sm_86` + `GTX 1060 6 GB sm_61`, v1 → v5.2)
 
-[![Version](https://img.shields.io/badge/release-v5.1--3gpu--lab-0ab887)](https://github.com/garciarsdiego/Strata/releases)
+[![Version](https://img.shields.io/badge/release-v5.2%20%2F%20v5.1--3gpu--lab-0ab887)](docs/UPSTREAM_V52_PORT_BENCHMARKS.md#english)
 [![Desktop GPU](https://img.shields.io/badge/Desktop-2x%20RTX%205060%20Ti%20sm__120a-3b82f6)](docs/DESKTOP_SM120_V5_BENCHMARKS.md#english)
 [![Laptop Ampere](https://img.shields.io/badge/Laptop-RTX%203060%206GB%20sm__86-76b900)](docs/RTX3060_6GB_BENCHMARKS.md#english)
 [![Laptop Pascal](https://img.shields.io/badge/Pascal-GTX%201060%206GB%20sm__61-f59e0b)](#en-pascal-results)
@@ -15,23 +15,23 @@
 | # | 🇺🇸 English Section | 🇧🇷 Equivalente em Português |
 | :-: | :--- | :--- |
 | 1 | [Real-World Results (2× RTX 5060 Ti · RTX 3060 6 GB · GTX 1060 6 GB)](#en-results) | [Resultados Reais (2× RTX 5060 Ti · RTX 3060 6 GB · GTX 1060 6 GB)](#pt-resultados) |
-| 2 | [Key Engineering Evolution (v1 → v5.1)](#en-evolution) | [Principais Evoluções do Fork (v1 → v5.1)](#pt-evolucao) |
+| 2 | [Key Engineering Evolution (v1 → v5.2)](#en-evolution) | [Principais Evoluções do Fork (v1 → v5.2)](#pt-evolucao) |
 | 3 | [How to Build (Windows + CUDA 13.3 / 12.9)](#en-build) | [Como Compilar (Windows + CUDA 13.3 / 12.9)](#pt-compilar) |
 | 4 | [Running the OpenAI / Anthropic API & Session Logger](#en-api) | [Como Subir a API OpenAI / Anthropic e Log de Sessão](#pt-api) |
 | 5 | [Repository Branches & Tags](#en-branches) | [Branches e Tags do Repositório](#pt-branches) |
 | 6 | [AI Engineering Effort, Tokens & API Cost (`v1 → v5.1`)](#en-cost) | [Esforço de Engenharia IA, Tokens e Custo API (`v1 → v5.1`)](#pt-custo) |
 | 7 | [Credits & License](#en-credits) | [Créditos e Licença](#pt-creditos) |
-| — | [v5 Desktop 2×5060 Ti Report (EN/PT)](docs/DESKTOP_SM120_V5_BENCHMARKS.md#english) · [v4 Laptop 6 GB Report (EN/PT)](docs/RTX3060_6GB_BENCHMARKS.md#english) · [Interactive Dashboard](docs/benchmark_dashboard.html) | [Relatório Desktop v5 (PT-BR)](docs/DESKTOP_SM120_V5_BENCHMARKS.md#portugues) · [Relatório Notebook v4 (PT-BR)](docs/RTX3060_6GB_BENCHMARKS.md#portugues) · [README Original (Upstream)](docs/UPSTREAM_README.md) |
+| — | [v5.2 Upstream Port Report (EN/PT)](docs/UPSTREAM_V52_PORT_BENCHMARKS.md#english) · [v5 Desktop 2×5060 Ti Report (EN/PT)](docs/DESKTOP_SM120_V5_BENCHMARKS.md#english) · [v4 Laptop 6 GB Report (EN/PT)](docs/RTX3060_6GB_BENCHMARKS.md#english) · [Interactive Dashboard](docs/benchmark_dashboard.html) | [Relatório Port v5.2 (PT-BR)](docs/UPSTREAM_V52_PORT_BENCHMARKS.md#portugues) · [Relatório Desktop v5 (PT-BR)](docs/DESKTOP_SM120_V5_BENCHMARKS.md#portugues) · [Relatório Notebook v4 (PT-BR)](docs/RTX3060_6GB_BENCHMARKS.md#portugues) · [README Original (Upstream)](docs/UPSTREAM_README.md) |
 
 ---
 
 <a id="english"></a>
 # 🇺🇸 English
 
-> Personal engineering fork of **[Niko1221/Strata](https://github.com/Niko1221/Strata)** running **Qwen4-35B-A3B (`GSQ-RCO-IQ3_XXS`, `UD-Q4_K_XL`, and custom `Q4_K_M-imatrix` fine-tunes) + 20B Engram + DFlash 2 + Adaptive-Looped Qwen4 v3** at up to **128K context** across **three dedicated Windows 11 single-arch builds** (plus dual-arch `strata.exe`):
-> - **Desktop (`strata-sm120.exe`, `51.89 MiB`, pure `sm_120a` + Zen 5 AVX-512/BF16):** **2× RTX 5060 Ti 16 GB** (PP2 `K=20`, 100% 10,240/10,240 VRAM experts, **261.6 tok/s** Python / **4,123.6 tok/s** prefill, **16 MiB** dynamic L2 persist, native **Adaptive-Looped v3 + `commit_p1`**, persistent streaming `--session-log`).
-> - **Ampere Laptop (`strata-rtx3060.exe`, `45.63 MiB`, pure `sm_86`, 0 runtime cuBLAS):** **RTX 3060 Laptop 6 GB** + Intel i7-11800H (Tiger Lake AVX-512) + 64 GB DDR4 (**85.6–91.4 tok/s** Python / **641.8–701.9 tok/s** prefill, **2,902–2,911** VRAM expert slots, zero-eviction **128K `MFlashKV`**, and **`Adaptive-Looped` v3 fitting inside 6 GB VRAM** at `37.5 tok/s`!).
-> - **Pascal Laptop (`strata-gtx1060.exe`, `47.12 MiB`, pure `sm_61` via CUDA 12.9):** **2016 GTX 1060 6 GB** (Predator Helios 300, i7-8750H AVX2, 32 GB DDR4, NVMe, **no Tensor Cores**) — **38.1 tok/s** Python 512t (`80.5%` draft acc!), **238.2 tok/s** prefill, **2,734** VRAM expert slots, and **128K `MFlashKV`** (`202.2 PP · 23.2 dec`, only `19.5/31.8 GiB` RAM via auto `--ple-io direct`).
+> Personal engineering fork of **[Niko1221/Strata](https://github.com/Niko1221/Strata)** (now **v5.2**, selectively ported from `Niko1221/Strata @ 7db50583b` on top of `v5.1-3gpu-lab`) running **Qwen4-35B-A3B (`GSQ-RCO-IQ3_XXS`, `UD-Q4_K_XL`, and custom `Q4_K_M-imatrix` fine-tunes) + 20B Engram + DFlash 2 + Adaptive-Looped Qwen4 v3** at up to **128K context** across **three dedicated Windows 11 single-arch builds** (plus dual-arch `strata.exe`):
+> - **Desktop (`strata-sm120.exe`, `52.36 MiB`, pure `sm_120a` + Zen 5 AVX-512/BF16):** **2× RTX 5060 Ti 16 GB** (PP2 `K=20`, 100% 10,240/10,240 VRAM experts, **261.6 tok/s** Python / **5,606.9 tok/s** 38.6K prefill `+11.8%` via `K8V4_TC`, **16 MiB** dynamic L2 persist, native **Adaptive-Looped v3 + `commit_p1`**, persistent streaming `--session-log`).
+> - **Ampere Laptop (`strata-rtx3060.exe`, `46.03 MiB`, pure `sm_86`, 0 runtime cuBLAS):** **RTX 3060 Laptop 6 GB** + Intel i7-11800H (Tiger Lake AVX-512) + 64 GB DDR4 (**85.6–91.4 tok/s** Python / **1,273.2 tok/s** 20K prefill `+7.5%`, **2,961** 128K VRAM slots via `ELASTIC_IX` **`+52 slots / +60 MiB`**, zero-eviction **128K `MFlashKV`**, and **`Adaptive-Looped` v3 fitting inside 6 GB VRAM** at `37.5 tok/s`!).
+> - **Pascal Laptop (`strata-gtx1060.exe`, `47.33 MiB`, pure `sm_61` via CUDA 12.9):** **2016 GTX 1060 6 GB** (Predator Helios 300, i7-8750H AVX2, 32 GB DDR4, NVMe, **no Tensor Cores**) — **39.5 tok/s** `think-code` (`38.1 tok/s` Python 512t, `80.5–89.1%` draft acc), **238.2 tok/s** prefill, **2,751** 128K VRAM slots via `ELASTIC_IX` **`+52 slots / +60 MiB`**, and **128K `MFlashKV`** (`209.0 PP · 27.2 dec`, only `19.5–20.0/31.8 GiB` RAM via auto `--ple-io direct`).
 
 ---
 
@@ -77,6 +77,16 @@ Running `Qwen4-35B-A3B` (`GSQ-RCO-IQ3_XXS`) + 20B Engram + DFlash 2 + `MFlashKV`
 
 *(Out-of-the-box **`38.1 tok/s`** on a 2016 GTX 1060 6 GB with 12.1 GiB of free RAM remaining out of 32 GB!)*
 
+### 1D. v5.2 Selective Upstream Port Highlights (`Niko1221/Strata @ 7db50583b` — Live 3-GPU A/B)
+
+| Host / GPU | Mode / Scenario | v5.1 Baseline | **v5.2 Ported (`feat/upstream-cherry-v5.2`)** | Delta / Notes |
+| :--- | :--- | :---: | :---: | :--- |
+| **Desktop 2× RTX 5060 Ti** | `prefill11k` / `prefill38k` (`qwen4-tunadao`, `k8v4`) | `3,980.0` / `5,014.3` PP | **`4,265.5` (+7.2%) / `5,606.9` (+11.8%) PP** (`146.1` dec) | `STRATA_QSA_K8V4_TC=1` (default ON `sm_80+`), identical greedy text |
+| **RTX 3060 6 GB (`nb-3060`)** | `64K k8v4` `long20k` (`20,361t`) | `2,901` slots · `1,184.0` PP | **`2,918` (+17) slots · `1,273.2` (+7.5%) PP** | `ELASTIC_IX + K8V4_TC` default ON; 100% lossless |
+| **RTX 3060 6 GB (`nb-3060`)** | `128K MFlashKV` (`bench630` / `long20k`) | `2,909` slots · `48.2` / `53.1` dec | **`2,961` (+52, +60 MiB) · `54.4` (+12.9%) / `57.9` (+9.0%) dec** | `STRATA_Q4_ELASTIC_IX=1` (default ON), `bench630` PP `638.9` (+11.5%) |
+| **GTX 1060 6 GB (`nb-1060`)** | `128K MFlashKV` (`bench630` / `think-code`) | `2,699–2,701` slots · `26.4` dec | **`2,751` (+52, +60 MiB) · `27.2` (+3.0%) dec** | `EMPTY-0229` (`think-code` **`39.5 dec`** on 1060, `62.5` on 3060, `244.6` on 5060 Ti) |
+
+- **v5.2 selective upstream port report (all 3-GPU A/B tables, default/opt-in flags & anti-zebra exclusions):** [docs/UPSTREAM_V52_PORT_BENCHMARKS.md](docs/UPSTREAM_V52_PORT_BENCHMARKS.md#english)
 - **v5 Desktop 2× RTX 5060 Ti full report (PP2 vs. EP2, Adaptive-Looped v3, zero-spill audit, streaming `--session-log`):** [docs/DESKTOP_SM120_V5_BENCHMARKS.md](docs/DESKTOP_SM120_V5_BENCHMARKS.md#english)
 - **v1→v4 Laptop RTX 3060 6 GB full report & comparisons vs. `qwen4-bare` & public engines:** [docs/RTX3060_6GB_BENCHMARKS.md](docs/RTX3060_6GB_BENCHMARKS.md#english)
 - **Interactive HTML dashboard:** [docs/benchmark_dashboard.html](docs/benchmark_dashboard.html) · **Upstream README:** [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md)
@@ -84,9 +94,16 @@ Running `Qwen4-35B-A3B` (`GSQ-RCO-IQ3_XXS`) + 20B Engram + DFlash 2 + `MFlashKV`
 ---
 
 <a id="en-evolution"></a>
-## 2. Key Engineering Evolution (v1 → v5.1)
+## 2. Key Engineering Evolution (v1 → v5.2)
 
 [🇧🇷 Ler esta seção em Português](#pt-evolucao) · [↑ Top Menu](#top)
+
+### v5.2 — *Selective Upstream Port from `Niko1221/Strata @ 7db50583b`* (`feat/upstream-cherry-v5.2`)
+- **235 upstream commits audited (`7f7dda380..7db50583b`), ~220+ anti-zebra skipped:** Kept `.strata`/`q4lite`-only kernels (`SpecMoEOff++`, `MoRE`, `Q4S`), `1.125*2^e` bucket graphs, Ward clustering (`512 B` spill), `UniEP`/`SPLIT_DFLASH2`, and dead cache-bridge code out of our GGUF + DFlash 2 + `MFlashKV` stack.
+- **P0 Reliability Fixes (Always ON):** `EMPTY-0229` `_quoted_think_end` fence-state fix (`terminal/serve/frontend.py`, verified across all 3 GPUs), Web Monitor 1-token decode guards + About `NaN` fix (`app.js`), Windows `WinError 32` retry + `/health` dead-engine check (`runtime.py`/`runner.py`), and DFlash 2 OOM narrow-window retry re-staging `ver.set_draft_probs(dprob.data(), T - 1)` so `STRATA_VERIFY_TRUNC_TAU` stays intact (`generate.cpp`).
+- **Promoted Default ON (after 3-GPU A/B validation):** `STRATA_Q4_ELASTIC_IX` (VMM `ElasticPool` `kvg.ix_only` stacked with `FP16 idx_pooled` + `+64` tail-block guard for both `--kv-grow` and `MFlashKV`, reclaiming **+52 slots / +60 MiB VRAM** at 128K on RTX 3060 & GTX 1060 and **+17 slots** at 64K `k8v4` on RTX 3060; opt-out `=0`) and `STRATA_QSA_K8V4_TC` (`m16n8k32` IMMA `k8v4` prompt attention on `sm_80+`, **+7.2% / +11.8%** PP on 2× RTX 5060 Ti and **+7.5%** PP on RTX 3060, `0` spills, cleanly skipped on `sm_61`; opt-out `=0` or `STRATA_EXACT=1`).
+- **Kept Opt-In OFF:** `STRATA_QSA_LSA_SCAN=1` (`MIN_TOK=65536`, `FP16` template + `SORT_OUT=true` + `sm_61` FP32 fallback, 12/12 parity; slower <64K), `STRATA_QSA_VERIFY_SHARE=1` (0-spill `M=2..9`, regressed <32K decode on 3060), and `--prefill-yield-tokens N` / `STRATA_PREFILL_YIELD_TOKENS` (`0%` single-stream overhead, cuts `--serve --batch >= 2` p99 ITL).
+- **Gates:** `cpu-check-native` **241/241 PASS**, Python `unittest` **45/45 PASS** + `node --check app.js`, `check_cuda_spills.py` **0 violations** across all 3 CUDA 13.3 presets, `qsa_parity` **0 fail** (`12/12` LSA on both `sm_120a` & `sm_61`), `ple_q5_dequant_test` OK, `loop_v3_parity_test` **228/228 OK**.
 
 ### v5.1 — *3-GPU Lab Validation: Zero-Regression `sm_86` + First-Class Pascal GTX 1060 (`sm_61`)* (`feat/qwen4-v5.1-3060-1060` → `main`)
 - **Eliminated all v5→`sm_86` regressions measured live on RTX 3060 6 GB (`nb-3060`):** restored HIP-only default for `STRATA_PIN_BY_NEED` (`+14%` PP / `+6.7%` dec on 64 GB WDDM), capped register-resident `block_scores_rows_kernel` to `nq <= 4` on `< sm_120` (keeping `nq <= 8` on Blackwell while restoring 44-REG `block_scores_multi_kernel` for `T=5..8` on `sm_86`/`sm_61`), fast sequential `memcpy` path in `PleTable::gather_raw_compact` when PLE is RAM-resident (skipping 14-thread dedup overhead in RAM while keeping dedup for NVMe `--ple-io direct`), and flat `#pragma unroll` `gdn_tc.cuh` on `< sm_120`. Result: v5.1 beat v4 head-to-head (`+13.5%` short PP, `+5.5%` bench630 decode) AND ran **`Adaptive-Looped` v3 (`commit_p1`) inside 6 GB VRAM (`2,704` slots, `37.5 tok/s`)**!
@@ -117,23 +134,23 @@ Running `Qwen4-35B-A3B` (`GSQ-RCO-IQ3_XXS`) + 20B Engram + DFlash 2 + `MFlashKV`
 Open **x64 Native Tools Command Prompt for VS 2022** (or load `vcvars64.bat`) and pick a preset:
 
 ```powershell
-# 1) Pure Blackwell Desktop binary (RTX 5060 Ti sm_120a-real + Zen 5 AVX-512, 51.9 MiB, CUDA 13.3):
+# 1) Pure Blackwell Desktop binary (RTX 5060 Ti sm_120a-real + Zen 5 AVX-512, 52.36 MiB, CUDA 13.3):
 cmake --preset windows-sm120-only -S engine
 cmake --build --preset windows-sm120-only --target strata
 
-# 2) Lean Ampere Laptop binary (RTX 3060 sm_86-real, 45.6 MiB, delay-loaded cuBLAS, CUDA 13.3):
+# 2) Lean Ampere Laptop binary (RTX 3060 sm_86-real, 46.03 MiB, delay-loaded cuBLAS, CUDA 13.3):
 cmake --preset windows-sm86-only -S engine
 cmake --build --preset windows-sm86-only --target strata
 
-# 3) Pascal Laptop binary (GTX 1060 sm_61-real, 47.1 MiB, requires CUDA Toolkit 12.8 or 12.9):
+# 3) Pascal Laptop binary (GTX 1060 sm_61-real, 47.33 MiB, requires CUDA Toolkit 12.8 or 12.9):
 cmake --preset windows-sm61-only -S engine -DCUDAToolkit_ROOT="C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.9"
 cmake --build --preset windows-sm61-only --target strata
 
-# 4) Dual-arch portable binary (sm_86 + sm_120/sm_120a, 132.4 MiB, CUDA 13.3):
+# 4) Dual-arch portable binary (sm_86 + sm_120/sm_120a, 133.44 MiB, CUDA 13.3):
 cmake --preset windows-dual-86-120 -S engine
 cmake --build --preset windows-dual-86-120 --target strata
 
-# 5) CPU unit tests (240/240 PASS) + CUDA spill audit (0 violations across all 3 CUDA 13.3 presets):
+# 5) CPU unit tests (241/241 PASS) + CUDA spill audit (0 violations across all 3 CUDA 13.3 presets):
 cmake --preset cpu-check-native -S engine
 cmake --build --preset cpu-check-native
 ctest --preset cpu-check-native --output-on-failure
@@ -185,7 +202,8 @@ python ".\scripts\portable\export-session-log.py" ".\logs\session-YYYYMMDD-HHMMS
 
 | Branch / Tag | Contents |
 | :--- | :--- |
-| **`main`** / **`v5.1-3gpu-lab`** | Latest stable release (**v5.1 — 3-GPU Lab: 2× RTX 5060 Ti `sm_120a` + Zero-Regression RTX 3060 `sm_86` + First-Class Pascal GTX 1060 `sm_61` + Adaptive-Looped v3 + Session Log**) |
+| **`feat/upstream-cherry-v5.2`** | **v5.2 selective upstream port** from `Niko1221/Strata @ 7db50583b` (`EMPTY-0229`, `ELASTIC_IX`, `K8V4_TC`, opt-in `LSA_SCAN` / `VERIFY_SHARE` / `--prefill-yield-tokens`, 3-GPU A/B verified) |
+| **`main`** / **`v5.1-3gpu-lab`** | Stable v5.1 release (**3-GPU Lab: 2× RTX 5060 Ti `sm_120a` + Zero-Regression RTX 3060 `sm_86` + First-Class Pascal GTX 1060 `sm_61` + Adaptive-Looped v3 + Session Log**) |
 | **`v5.0-sm120-desktop`** | v5.0 Desktop Blackwell release tag |
 | **`v4.0-rtx3060`** | Frozen v4 release tag (*RTX 3060 Max-Residency Edition*) |
 | **`upstream-main`** | Untouched mirror of the original [`Niko1221/Strata`](https://github.com/Niko1221/Strata) base commit (`7f7dda380`) |
@@ -227,12 +245,12 @@ Built on top of **[Niko1221/Strata](https://github.com/Niko1221/Strata)** (MIT L
 <a id="portugues"></a>
 # 🇧🇷 Português (PT-BR)
 
-> Fork pessoal de engenharia de **[Niko1221/Strata](https://github.com/Niko1221/Strata)** rodando **Qwen4-35B-A3B (`GSQ-RCO-IQ3_XXS`, `UD-Q4_K_XL` e fine-tunes `Q4_K_M-imatrix`) + 20B Engram + DFlash 2 + Adaptive-Looped Qwen4 v3** em até **128K de contexto** com **três binários dedicados single-arch no Windows 11** (além do dual-arch `strata.exe`):
-> - **Desktop (`strata-sm120.exe`, `51,89 MiB`, `sm_120a` puro + Zen 5 AVX-512/BF16):** **2× RTX 5060 Ti 16 GB** (PP2 `K=20`, 100% dos 10.240/10.240 experts em VRAM, **261,6 tok/s** Python / **4.123,6 tok/s** prefill, **16 MiB** de L2 persistente dinâmico, **Adaptive-Looped v3 + `commit_p1`** nativo e `--session-log` em streaming).
-> - **Notebook Ampere (`strata-rtx3060.exe`, `45,63 MiB`, `sm_86` puro, 0 cuBLAS em runtime):** **RTX 3060 Laptop 6 GB** + Intel i7-11800H (Tiger Lake AVX-512) + 64 GB DDR4 (**85,6–91,4 tok/s** Python / **641,8–701,9 tok/s** prefill, **2.902–2.911** slots em VRAM, **128K `MFlashKV`** com 0 evictions e **`Adaptive-Looped` v3 cabendo dentro de 6 GB VRAM** a `37,5 tok/s`!).
-> - **Notebook Pascal (`strata-gtx1060.exe`, `47,12 MiB`, `sm_61` puro via CUDA 12.9):** **GTX 1060 6 GB de 2016** (Predator Helios 300, i7-8750H AVX2, 32 GB DDR4, NVMe, **sem Tensor Cores**) — **38,1 tok/s** Python 512t (`80,5%` draft acc!), **238,2 tok/s** prefill, **2.734** slots em VRAM e **128K `MFlashKV`** (`202,2 PP · 23,2 dec`, usando só `19,5/31,8 GiB` de RAM via `--ple-io direct` automático).
+> Fork pessoal de engenharia de **[Niko1221/Strata](https://github.com/Niko1221/Strata)** (agora **v5.2**, com port seletivo de `Niko1221/Strata @ 7db50583b` sobre a `v5.1-3gpu-lab`) rodando **Qwen4-35B-A3B (`GSQ-RCO-IQ3_XXS`, `UD-Q4_K_XL` e fine-tunes `Q4_K_M-imatrix`) + 20B Engram + DFlash 2 + Adaptive-Looped Qwen4 v3** em até **128K de contexto** com **três binários dedicados single-arch no Windows 11** (além do dual-arch `strata.exe`):
+> - **Desktop (`strata-sm120.exe`, `52,36 MiB`, `sm_120a` puro + Zen 5 AVX-512/BF16):** **2× RTX 5060 Ti 16 GB** (PP2 `K=20`, 100% dos 10.240/10.240 experts em VRAM, **261,6 tok/s** Python / **5.606,9 tok/s** prefill 38,6K `+11,8%` via `K8V4_TC`, **16 MiB** de L2 persistente dinâmico, **Adaptive-Looped v3 + `commit_p1`** nativo e `--session-log` em streaming).
+> - **Notebook Ampere (`strata-rtx3060.exe`, `46,03 MiB`, `sm_86` puro, 0 cuBLAS em runtime):** **RTX 3060 Laptop 6 GB** + Intel i7-11800H (Tiger Lake AVX-512) + 64 GB DDR4 (**85,6–91,4 tok/s** Python / **1.273,2 tok/s** prefill 20K `+7,5%`, **2.961** slots em 128K via `ELASTIC_IX` **`+52 slots / +60 MiB`**, **128K `MFlashKV`** com 0 evictions e **`Adaptive-Looped` v3 cabendo dentro de 6 GB VRAM** a `37,5 tok/s`!).
+> - **Notebook Pascal (`strata-gtx1060.exe`, `47,33 MiB`, `sm_61` puro via CUDA 12.9):** **GTX 1060 6 GB de 2016** (Predator Helios 300, i7-8750H AVX2, 32 GB DDR4, NVMe, **sem Tensor Cores**) — **39,5 tok/s** `think-code` (`38,1 tok/s` Python 512t, `80,5–89,1%` draft acc), **238,2 tok/s** prefill, **2.751** slots em 128K via `ELASTIC_IX` **`+52 slots / +60 MiB`** e **128K `MFlashKV`** (`209,0 PP · 27,2 dec`, usando só `19,5–20,0/31,8 GiB` de RAM via `--ple-io direct` automático).
 
-> **Ir rapidamente / Quick Jump:** [🇺🇸 Voltar para English](#english) · [1. Resultados](#pt-resultados) · [2. Evolução v1→v5.1](#pt-evolucao) · [3. Compilar](#pt-compilar) · [4. API & Log](#pt-api) · [5. Branches](#pt-branches) · [6. Esforço & Custo IA](#pt-custo) · [7. Créditos](#pt-creditos) · [↑ Menu Principal](#top)
+> **Ir rapidamente / Quick Jump:** [🇺🇸 Voltar para English](#english) · [1. Resultados](#pt-resultados) · [2. Evolução v1→v5.2](#pt-evolucao) · [3. Compilar](#pt-compilar) · [4. API & Log](#pt-api) · [5. Branches](#pt-branches) · [6. Esforço & Custo IA](#pt-custo) · [7. Créditos](#pt-creditos) · [↑ Menu Principal](#top)
 
 ---
 
@@ -278,6 +296,16 @@ Rodando `Qwen4-35B-A3B` (`GSQ-RCO-IQ3_XXS`) + 20B Engram + DFlash 2 + `MFlashKV`
 
 *(**`38,1 tok/s`** out-of-the-box numa GTX 1060 de 2016 — superando o `qwen4-bare` na RTX 3060 — ainda deixando `12,1 GiB` livres de 32 GB de RAM!)*
 
+### 1D. Destaques do Port Seletivo Upstream v5.2 (`Niko1221/Strata @ 7db50583b` — A/B 3-GPU ao Vivo)
+
+| Host / GPU | Modo / Cenário | Baseline v5.1 | **v5.2 Portado (`feat/upstream-cherry-v5.2`)** | Delta / Notas |
+| :--- | :--- | :---: | :---: | :--- |
+| **Desktop 2× RTX 5060 Ti** | `prefill11k` / `prefill38k` (`qwen4-tunadao`, `k8v4`) | `3.980,0` / `5.014,3` PP | **`4.265,5` (+7,2%) / `5.606,9` (+11,8%) PP** (`146,1` dec) | `STRATA_QSA_K8V4_TC=1` (padrão ON `sm_80+`), texto greedy idêntico |
+| **RTX 3060 6 GB (`nb-3060`)** | `64K k8v4` `long20k` (`20.361t`) | `2.901` slots · `1.184,0` PP | **`2.918` (+17) slots · `1.273,2` (+7,5%) PP** | `ELASTIC_IX + K8V4_TC` padrão ON; 100% lossless |
+| **RTX 3060 6 GB (`nb-3060`)** | `128K MFlashKV` (`bench630` / `long20k`) | `2.909` slots · `48,2` / `53,1` dec | **`2.961` (+52, +60 MiB) · `54,4` (+12,9%) / `57,9` (+9,0%) dec** | `STRATA_Q4_ELASTIC_IX=1` (padrão ON), `bench630` PP `638,9` (+11,5%) |
+| **GTX 1060 6 GB (`nb-1060`)** | `128K MFlashKV` (`bench630` / `think-code`) | `2.699–2.701` slots · `26,4` dec | **`2.751` (+52, +60 MiB) · `27,2` (+3,0%) dec** | `EMPTY-0229` (`think-code` **`39,5 dec`** na 1060, `62,5` na 3060, `244,6` na 5060 Ti) |
+
+- **Relatório completo do port upstream v5.2 (tabelas A/B nas 3 GPUs, flags padrão/opt-in e exclusões anti-zebra):** [docs/UPSTREAM_V52_PORT_BENCHMARKS.md](docs/UPSTREAM_V52_PORT_BENCHMARKS.md#portugues)
 - **Relatório completo Desktop v5 (PP2 vs. EP2, Adaptive-Looped v3, zero-spill, `--session-log`):** [docs/DESKTOP_SM120_V5_BENCHMARKS.md](docs/DESKTOP_SM120_V5_BENCHMARKS.md#portugues)
 - **Relatório completo Notebook RTX 3060 6 GB v1→v4 e comparativos vs. `qwen4-bare`:** [docs/RTX3060_6GB_BENCHMARKS.md](docs/RTX3060_6GB_BENCHMARKS.md#portugues)
 - **Painel HTML interativo:** [docs/benchmark_dashboard.html](docs/benchmark_dashboard.html) · **README upstream:** [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md)
@@ -285,9 +313,16 @@ Rodando `Qwen4-35B-A3B` (`GSQ-RCO-IQ3_XXS`) + 20B Engram + DFlash 2 + `MFlashKV`
 ---
 
 <a id="pt-evolucao"></a>
-## 2. Principais Evoluções do Fork (v1 → v5.1)
+## 2. Principais Evoluções do Fork (v1 → v5.2)
 
 [🇺🇸 Read this section in English](#en-evolution) · [↑ Menu Principal](#top)
+
+### v5.2 — *Port Seletivo Upstream de `Niko1221/Strata @ 7db50583b`* (`feat/upstream-cherry-v5.2`)
+- **235 commits upstream auditados (`7f7dda380..7db50583b`), ~220+ descartados (anti-zebra):** mantidos fora da nossa stack GGUF + DFlash 2 + `MFlashKV` os kernels exclusivos de `.strata`/`q4lite` (`SpecMoEOff++`, `MoRE`, `Q4S`), grafos `1.125*2^e`, Ward clustering (`512 B` spill), `UniEP`/`SPLIT_DFLASH2` e cache-bridge morto.
+- **Correções P0 de Confiabilidade (Sempre ON):** fix `EMPTY-0229` em `_quoted_think_end` (`terminal/serve/frontend.py`, validado nas 3 GPUs), guardas de 1-token e `NaN` no Web Monitor (`app.js`), retry `WinError 32` + checagem `/health` no launcher Windows (`runtime.py`/`runner.py`) e retry de OOM do DFlash 2 rechamando `ver.set_draft_probs(dprob.data(), T - 1)` para preservar `STRATA_VERIFY_TRUNC_TAU` (`generate.cpp`).
+- **Promovidos a Padrão ON (após validação A/B nas 3 GPUs):** `STRATA_Q4_ELASTIC_IX` (`ElasticPool` VMM `kvg.ix_only` empilhado com `FP16 idx_pooled` + guarda `+64` blocos em `--kv-grow` e `MFlashKV`, recuperando **+52 slots / +60 MiB VRAM** em 128K na RTX 3060 e GTX 1060 e **+17 slots** em 64K `k8v4` na RTX 3060; opt-out `=0`) e `STRATA_QSA_K8V4_TC` (atenção IMMA `m16n8k32` `k8v4` em `sm_80+`, **+7,2% / +11,8%** PP nas 2× RTX 5060 Ti e **+7,5%** PP na RTX 3060, `0` spills, ignorado na `sm_61`; opt-out `=0` ou `STRATA_EXACT=1`).
+- **Mantidos Opt-In OFF:** `STRATA_QSA_LSA_SCAN=1` (`MIN_TOK=65536`, template `FP16` + `SORT_OUT=true` + fallback FP32 `sm_61`, paridade 12/12; mais lento `<64K`), `STRATA_QSA_VERIFY_SHARE=1` (`M=2..9` zero-spill, regrediu `<32K` na 3060) e `--prefill-yield-tokens N` / `STRATA_PREFILL_YIELD_TOKENS` (`0%` overhead single-stream, reduz ITL p99 em `--serve --batch >= 2`).
+- **Gates:** `cpu-check-native` **241/241 PASS**, Python `unittest` **45/45 PASS** + `node --check app.js`, `check_cuda_spills.py` **0 violações** nos 3 presets CUDA 13.3, `qsa_parity` **0 falhas** (`12/12` LSA em `sm_120a` e `sm_61`), `ple_q5_dequant_test` OK, `loop_v3_parity_test` **228/228 OK**.
 
 ### v5.1 — *Validação no Lab 3-GPU: Zero Regressão `sm_86` + Pascal GTX 1060 (`sm_61`) de 1ª Classe* (`feat/qwen4-v5.1-3060-1060` → `main`)
 - **Zero regressões da v5 na RTX 3060 6 GB (`nb-3060`):** `STRATA_PIN_BY_NEED` restrito ao HIP/WDDM (`+14%` PP / `+6,7%` dec em 64 GB RAM), scorer `block_scores_rows_kernel` limitado a `nq <= 4` em `< sm_120` (mantendo `nq <= 8` no Blackwell e restaurando `block_scores_multi_kernel` de 44 regs para `T=5..8` na 3060/1060), `memcpy` direto rápido no `PleTable::gather_raw_compact` quando PLE já está em RAM (mantendo dedup paralelo para `--ple-io direct` NVMe) e `#pragma unroll` plano em `gdn_tc.cuh` para `< sm_120`. Resultado: v5.1 venceu a v4 cara a cara (`+13,5%` PP curto, `+5,5%` decode `bench630`) E rodou **`Adaptive-Looped` v3 (`commit_p1`) dentro de 6 GB VRAM (`2.704` slots, `37,5 tok/s`)**!
@@ -318,23 +353,23 @@ Rodando `Qwen4-35B-A3B` (`GSQ-RCO-IQ3_XXS`) + 20B Engram + DFlash 2 + `MFlashKV`
 Abra o **x64 Native Tools Command Prompt for VS 2022** (ou carregue `vcvars64.bat`) e escolha o preset:
 
 ```powershell
-# 1) Binário Blackwell Desktop puro (RTX 5060 Ti sm_120a-real + Zen 5 AVX-512, 51,9 MiB, CUDA 13.3):
+# 1) Binário Blackwell Desktop puro (RTX 5060 Ti sm_120a-real + Zen 5 AVX-512, 52,36 MiB, CUDA 13.3):
 cmake --preset windows-sm120-only -S engine
 cmake --build --preset windows-sm120-only --target strata
 
-# 2) Binário Notebook Ampere enxuto (RTX 3060 sm_86-real, 45,6 MiB, cuBLAS delay-loaded, CUDA 13.3):
+# 2) Binário Notebook Ampere enxuto (RTX 3060 sm_86-real, 46,03 MiB, cuBLAS delay-loaded, CUDA 13.3):
 cmake --preset windows-sm86-only -S engine
 cmake --build --preset windows-sm86-only --target strata
 
-# 3) Binário Notebook Pascal (GTX 1060 sm_61-real, 47,1 MiB, requer CUDA Toolkit 12.8 ou 12.9):
+# 3) Binário Notebook Pascal (GTX 1060 sm_61-real, 47,33 MiB, requer CUDA Toolkit 12.8 ou 12.9):
 cmake --preset windows-sm61-only -S engine -DCUDAToolkit_ROOT="C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.9"
 cmake --build --preset windows-sm61-only --target strata
 
-# 4) Binário dual-arch portátil (sm_86 + sm_120/sm_120a, 132,4 MiB, CUDA 13.3):
+# 4) Binário dual-arch portátil (sm_86 + sm_120/sm_120a, 133,44 MiB, CUDA 13.3):
 cmake --preset windows-dual-86-120 -S engine
 cmake --build --preset windows-dual-86-120 --target strata
 
-# 5) Testes CPU (240/240 PASS) + auditoria CUDA spills (0 violações nos 3 presets CUDA 13.3):
+# 5) Testes CPU (241/241 PASS) + auditoria CUDA spills (0 violações nos 3 presets CUDA 13.3):
 cmake --preset cpu-check-native -S engine
 cmake --build --preset cpu-check-native
 ctest --preset cpu-check-native --output-on-failure
@@ -386,7 +421,8 @@ python ".\scripts\portable\export-session-log.py" ".\logs\session-YYYYMMDD-HHMMS
 
 | Branch / Tag | Conteúdo |
 | :--- | :--- |
-| **`main`** / **`v5.1-3gpu-lab`** | Versão estável mais recente (**v5.1 — Lab 3-GPU: 2× RTX 5060 Ti `sm_120a` + RTX 3060 `sm_86` zero-regressão + Pascal GTX 1060 `sm_61` + Adaptive-Looped v3 + Session Log**) |
+| **`feat/upstream-cherry-v5.2`** | **Port seletivo upstream v5.2** de `Niko1221/Strata @ 7db50583b` (`EMPTY-0229`, `ELASTIC_IX`, `K8V4_TC`, opt-ins `LSA_SCAN` / `VERIFY_SHARE` / `--prefill-yield-tokens`, validado A/B em 3 GPUs) |
+| **`main`** / **`v5.1-3gpu-lab`** | Release estável v5.1 (**Lab 3-GPU: 2× RTX 5060 Ti `sm_120a` + RTX 3060 `sm_86` zero-regressão + Pascal GTX 1060 `sm_61` + Adaptive-Looped v3 + Session Log**) |
 | **`v5.0-sm120-desktop`** | Tag da release v5.0 Desktop Blackwell |
 | **`v4.0-rtx3060`** | Tag congelada da v4 (*RTX 3060 Max-Residency Edition*) |
 | **`upstream-main`** | Espelho intacto do commit base do upstream [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (`7f7dda380`) |

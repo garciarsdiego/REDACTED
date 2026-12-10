@@ -140,4 +140,22 @@ void qsa_two_pass_check(const float* scores, const int32_t* ids, const float* re
 /// The counters (two_pass::kStatCount of them, this device), read on `stream` (synchronized); reset: zeroed after.
 bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream);
 
+/// PR 3.2 (STRATA_QSA_LSA_SCAN): LSA Zero-Materialization 3-Pass QSA Indexer.
+///   Pass 1 (k_qsa_sample_threshold): Floyd-Rivest stride-23 register/SMEM histogram (0 HBM score writes -> theta_i).
+///   Pass 2 (k_qsa_tc_shortlist / k_qsa_fp32_shortlist): Tiled scan filtering score >= theta_i - 1e-4 in registers,
+///          compacting surviving (score, block_id) pairs to global shortlist.
+///   Pass 3 (k_qsa_radix64_expand<true>): 4-pass 8-bit radix cutoff emitting sorted ascending cell indices, with
+///          automatic on-GPU fallback on shortlist overflow/underflow.
+bool qsa_lsa_scan_enabled();
+bool qsa_lsa_exact_mode();
+int64_t qsa_lsa_min_blocks();
+uint64_t qsa_lsa_scratch_bytes(int64_t nq);
+bool qsa_block_select_lsa(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                          int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, int32_t* ids,
+                          void* stream, int64_t active_blocks, void* scratch = nullptr, uint64_t scratch_bytes = 0);
+bool qsa_block_select_lsa_fp16(const uint16_t* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                               int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, int32_t* ids,
+                               void* stream, int64_t active_blocks, void* scratch = nullptr,
+                               uint64_t scratch_bytes = 0);
+
 }  // namespace strata::kernels

@@ -47,6 +47,7 @@
 //     1e-3 for FP16 paths.  That difference is the FP16 CACHE's cost, not the kernel's, and it is kept
 //     separate so a kernel bug cannot hide inside it.
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 
 #include "strata/kernels/f16_bits.hpp"
@@ -1627,6 +1628,109 @@ int main(int argc, char** argv) {
             }
         }
         check(cudaStreamDestroy(cs), "csd");
+    }
+
+    // ================= 9. LSA zero-materialization 3-pass indexer (FP32 + FP16, sorted ascending IDs) ==========
+    {
+        std::printf("\n9. qsa_block_select_lsa / qsa_block_select_lsa_fp16 (16K, 64K, 128K)\n");
+        const int64_t CAP = strata::kernels::qsa_selection_width(MAXC, S);
+        const int64_t ctx_list[] = {16384, 65536, 131072};
+        const int nq_list[] = {4, 16};
+        const int64_t max_ctx = 131072 + 4;
+        const int64_t max_nbid = max_ctx / R;
+        const int64_t max_blocks_all = max_nbid + 1;
+
+        std::mt19937 lsa_rng(20261208u);
+        std::normal_distribution<float> lsa_gauss(0.0f, 1.0f);
+        std::vector<float> h_pooled_f32((size_t) max_blocks_all * IDXD);
+        std::vector<uint16_t> h_pooled_f16((size_t) max_blocks_all * IDXD);
+        for (size_t i = 0; i < h_pooled_f32.size(); ++i) {
+            const float v = lsa_gauss(lsa_rng);
+            h_pooled_f32[i] = v;
+            h_pooled_f16[i] = f16_from_f32(v);
+        }
+        std::vector<float> h_dead((size_t) IDXD);
+        for (size_t i = 0; i < h_dead.size(); ++i) h_dead[i] = lsa_gauss(lsa_rng);
+        std::vector<float> h_qidx(16 * (size_t) (IDXN * IDXD));
+        for (size_t i = 0; i < h_qidx.size(); ++i) h_qidx[i] = lsa_gauss(lsa_rng);
+
+        Dev<float> d_pooled_f32, d_dead, d_qidx;
+        Dev<uint16_t> d_pooled_f16;
+        d_pooled_f32.put(h_pooled_f32);
+        d_pooled_f16.put(h_pooled_f16);
+        d_dead.put(h_dead);
+        d_qidx.put(h_qidx);
+
+        Dev<float> d_ref_scores((size_t) 16 * (size_t) max_blocks_all);
+        Dev<int32_t> d_ref_ids((size_t) 16 * (size_t) CAP);
+        Dev<int32_t> d_lsa_ids((size_t) 16 * (size_t) CAP);
+        const uint64_t lsa_scratch_bytes = strata::kernels::qsa_lsa_scratch_bytes(16);
+        Dev<uint8_t> d_lsa_scratch((size_t) lsa_scratch_bytes);
+
+        for (int64_t ctx : ctx_list) {
+            const int64_t n_kv_top = ctx + 3;   // n_bid = ctx / 4, incomplete tail = 3
+            const int64_t max_blocks = n_kv_top / R + 1;
+            for (int nq : nq_list) {
+                std::vector<int32_t> h_steps((size_t) nq * strata::kernels::kStepCount);
+                for (int q = 0; q < nq; ++q) {
+                    const int64_t n_kv = n_kv_top - (nq - 1 - q);
+                    const int64_t pos = n_kv - 1;
+                    const int64_t n_bid = n_kv / R;
+                    const int64_t width = strata::kernels::qsa_selection_width(n_kv, S);
+                    h_steps[(size_t) q * strata::kernels::kStepCount + strata::kernels::kStepPos] = (int32_t) pos;
+                    h_steps[(size_t) q * strata::kernels::kStepCount + strata::kernels::kStepNKv] = (int32_t) n_kv;
+                    h_steps[(size_t) q * strata::kernels::kStepCount + strata::kernels::kStepNBid] = (int32_t) n_bid;
+                    h_steps[(size_t) q * strata::kernels::kStepCount + strata::kernels::kStepWidth] = (int32_t) width;
+                }
+                Dev<int32_t> d_steps;
+                d_steps.put(h_steps);
+
+                auto check_lsa = [&](bool fp16) {
+                    if (fp16) {
+                        strata::kernels::qsa_block_scores_fp16(d_pooled_f16.p, d_dead.p, d_qidx.p, d_steps.p, nq,
+                                                               max_blocks, S, d_ref_scores.p, nullptr, max_blocks);
+                    } else {
+                        strata::kernels::qsa_block_scores(d_pooled_f32.p, d_dead.p, d_qidx.p, d_steps.p, nq,
+                                                          max_blocks, S, d_ref_scores.p, nullptr, max_blocks);
+                    }
+                    strata::kernels::qsa_block_topk(d_ref_scores.p, d_steps.p, nq, max_blocks, CAP, S, d_ref_ids.p,
+                                                    nullptr, max_blocks);
+
+                    check(cudaMemset(d_lsa_ids.p, 0xff, (size_t) nq * (size_t) CAP * sizeof(int32_t)), "memset lsa");
+                    const bool ok = fp16
+                        ? strata::kernels::qsa_block_select_lsa_fp16(
+                              d_pooled_f16.p, d_dead.p, d_qidx.p, d_steps.p, nq, max_blocks, CAP, S, d_lsa_ids.p,
+                              nullptr, max_blocks, d_lsa_scratch.p, lsa_scratch_bytes)
+                        : strata::kernels::qsa_block_select_lsa(
+                              d_pooled_f32.p, d_dead.p, d_qidx.p, d_steps.p, nq, max_blocks, CAP, S, d_lsa_ids.p,
+                              nullptr, max_blocks, d_lsa_scratch.p, lsa_scratch_bytes);
+                    check(cudaDeviceSynchronize(), "lsa sync");
+
+                    const std::vector<int32_t> ref_ids = d_ref_ids.get((size_t) nq * (size_t) CAP);
+                    const std::vector<int32_t> lsa_ids = d_lsa_ids.get((size_t) nq * (size_t) CAP);
+                    int64_t mismatch = 0, unsorted = 0;
+                    for (int q = 0; q < nq; ++q) {
+                        const int64_t width = h_steps[(size_t) q * strata::kernels::kStepCount + strata::kernels::kStepWidth];
+                        for (int64_t j = 0; j < width; ++j) {
+                            const int32_t got = lsa_ids[(size_t) q * (size_t) CAP + (size_t) j];
+                            const int32_t want = ref_ids[(size_t) q * (size_t) CAP + (size_t) j];
+                            if (got != want) ++mismatch;
+                            if (j + 1 < width) {
+                                const int32_t next_id = lsa_ids[(size_t) q * (size_t) CAP + (size_t) (j + 1)];
+                                if (!(got < next_id)) ++unsorted;
+                            }
+                        }
+                    }
+                    const std::string tag = std::string("  LSA ") + (fp16 ? "fp16" : "fp32") +
+                                            " ctx=" + std::to_string(ctx / 1024) + "K nq=" + std::to_string(nq);
+                    require(tag + ": ok & sorted ascending & exact top-K",
+                            ok && mismatch == 0 && unsorted == 0,
+                            "mismatch=" + std::to_string(mismatch) + " unsorted=" + std::to_string(unsorted));
+                };
+                check_lsa(false);
+                check_lsa(true);
+            }
+        }
     }
 
     std::printf("\nqsa: %d failures\n", g_bad);
