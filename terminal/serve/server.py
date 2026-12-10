@@ -264,6 +264,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
     DESKTOP_RESERVE_MIB,
     FAMILY_MODEL_NAMES,
     FAULTHANDLER_OFF,
+    LOOP_MODES,
     MODEL_CARD_SAMPLING,
     READER_NEEDS_MIB,
     SAMPLING_ALIASES,
@@ -348,6 +349,7 @@ from serve import inkling_dialect  # noqa: E402
 from serve import ling32_kind  # noqa: E402
 from serve import ling32_dialect  # noqa: E402
 from serve import qwen4_kind  # noqa: E402
+from serve.session_log import SESSION_ENDPOINTS, SessionLogger, SessionTurn  # noqa: E402
 from serve import qwen4_dialect  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
@@ -1161,7 +1163,16 @@ class StrataEngine:
         fields = {}
         for kv in line.split()[1:]:
             k, _, v = kv.partition("=")
-            fields[k] = int(v) if v.lstrip("-").isdigit() else v
+            if v.lstrip("-").isdigit():
+                fields[k] = int(v)
+            elif k in ("loop_tau1", "loop_tau2", "loop_cd_omega"):
+                try:
+                    fv = float(v)
+                    fields[k] = fv if math.isfinite(fv) else v
+                except ValueError:
+                    fields[k] = v
+            else:
+                fields[k] = v
         self.info.update(fields)
 
     def _pump(self):
@@ -1418,23 +1429,38 @@ class StrataEngine:
 
     def _parse_done(self, line):
         f = line.split()
-        self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
-                     "decode_ms": float(f[4]), "finish": f[5]}
-        if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
-            self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
-        if len(f) >= 11:                                  # decode hit rate fields
-            self.last.update(hits=int(f[9]), lookups=int(f[10]))
-        if len(f) >= 14:                                  # the expert tiers (engine 0.1.31+): RAM / file blobs, file MB
-            self.last.update(ram_blobs=int(f[11]), file_blobs=int(f[12]), file_mb=float(f[13]))
-        if len(f) >= 15:                                  # #471 (engine 0.1.36+): the prompt tokens actually read
-            self.last.update(prompt_read=int(f[14]))
-        if len(f) >= 16:                                  # #588 (engine 0.1.39+): routed experts read over PCIe
-            self.last.update(offloaded=int(f[15]))
-        for tok in f[16:]:                                # key=value fields after the positional ones (the prompt's
-            key, eq, value = tok.partition("=")           # first chunk and its streamed expert blobs)
-            if eq and key in ("chunk", "experts_streamed"):
+        kv_start = 16
+        for i in range(6, min(len(f), 16)):
+            if "=" in f[i]:
+                kv_start = i
+                break
+        pos = f[:kv_start]
+        self.last = {"generated": int(pos[1]), "prompt_tokens": int(pos[2]), "prompt_ms": float(pos[3]),
+                     "decode_ms": float(pos[4]), "finish": pos[5]}
+        if len(pos) >= 9:                                 # the conversation cache's fields (engine 0.1.3+)
+            self.last.update(drafts_accepted=int(pos[6]), drafts_offered=int(pos[7]), reused=int(pos[8]))
+        if len(pos) >= 11:                                # decode hit rate fields
+            self.last.update(hits=int(pos[9]), lookups=int(pos[10]))
+        if len(pos) >= 14:                                # the expert tiers (engine 0.1.31+): RAM / file blobs, file MB
+            self.last.update(ram_blobs=int(pos[11]), file_blobs=int(pos[12]), file_mb=float(pos[13]))
+        if len(pos) >= 15:                                # #471 (engine 0.1.36+): the prompt tokens actually read
+            self.last.update(prompt_read=int(pos[14]))
+        if len(pos) >= 16:                                # #588 (engine 0.1.39+): routed experts read over PCIe
+            self.last.update(offloaded=int(pos[15]))
+        for tok in f[kv_start:]:                          # key=value fields after the positional ones (the prompt's
+            key, eq, value = tok.partition("=")           # first chunk, streamed expert blobs, loop_avg_passes)
+            if not eq:
+                continue
+            if key in ("chunk", "experts_streamed"):
                 try:
                     self.last[key] = int(value)
+                except ValueError:
+                    pass
+            elif key == "loop_avg_passes":
+                try:
+                    fv = float(value)
+                    if math.isfinite(fv):
+                        self.last[key] = fv
                 except ValueError:
                     pass
 
@@ -1551,6 +1577,12 @@ class StrataEngine:
             lct = sampling.get("loop_cd_thinking")
             if isinstance(lct, bool):
                 keys += f" loop_cd_thinking={1 if lct else 0}"
+            lm = sampling.get("loop_mode")
+            if isinstance(lm, str) and lm in LOOP_MODES:
+                keys += f" loop_mode={lm}"
+            la = sampling.get("loop_adaptive")
+            if isinstance(la, bool):
+                keys += f" loop_adaptive={1 if la else 0}"
             for p in sampling.get("strata_hy4_images") or []:                  # the pictures of the request: files the engine reads (strata-q4-lite --vision), one key each, in prompt order, ONE <|image_pad|> per picture in the ids
                 keys += " image=" + ling32_kind.encode_path(p)
             return keys
@@ -1666,6 +1698,12 @@ class StrataEngine:
         lct = sampling.get("loop_cd_thinking")
         if not split and isinstance(lct, bool):
             keys += f" loop_cd_thinking={1 if lct else 0}"
+        lm = sampling.get("loop_mode")
+        if not split and isinstance(lm, str) and lm in LOOP_MODES:
+            keys += f" loop_mode={lm}"
+        la = sampling.get("loop_adaptive")
+        if not split and isinstance(la, bool):
+            keys += f" loop_adaptive={1 if la else 0}"
         # Hy4-Flash (serve/hy4_kind.py): its pictures are files the engine reads and encodes itself, one `image=<path>` key each, in prompt order (spaces and % in a path as %20 and %25)
         for p in sampling.get("strata_hy4_images") or []:
             keys += " image=" + hy4_kind.encode_path(p)
@@ -3894,19 +3932,24 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     return ["--tail-role-token", str(role[0])]
 
 
-def loop_think_id_args(cfg: dict, exe: str | None, tok) -> list[str]:
+def loop_think_id_args(cfg: dict, exe: str | None, tok, extra_args: list[str] | tuple[str, ...] | None = None) -> list[str]:
     """Opt-in looped-adapter thinking-tag wiring for ``--loop-cd-thinking`` and per-request ``loop_cd_thinking``.
 
-    When ``--loop-adapter`` (or ``"loop_cd_thinking": true``) is configured and ``--loop-cd-think-ids`` is not already
-    present, encode ``<think>`` and ``</think>`` with the loaded tokenizer and pass ``--loop-cd-think-ids START END``
-    when the engine binary supports it.  Also passes ``--loop-cd-thinking`` when ``"loop_cd_thinking": true`` is set
-    in the run config.
+    When ``--loop-adapter`` / ``--loop-sidecar`` (or ``"loop_cd_thinking": true``) is configured and
+    ``--loop-cd-think-ids`` is not already present, encode ``<think>`` and ``</think>`` with the loaded tokenizer
+    and pass ``--loop-cd-think-ids START END`` when the engine binary supports it.  Also passes ``--loop-cd-thinking``
+    when ``"loop_cd_thinking": true`` is set in the run config.
     """
-    raw_args = [str(x) for x in (cfg.get("args") or [])] + [str(x) for x in (cfg.get("user_args") or [])]
+    raw_args = (
+        [str(x) for x in (cfg.get("args") or [])]
+        + [str(x) for x in (cfg.get("user_args") or [])]
+        + [str(x) for x in (extra_args or [])]
+    )
     cfg_cd_think = cfg.get("loop_cd_thinking")
     if cfg_cd_think is not None and not isinstance(cfg_cd_think, bool):
         raise ValueError(f'"loop_cd_thinking" must be true or false, not {cfg_cd_think!r}')
-    if "--loop-adapter" not in raw_args and "--loop-cd-thinking" not in raw_args and cfg_cd_think is not True:
+    if ("--loop-adapter" not in raw_args and "--loop-sidecar" not in raw_args
+            and "--loop-cd-thinking" not in raw_args and cfg_cd_think is not True):
         return []
     known_ids = False
     known_flag = False
@@ -3935,6 +3978,97 @@ def loop_think_id_args(cfg: dict, exe: str | None, tok) -> list[str]:
                 and ts[0] >= 0 and te[0] >= 0 and ts[0] != te[0]):
             out.extend(["--loop-cd-think-ids", str(ts[0]), str(te[0])])
     return out
+
+
+_LOOP_VALUE_FLAGS = frozenset({"--loop-adapter", "--loop-sidecar", "--loop-passes", "--loop-tau1", "--loop-tau2", "--loop-kv-mode"})
+_LOOP_BOOL_FLAGS = frozenset({"--loop-adaptive"})
+
+
+def loop_cli_engine_args(cli_args=None, cfg: dict | None = None) -> list[str]:
+    """Build v5 Adaptive-Looped engine CLI args from server.py CLI flags and/or run config keys.
+
+    CLI flags take precedence over config keys.  ``--loop-sidecar`` is forwarded to ``strata.exe`` as
+    ``--loop-adapter`` (accepted by all loop-enabled engine builds).
+    """
+    cfg = cfg if isinstance(cfg, dict) else {}
+    out: list[str] = []
+
+    sidecar = getattr(cli_args, "loop_sidecar", None) if cli_args is not None else None
+    if sidecar is None:
+        sidecar = cfg.get("loop_sidecar")
+    if sidecar is not None:
+        if not isinstance(sidecar, str) or not sidecar.strip():
+            raise ValueError(f'"loop_sidecar" must be a non-empty path, not {sidecar!r}')
+        out.extend(["--loop-adapter", sidecar.strip()])
+
+    passes = getattr(cli_args, "loop_passes", None) if cli_args is not None else None
+    if passes is None:
+        passes = cfg.get("loop_passes")
+    if passes is not None:
+        if isinstance(passes, bool) or not isinstance(passes, int) or passes < 1:
+            raise ValueError(f'"loop_passes" must be an integer >= 1, not {passes!r}')
+        out.extend(["--loop-passes", str(passes)])
+
+    adaptive_cli = bool(getattr(cli_args, "loop_adaptive", False)) if cli_args is not None else False
+    adaptive_cfg = cfg.get("loop_adaptive")
+    if adaptive_cfg is not None and not isinstance(adaptive_cfg, bool):
+        raise ValueError(f'"loop_adaptive" must be true or false, not {adaptive_cfg!r}')
+    if adaptive_cli or adaptive_cfg is True:
+        out.append("--loop-adaptive")
+
+    for attr, flag in (("loop_tau1", "--loop-tau1"), ("loop_tau2", "--loop-tau2")):
+        val = getattr(cli_args, attr, None) if cli_args is not None else None
+        if val is None:
+            val = cfg.get(attr)
+        if val is not None:
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                raise ValueError(f'"{attr}" must be a finite number, not {val!r}')
+            out.extend([flag, repr(float(val))])
+
+    kv_mode = getattr(cli_args, "loop_kv_mode", None) if cli_args is not None else None
+    if kv_mode is None:
+        kv_mode = cfg.get("loop_kv_mode")
+    if kv_mode is not None:
+        if not isinstance(kv_mode, str) or kv_mode.strip().lower() not in ("per_pass", "commit_p1"):
+            raise ValueError(f'"loop_kv_mode" must be "per_pass" or "commit_p1", not {kv_mode!r}')
+        out.extend(["--loop-kv-mode", kv_mode.strip().lower()])
+
+    return out
+
+
+def merge_loop_engine_args(base_args: list[str], loop_extra: list[str] | tuple[str, ...] | None = None) -> list[str]:
+    """Normalize ``--loop-sidecar`` -> ``--loop-adapter`` and merge explicit loop overrides without duplicates."""
+    normalized: list[str] = []
+    for arg in base_args:
+        normalized.append("--loop-adapter" if arg == "--loop-sidecar" else arg)
+    extra = list(loop_extra or ())
+    if not extra:
+        return normalized
+    overridden: set[str] = set()
+    i = 0
+    while i < len(extra):
+        tok = extra[i]
+        if tok == "--loop-sidecar":
+            extra[i] = "--loop-adapter"
+            tok = "--loop-adapter"
+        if tok in _LOOP_VALUE_FLAGS:
+            overridden.add(tok)
+            i += 2
+        elif tok in _LOOP_BOOL_FLAGS:
+            overridden.add(tok)
+            i += 1
+        else:
+            i += 1
+    filtered: list[str] = []
+    i = 0
+    while i < len(normalized):
+        tok = normalized[i]
+        if tok in overridden:
+            i += 2 if tok in _LOOP_VALUE_FLAGS and i + 1 < len(normalized) else 1
+            continue
+        filtered.append(tok)
+        i += 1
+    return filtered + extra
 
 
 def apply_ready_timeout(cfg: dict) -> None:
@@ -4664,6 +4798,8 @@ class Service:
         self.api_monitor = False
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
         self.request_trace = threading.local()
+        self.session_logger: SessionLogger | None = None
+        self.session_turn = threading.local()
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
@@ -5751,6 +5887,20 @@ class Service:
         self.request_trace.record = record
         return record
 
+    def begin_session_turn(self, path: str, model: str | None = None) -> SessionTurn | None:
+        """Start per-turn JSONL session telemetry when --session-log is enabled."""
+        if self.session_logger is None or path not in SESSION_ENDPOINTS:
+            return None
+        turn = SessionTurn(endpoint=path, model=model or self.model)
+        self.session_turn.turn = turn
+        return turn
+
+    def finish_session_turn(self, turn: SessionTurn | None) -> None:
+        """Finalize and flush one JSONL session telemetry record."""
+        self.session_turn.turn = None
+        if turn is not None and self.session_logger is not None:
+            self.session_logger.write_turn(turn)
+
     def request_records(self, request_id=None):
         with self.status_lock:
             records = list(self.api_requests)
@@ -5899,12 +6049,40 @@ class Service:
 
         busy, ctx = bool(s.get("busy")), self.reported_ctx()
         images = self.has_vision()
+        info = getattr(self.engine, "info", {}) or {}
+        loaded_passes = int(info.get("loop_passes") or 0)
+        raw_adaptive = info.get("loop_adaptive")
+        loop_adaptive = (
+            bool(int(raw_adaptive))
+            if isinstance(raw_adaptive, (int, bool)) or (isinstance(raw_adaptive, str) and raw_adaptive.isdigit())
+            else False
+        )
+        raw_mode = info.get("loop_mode")
+        loop_mode = (
+            raw_mode
+            if raw_mode in LOOP_MODES
+            else ("adaptive" if (loaded_passes >= 2 and loop_adaptive) else ("max_depth" if loaded_passes >= 2 else "off"))
+        )
+        raw_kv_mode = info.get("loop_kv_mode")
+        loop_kv_mode = raw_kv_mode if raw_kv_mode in ("per_pass", "commit_p1") else None
+
+        def _opt_float(val):
+            if val is None or isinstance(val, bool):
+                return None
+            try:
+                fv = float(val)
+                return fv if math.isfinite(fv) else None
+            except (TypeError, ValueError):
+                return None
+
+        loop_tau1 = _opt_float(info.get("loop_tau1"))
+        loop_tau2 = _opt_float(info.get("loop_tau2"))
         return {
             "service": "strata", "model": self.model,
             "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "prompt_and_validate",
                                   "constrained_decoding": False, "stream_buffered": True},
-            "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
+            "engine": info.get("version"),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
             "context": {"native": ctx, "max_positions": ctx},
@@ -5914,14 +6092,19 @@ class Service:
             "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
             "vision": {"enabled": images, "available": images, "error": None},
             "image_generation": self.images.status() if self.images is not None else {"enabled": False},
+            "loop_mode": loop_mode,
+            "loop_adaptive": loop_adaptive,
+            "loop_kv_mode": loop_kv_mode,
+            "loop_tau1": loop_tau1,
+            "loop_tau2": loop_tau2,
             "activity": {"requests": totals["requests"] + running,
                          "in_flight": running + int(s.get("queued") or 0),
                          "last_request_at": int(last_at) if last_at else None},
             "last_timings": last_t,
             **({"ling32": ling32_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals, args=(getattr(self.engine, "spawn", None) or (None, []))[1])}
                if getattr(self.engine, "ling32_engine", False) is True else {}),
-            "vram": dict((getattr(self.engine, "info", {}) or {}).get("vram") or {},
-                         elastic=bool((getattr(self.engine, "info", {}) or {}).get("vram_elastic"))),
+            "vram": dict(info.get("vram") or {},
+                         elastic=bool(info.get("vram_elastic"))),
             "machine": {
                 "at": int(time.time()),
                 "gpu": {"name": static.get("gpu_name"), "used_mib": scaled(hw.get("gpu_mem_used"), 2 ** 20),
@@ -6442,28 +6625,57 @@ class Service:
                 ka.release()
 
     def validate_loop_request(self, req: dict) -> None:
-        """Check per-request ``loop_passes`` against the loaded engine's ``INFO loop_passes`` before sending a request."""
+        """Check per-request ``loop_passes``, ``loop_mode``, and ``loop_adaptive`` against the loaded engine."""
         if not isinstance(req, dict):
-            return
-        lp = req.get("loop_passes")
-        if lp is None:
             return
         info = getattr(self.engine, "info", None) or {}
         loaded = int(info.get("loop_passes") or 0)
-        if loaded >= 2:
-            if lp not in (1, loaded):
+        is_mock = isinstance(self.engine, MockEngine)
+
+        lp = req.get("loop_passes")
+        if lp is not None:
+            if loaded >= 2:
+                if lp not in (1, loaded):
+                    raise ValueError(
+                        f"loop_passes: expected 1 (stock single-pass) or {loaded} (loaded --loop-passes), got {lp}")
+            elif not is_mock or "loop_passes" in info:
+                if lp != 1:
+                    raise ValueError(
+                        f"loop_passes: engine was started without --loop-adapter (only 1 is valid, got {lp})")
+
+        lm = req.get("loop_mode")
+        if lm is not None:
+            if not isinstance(lm, str) or lm not in LOOP_MODES:
+                raise ValueError(f"loop_mode: expected 'off', 'adaptive', or 'max_depth', got {lm!r}")
+            if loaded < 2:
+                if (not is_mock or "loop_passes" in info or "loop_mode" in info) and lm != "off":
+                    raise ValueError(
+                        f"loop_mode: engine was started without --loop-adapter (only 'off' is valid, got {lm!r})")
+            elif lm == "adaptive" and loaded < 3:
                 raise ValueError(
-                    f"loop_passes: expected 1 (stock single-pass) or {loaded} (loaded --loop-passes), got {lp}")
-        elif not isinstance(self.engine, MockEngine) or "loop_passes" in info:
-            if lp != 1:
-                raise ValueError(
-                    f"loop_passes: engine was started without --loop-adapter (only 1 is valid, got {lp})")
+                    f"loop_mode: 'adaptive' requires a 3-pass looped sidecar (loaded loop_passes={loaded})")
+
+        la = req.get("loop_adaptive")
+        if la is not None:
+            if not isinstance(la, bool):
+                raise ValueError("loop_adaptive: true or false")
+            if la:
+                if loaded < 2:
+                    if not is_mock or "loop_passes" in info or "loop_adaptive" in info:
+                        raise ValueError("loop_adaptive: engine was started without --loop-adapter")
+                elif loaded < 3:
+                    raise ValueError(
+                        f"loop_adaptive: adaptive early-exit requires a 3-pass looped sidecar (loaded loop_passes={loaded})")
 
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
              declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
-        req_explicit_loop_passes = isinstance(sampling, dict) and sampling.get("loop_passes") is not None
+        req_explicit_loop_passes = isinstance(sampling, dict) and (
+            sampling.get("loop_passes") is not None
+            or sampling.get("loop_mode") is not None
+            or sampling.get("loop_adaptive") is not None
+        )
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
         # apps; the request's own fields win over all of them
         # #3354: when MTP drafting is active (has_mtp) and the request does not explicitly ask for sampling, a family whose engine drafts only
@@ -6486,8 +6698,14 @@ class Service:
             loaded_passes = int(((getattr(self.engine, "info", None) or {}).get("loop_passes")) or 0)
             if loaded_passes >= 2:
                 sampling = {**(sampling or {}), "loop_passes": 1}
-        if getattr(self.engine, "q4s_engine", False) is True and isinstance(sampling, dict) and int(((getattr(self.engine, "info", None) or {}).get("loop_passes")) or 0) < 2:
-            sampling = {k: v for k, v in sampling.items() if k not in ("loop_passes", "loop_cd_omega", "loop_cd_thinking")}     # an engine without a loaded Loop (or older than 2eea8b18f1) answers ERR to these keys
+        _engine_info = getattr(self.engine, "info", None) or {}
+        _loaded_loop = int(_engine_info.get("loop_passes") or 0)
+        if isinstance(sampling, dict) and _loaded_loop < 2:
+            if getattr(self.engine, "q4s_engine", False) is True:
+                sampling = {k: v for k, v in sampling.items()
+                            if k not in ("loop_passes", "loop_cd_omega", "loop_cd_thinking", "loop_mode", "loop_adaptive")}     # an engine without a loaded Loop (or older than 2eea8b18f1) answers ERR to these keys
+            elif not isinstance(self.engine, MockEngine) or "loop_passes" in _engine_info:
+                sampling = {k: v for k, v in sampling.items() if k not in ("loop_mode", "loop_adaptive")}
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
         # #6734: Inkling-2-Mini writes hidden thinking whatever the request asks for (even with its effort at "none"), so its budget
         # (the request's or the answer room's) applies to every request: the parser reports the hidden block (`reasoning_now`)
@@ -6591,6 +6809,11 @@ class Service:
         image_prompt_tokens = 0                         # Inkling pictures: the prompt the engine read, with the pictures' tokens
         timed_out = False
         trace = getattr(self.request_trace, "record", None)
+        sturn = getattr(self.session_turn, "turn", None)
+        run_markup_retries = 0
+        run_tool_repaired = 0
+        run_tool_rejected = 0
+        run_tool_rescued = 0
         waiting = time.perf_counter()
         first_engine_token_s = None  # this request, from entering the engine queue; includes queue/prefill
         # #465: with "parallel" (the engine's batch slots) requests run at once: each keeps its own status and rate
@@ -6738,6 +6961,8 @@ class Service:
                                 n += 1
                                 if first_engine_token_s is None:
                                     first_engine_token_s = round(time.perf_counter() - waiting, 3)
+                                    if sturn is not None:
+                                        sturn.mark_first_token()
                                     with self.status_lock:
                                         row = self.terminal_requests.get(request_id)
                                         if row is not None:
@@ -6966,6 +7191,10 @@ class Service:
                                     dropped = hold.drop()
                                     hold.armed = False          # one retry: its own reply goes out as it is written
                                     markup_retried = {"reason": kind, "chars": len(dropped), "names": names[:3]}
+                                    run_markup_retries += 1
+                                    run_tool_repaired += len(getattr(parser, "notes", None) or ())
+                                    run_tool_rejected += int(getattr(parser, "unread", 0) or 0)
+                                    run_tool_rescued += int(getattr(parser, "rescued", 0) or 0)
                                     with self.status_lock:
                                         t = self.totals
                                         t["tool_markup_retries"] = t.get("tool_markup_retries", 0) + 1
@@ -7096,7 +7325,8 @@ class Service:
                                 "file_blobs": last.get("file_blobs"), "file_mb": last.get("file_mb"),
                                 # #457: the speculative drafts from the DONE line (None: the engine did not say)
                                 "drafts_offered": last.get("drafts_offered"),
-                                "drafts_accepted": last.get("drafts_accepted")})
+                                "drafts_accepted": last.get("drafts_accepted"),
+                                "loop_avg_passes": last.get("loop_avg_passes")})
                             if getattr(self.engine, "ling32_engine", False) is True:       # Ling-3.2-Air: the memory tier's numbers of this request (serve/ling32_kind.py stats_view)
                                 record["ling32"] = ling32_kind.stats_view(getattr(self.engine, "info", None), last, getattr(self.engine, "stat", None))["last_request"]
                             self.history.append(record)
@@ -7122,6 +7352,16 @@ class Service:
                             el = now - st.get("started", now)
                             ft = st.get("first_token")
                             rate = answer_speed(last, n, now - ft if ft else None)
+                            if not admission_rejected and sturn is not None:
+                                sturn.note_engine_stats(
+                                    prompt_tokens=seen,
+                                    output_tokens=n,
+                                    reasoning_tokens=thinking_n,
+                                    last=last,
+                                    timings=timings,
+                                    decode_rate=rate,
+                                    finish=finish,
+                                )
                             hit_msg = f", expert cache {hit_rate*100:.1f}% hit" if hit_rate is not None else ""
                             if hit_msg and pcie_share:
                                 hit_msg += f" (+{pcie_share*100:.1f}% of the routed experts over PCIe)"
@@ -7254,6 +7494,16 @@ class Service:
                 # hears that the call was cut (chars 0: it is not in the text); the server's own retry (finish "stop", no call started)
                 # never ran for it, and a cut by max tokens would only meet the same cap again.
                 done["unread_tool_markup"] = {"reason": "cut_off", "chars": 0}
+        if sturn is not None:
+            sturn.note_parser_stats(
+                tool_repaired=run_tool_repaired + len(getattr(parser, "notes", None) or ()),
+                tool_rejected=run_tool_rejected + int(getattr(parser, "unread", 0) or 0),
+                tool_rescued=run_tool_rescued + int(getattr(parser, "rescued", 0) or 0),
+                markup_retries=run_markup_retries,
+                reasoning_tokens=thinking_n,
+                prompt_tokens=prompt_total,
+                finish=done["finish"],
+            )
         yield "done", done
 
 
@@ -7652,6 +7902,7 @@ def make_handler(svc: Service):
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
 
         record = None                                       # #332: this request's monitor record, if kept
+        session_turn = None                                 # --session-log: per-turn JSONL telemetry accumulator
         watch_done = None                                   # #430 #431: stops this request's disconnect watcher
         cancel_event = None                                 # active generation owned by this handler
         body_read = False                                   # whether a handler took this request's body
@@ -7855,6 +8106,13 @@ def make_handler(svc: Service):
             if self.record is not None:
                 with svc.status_lock:
                     self.record.update(values)
+            if self.session_turn is not None:
+                if "http_status" in values and values["http_status"] is not None:
+                    self.session_turn.http_status = int(values["http_status"])
+                if values.get("error"):
+                    self.session_turn.note_error(values["error"])
+                if values.get("outcome") == "disconnected":
+                    self.session_turn.note_disconnect()
 
         def _cors(self):
             """#321: CORS headers for an API path (/v1/*) and an origin the config lists in cors_origins - nothing
@@ -7906,6 +8164,8 @@ def make_handler(svc: Service):
                     for key in ("error", "usage", "timings"):
                         if key in obj:
                             self.record[key] = obj[key]
+            if self.session_turn is not None:
+                self.session_turn.note_http(code, obj)
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             for k, v in (headers or {}).items():
@@ -8410,6 +8670,7 @@ def make_handler(svc: Service):
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})   # not a dropped connection
                 return
             reserved = False
+            self.session_turn = svc.begin_session_turn(path)
             try:
                 if path in ("/completion", "/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     reserved = svc.reserve_inference()
@@ -8430,6 +8691,8 @@ def make_handler(svc: Service):
                 req = json.loads(self._body() or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                if self.session_turn is not None and req.get("model"):
+                    self.session_turn.model = str(req["model"])
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))
@@ -8556,7 +8819,9 @@ def make_handler(svc: Service):
             except (ConnectionError, TimeoutError):
                 self._note(outcome="disconnected")
                 raise                                        # as before #332: the server's own handling
-            except BadBody:
+            except BadBody as e:
+                if self.session_turn is not None:
+                    self.session_turn.note_error(str(e), http_status=e.status)
                 raise
             except Exception as e:
                 if getattr(self, "answer_started", False):
@@ -8583,6 +8848,9 @@ def make_handler(svc: Service):
                         record["finished_at"] = time.time()
                         record["state"] = "error" if record.get("error") else record.get("outcome", "completed")
                     svc.request_trace.record = None
+                if self.session_turn is not None:
+                    svc.finish_session_turn(self.session_turn)
+                    self.session_turn = None
 
         def _images(self, req):
             """POST /v1/images/generations (serve/images.py): one sd-cli job in the GPU's turn."""
@@ -8784,9 +9052,9 @@ def make_handler(svc: Service):
                     pass
 
         def _capture(self, items, api):
-            """Retain bounded input/output for the monitor without changing the API response (the items as they
-            are when the monitor is off)."""
-            if self.record is None:
+            """Retain bounded input/output for the monitor and observe stream events for session logging without
+            changing the API response."""
+            if self.record is None and self.session_turn is None:
                 return items
             return self._captured(items, api)
 
@@ -8794,38 +9062,42 @@ def make_handler(svc: Service):
             try:
                 for item in items:
                     if item is not None:
-                        if api == "openai":
-                            delta = item["choices"][0]["delta"]
-                            content, reasoning = delta.get("content", ""), delta.get("reasoning_content", "")
-                            usage, timings = item.get("usage"), item.get("timings")
-                        elif api == "responses":
-                            kind = item["type"]
-                            content = item["delta"] if kind == "response.output_text.delta" else ""
-                            reasoning = item["delta"] if kind == "response.reasoning_text.delta" else ""
-                            usage, timings = (item.get("response") or {}).get("usage"), None
-                        else:
-                            _, event = item
-                            delta = event.get("delta", {})
-                            content, reasoning = delta.get("text", ""), delta.get("thinking", "")
-                            usage, timings = event.get("usage"), None
-                        with svc.status_lock:
-                            for name, value in (("output", content), ("reasoning", reasoning)):
-                                if value:
-                                    cur = self.record[name]
-                                    if len(cur) >= 262144:
-                                        self.record[name + "_truncated"] = True
-                                    elif len(cur) + len(value) > 262144:
-                                        self.record[name] = cur + value[:262144 - len(cur)]
-                                        self.record[name + "_truncated"] = True
-                                    else:
-                                        self.record[name] += value
-                            if usage:
-                                self.record["usage"] = usage
-                            if timings:
-                                self.record["timings"] = timings
+                        if self.session_turn is not None:
+                            self.session_turn.observe_stream_item(item, api)
+                        if self.record is not None:
+                            if api == "openai":
+                                delta = item["choices"][0]["delta"]
+                                content, reasoning = delta.get("content", ""), delta.get("reasoning_content", "")
+                                usage, timings = item.get("usage"), item.get("timings")
+                            elif api == "responses":
+                                kind = item["type"]
+                                content = item["delta"] if kind == "response.output_text.delta" else ""
+                                reasoning = item["delta"] if kind == "response.reasoning_text.delta" else ""
+                                usage, timings = (item.get("response") or {}).get("usage"), None
+                            else:
+                                _, event = item
+                                delta = event.get("delta", {})
+                                content, reasoning = delta.get("text", ""), delta.get("thinking", "")
+                                usage, timings = event.get("usage"), None
+                            with svc.status_lock:
+                                for name, value in (("output", content), ("reasoning", reasoning)):
+                                    if value:
+                                        cur = self.record[name]
+                                        if len(cur) >= 262144:
+                                            self.record[name + "_truncated"] = True
+                                        elif len(cur) + len(value) > 262144:
+                                            self.record[name] = cur + value[:262144 - len(cur)]
+                                            self.record[name + "_truncated"] = True
+                                        else:
+                                            self.record[name] += value
+                                if usage:
+                                    self.record["usage"] = usage
+                                if timings:
+                                    self.record["timings"] = timings
                     yield item
             finally:
-                items.close()
+                if hasattr(items, "close"):
+                    items.close()
 
         def _hy4_flash_completion(self, req):
             """Greedy, non-streaming raw hy4-flash completion with native timing counters."""
@@ -8997,6 +9269,7 @@ def make_handler(svc: Service):
 
         def _responses_ready(self, req, events):
             """Send a finished Responses result that did not run on the engine."""
+            events = self._capture(events, "responses")
             if not req.get("stream"):
                 return self._json(200, responses_api.collect(events))
             self._sse()
@@ -9490,15 +9763,23 @@ def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
 
 
 def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, env: dict, lazy: bool, tok, *, offline: bool = False,
-                             batch_telemetry=None):
+                             batch_telemetry=None, loop_extra: list[str] | None = None):
     """Start the run config's engine. A config written for the all-cards split engine (strata_control/split_engine.py) carries the
     normal layer-split config under "split_fallback": if that engine refuses or fails to come up, say so in one plain line and start the
     normal one instead, so a start never fails because of the option. Any other config starts exactly as before."""
     fb = cfg.get("split_fallback")
-    extra = [*(effort_end or []), *loop_think_id_args(cfg, exe, tok)]
+    loop_extra_list = list(loop_extra or [])
+    extra = [*(effort_end or []), *loop_think_id_args(cfg, exe, tok, extra_args=loop_extra_list)]
+    spawn_args = merge_loop_engine_args(engine_args(cfg, exe), loop_extra_list) + extra
+    retry_mtp = mtp_retry_args(cfg, exe, extra or None)
+    if retry_mtp is not None:
+        retry_mtp = merge_loop_engine_args(retry_mtp, loop_extra_list)
+    retry_vram = nodraft_retry_args(cfg, exe, extra or None)
+    if retry_vram is not None:
+        retry_vram = merge_loop_engine_args(retry_vram, loop_extra_list)
     try:
-        return StrataEngine(exe, engine_args(cfg, exe) + extra, cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy,
-                            retry_args=mtp_retry_args(cfg, exe, extra or None), retry_vram_args=nodraft_retry_args(cfg, exe, extra or None),
+        return StrataEngine(exe, spawn_args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy,
+                            retry_args=retry_mtp, retry_vram_args=retry_vram,
                             inkling=inkling_kind.is_inkling(cfg))
     except Exception as e:
         if not isinstance(fb, dict) or not fb.get("exe"):
@@ -9526,20 +9807,28 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     env2 = child_env(cfg2, offline=offline)
     configure_batch_telemetry_env(env2, cfg2, batch_telemetry)
     effort2 = effort_end_args(cfg2, exe2, tok)
-    extra2 = [*(effort2 or []), *loop_think_id_args(cfg2, exe2, tok)]
-    engine = StrataEngine(exe2, engine_args(cfg2, exe2) + extra2, cwd=cfg2.get("cwd"), log=cfg2.get("log"), env=env2, lazy=lazy,
-                          retry_args=mtp_retry_args(cfg2, exe2, extra2 or None), retry_vram_args=nodraft_retry_args(cfg2, exe2, extra2 or None),
+    extra2 = [*(effort2 or []), *loop_think_id_args(cfg2, exe2, tok, extra_args=loop_extra_list)]
+    spawn_args2 = merge_loop_engine_args(engine_args(cfg2, exe2), loop_extra_list) + extra2
+    retry_mtp2 = mtp_retry_args(cfg2, exe2, extra2 or None)
+    if retry_mtp2 is not None:
+        retry_mtp2 = merge_loop_engine_args(retry_mtp2, loop_extra_list)
+    retry_vram2 = nodraft_retry_args(cfg2, exe2, extra2 or None)
+    if retry_vram2 is not None:
+        retry_vram2 = merge_loop_engine_args(retry_vram2, loop_extra_list)
+    engine = StrataEngine(exe2, spawn_args2, cwd=cfg2.get("cwd"), log=cfg2.get("log"), env=env2, lazy=lazy,
+                          retry_args=retry_mtp2, retry_vram_args=retry_vram2,
                           inkling=inkling_kind.is_inkling(cfg2))
     engine.info["split_fallback"] = True
     return engine
 
 
 def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: list[str], lazy: bool,
-                   *, offline: bool = False):
+                   *, offline: bool = False, loop_extra: list[str] | None = None):
     """Opt-in data-parallel replicas (serve/replicas.py): one StrataEngine per card group, each with its own cards, log
     and CPU cores, started together; the ReplicaEngine in front spreads the requests."""
     from serve import replicas as rp
     n = len(groups)
+    loop_extra_list = list(loop_extra or [])
     cpus = rp.cpu_sets(n, cfg.get("replica_cpus") is not False)
     print(f"[strata] {n} replicas on the cards {' | '.join(','.join(map(str, g)) for g in groups)}"
           f"{' (own CPU cores each)' if cpus else ''}: requests go to the least busy one, a conversation back to its own",
@@ -9555,9 +9844,16 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
         if arena:
             rc["args"] = list(rc["args"]) + ["--shared-expert-arena", arena]
         try:
-            engines[i] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
+            r_args = merge_loop_engine_args(engine_args(rc, exe), loop_extra_list) + effort_end
+            r_mtp = mtp_retry_args(rc, exe, effort_end)
+            if r_mtp is not None:
+                r_mtp = merge_loop_engine_args(r_mtp, loop_extra_list)
+            r_vram = nodraft_retry_args(rc, exe, effort_end)
+            if r_vram is not None:
+                r_vram = merge_loop_engine_args(r_vram, loop_extra_list)
+            engines[i] = StrataEngine(exe, r_args, cwd=rc.get("cwd"), log=rc.get("log"),
                                       env=child_env(rc, offline=offline), lazy=lazy, cpus=cpus[i] if cpus else None,
-                                      retry_args=mtp_retry_args(rc, exe, effort_end), retry_vram_args=nodraft_retry_args(rc, exe, effort_end),
+                                      retry_args=r_mtp, retry_vram_args=r_vram,
                                       inkling=inkling_kind.is_inkling(rc))
         except BaseException as e:        # noqa: BLE001
             errors.append((i, e))
@@ -9594,7 +9890,8 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
         if arena:       # a shared arena that could not be made (no room in /dev/shm, a file of another pack): as before
             print(f"[strata] replica {i} did not start with the shared expert arena ({e}); starting every replica with "
                   "its own copy of the experts instead", flush=True)
-            return start_replicas({**cfg, "replica_shared_arena": False}, groups, exe, effort_end, lazy, offline=offline)
+            return start_replicas({**cfg, "replica_shared_arena": False}, groups, exe, effort_end, lazy,
+                                  offline=offline, loop_extra=loop_extra_list)
         raise SystemExit(f"[strata] replica {i} did not start: {e}")
     load = int(cfg.get("replica_load_tokens") or rp.LOAD_TOKENS)
     eng = rp.ReplicaEngine(engines, load_tokens=load)
@@ -9605,12 +9902,14 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
     return eng
 
 
-def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bool, *, offline: bool = False):
+def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bool, *, offline: bool = False,
+                loop_extra: list[str] | None = None):
     """Opt-in split serving (serve/split.py): a prefill engine and a decode engine, one card each, the same model and the
     same session settings.  Started one after the other, so a shared expert arena is filled once; the SplitEngine in
     front hands a long prompt from the first to the second."""
     from serve import split as sp
     sp.check_cfg(cfg, spec)
+    loop_extra_list = list(loop_extra or [])
     arena, arena_note = sp.arena_path(cfg, spec)
     work = sp.session_dir(spec)
     print(f"[strata] split serving: the prompt is read on card {spec['prefill_gpu']}, the answer is made on card "
@@ -9624,9 +9923,16 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
                 rc["args"] = list(rc["args"]) + ["--shared-expert-arena", arena]
             if role == "prefill":
                 warn_budget_over_ram(engine_args(rc, announce=False) if "args" in rc else [])
-            engines[role] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
-                                         env=child_env(rc, offline=offline), lazy=lazy, retry_args=mtp_retry_args(rc, exe, effort_end),
-                                         retry_vram_args=nodraft_retry_args(rc, exe, effort_end), inkling=inkling_kind.is_inkling(rc))
+            s_args = merge_loop_engine_args(engine_args(rc, exe), loop_extra_list) + effort_end
+            s_mtp = mtp_retry_args(rc, exe, effort_end)
+            if s_mtp is not None:
+                s_mtp = merge_loop_engine_args(s_mtp, loop_extra_list)
+            s_vram = nodraft_retry_args(rc, exe, effort_end)
+            if s_vram is not None:
+                s_vram = merge_loop_engine_args(s_vram, loop_extra_list)
+            engines[role] = StrataEngine(exe, s_args, cwd=rc.get("cwd"), log=rc.get("log"),
+                                         env=child_env(rc, offline=offline), lazy=lazy, retry_args=s_mtp,
+                                         retry_vram_args=s_vram, inkling=inkling_kind.is_inkling(rc))
     except BaseException:
         for e in engines.values():
             try:
@@ -9974,6 +10280,22 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="looped adapter (opt-in): automatically run non-thinking requests (enable_thinking=false) with "
                          "stock single-pass (loop_passes=1) unless the request explicitly sets loop_passes "
                          "(also \"loop_direct_t1\": true in the config)")
+    ap.add_argument("--loop-sidecar", default=None, metavar="PATH",
+                    help="Adaptive-Looped sidecar .safetensors path (forwarded to engine as --loop-adapter; "
+                         "also \"loop_sidecar\" in the config)")
+    ap.add_argument("--loop-passes", type=int, default=None, metavar="N",
+                    help="recurrent loop passes when --loop-sidecar is enabled (forwarded to engine)")
+    ap.add_argument("--loop-adaptive", action="store_true",
+                    help="enable HC-syndrome adaptive early-exit for looped sidecar (forwarded to engine)")
+    ap.add_argument("--loop-tau1", type=float, default=None, metavar="FLOAT",
+                    help="adaptive loop pass-1 exit threshold tau1 (forwarded to engine)")
+    ap.add_argument("--loop-tau2", type=float, default=None, metavar="FLOAT",
+                    help="adaptive loop pass-2 exit threshold tau2 (forwarded to engine)")
+    ap.add_argument("--loop-kv-mode", choices=["per_pass", "commit_p1"], default=None,
+                    help="loop KV/GDN cache mode: per_pass or commit_p1 (forwarded to engine)")
+    ap.add_argument("--session-log", default=None, metavar="PATH",
+                    help="persist one JSONL telemetry record per completed/errored turn to PATH "
+                         "(also \"session_log\" in the config or $STRATA_SESSION_LOG)")
     launch_args = list(sys.argv[1:] if argv is None else argv)
     a = ap.parse_args(launch_args)
     if a.engine == "strata" and (_rt := rttime_limit_note()):   # #3238: say it before the first unexplained -9
@@ -10215,8 +10537,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
         try:
+            loop_extra = loop_cli_engine_args(a, cfg)
             effort_end = effort_end_args(cfg, exe, tok)  # #458
-            loop_think = loop_think_id_args(cfg, exe, tok)
+            loop_think = loop_think_id_args(cfg, exe, tok, extra_args=loop_extra)
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
         from serve import split as split_mod
@@ -10228,11 +10551,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             raise SystemExit(f"[strata] config {e}")
         extra_args = [*(effort_end or []), *loop_think]
         if groups:
-            engine = start_replicas(cfg, groups, exe, extra_args, lazy, offline=a.offline)
+            engine = start_replicas(cfg, groups, exe, extra_args, lazy, offline=a.offline, loop_extra=loop_extra)
         elif split:
-            engine = start_split(cfg, split, exe, extra_args, lazy, offline=a.offline)
+            engine = start_split(cfg, split, exe, extra_args, lazy, offline=a.offline, loop_extra=loop_extra)
         else:
-            engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
+            engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline,
+                                              batch_telemetry=a.batch_telemetry, loop_extra=loop_extra)
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
         warn_tight_ram(engine.info.get("arena_mib"))
         note = desktop_vram_note(cfg.get("backend"), engine.info.get("vram_free_mib"), engine.spawn[1],
@@ -10392,6 +10716,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         print("[strata] API request monitor on (/api-monitor): the last 100 requests' prompts and answers are kept in "
               "memory" + ("" if svc.api_key else "; anyone who can reach this server can read them (no API key)"),
               flush=True)
+    session_log_path = (a.session_log or cfg.get("session_log") or os.environ.get("STRATA_SESSION_LOG") or "").strip()
+    if session_log_path:
+        svc.session_logger = SessionLogger(session_log_path)
+        print(f"[strata] session log: {svc.session_logger.path} (JSONL, flushed per turn)", flush=True)
     if svc.cors_origins:
         print(f"[strata] CORS on /v1/* for {', '.join(svc.cors_origins)}"
               + ("" if svc.api_key or "*" not in svc.cors_origins else
@@ -10584,8 +10912,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             # #6055: without --shutdown-timeout there is no wait, but a request that arrives while the engine closes is
             # still refused (503 server_draining, retry elsewhere) instead of being accepted and cut off with 0 tokens
             svc.begin_drain()
-        closers =[httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
-                   hub.close if hub is not None else None]
+        closers = [httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
+                   hub.close if hub is not None else None,
+                   svc.session_logger.close if svc.session_logger is not None else None]
         try:
             for close in filter(None, closers):
                 try:

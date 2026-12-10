@@ -425,7 +425,9 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
             "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded and decode_ms and decode_ms > 0 else None,
             # the speculative drafts, as llama.cpp names them (from PR #83, @mikicvi): only when the engine reported them
             **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
-               if last.get("drafts_offered") is not None else {})}
+               if last.get("drafts_offered") is not None else {}),
+            **({"loop_avg_passes": round(float(last["loop_avg_passes"]), 3)}
+               if last.get("loop_avg_passes") is not None else {})}
 
 
 def request_stats(segments: list[dict]) -> dict:
@@ -444,6 +446,11 @@ def request_stats(segments: list[dict]) -> dict:
             result[key] = None
         elif any(segment.get(key) is not None for segment in segments):
             result[key] = sum(segment.get(key) or 0 for segment in segments)
+    lap_segs = [(float(s["loop_avg_passes"]), max(1, int(s.get("generated") or 0)))
+                for s in segments if s.get("loop_avg_passes") is not None]
+    if lap_segs:
+        w_sum = sum(w for _, w in lap_segs)
+        result["loop_avg_passes"] = round(sum(v * w for v, w in lap_segs) / w_sum, 3)
     return result
 
 

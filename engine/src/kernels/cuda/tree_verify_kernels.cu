@@ -638,7 +638,7 @@ __global__ void __launch_bounds__(kCommitCols * kCommitRG) gdn_tree_state_commit
 // ============================================================================
 // 6. In-Place QSA KV / Indexer / Tap Compaction (safe since path[k] >= k)
 // ============================================================================
-__global__ void __launch_bounds__(256) qsa_tree_compact_kv_layers_kernel(
+__global__ void __launch_bounds__(256, 2) qsa_tree_compact_kv_layers_kernel(
     QsaTreeKvLayers layers, int kv_heads, int head_dim, int page_size,
     const int32_t* __restrict__ d_tc) {
     const int n_keep = d_tc[0];
@@ -650,12 +650,11 @@ __global__ void __launch_bounds__(256) qsa_tree_compact_kv_layers_kernel(
     const int mode = layers.mode[qi];
     const int32_t* table = layers.page_table[qi];
 
-    // Branch on CTA-uniform `mode` outside the loop so each mode only holds its own pointers live (0 spills on sm_75..120).
+    // Branch on CTA-uniform `mode` outside the loop, and load host-mirror pointers from constant memory only inside
+    // their guard so live pointer count stays low (0 spills on sm_75..120a).
     if (mode == 0) {
         uint16_t* kp = layers.k_pool[qi];
         uint16_t* vp = layers.v_pool[qi];
-        uint16_t* hkp = layers.host[qi].k_pool;
-        uint16_t* hvp = layers.host[qi].v_pool;
         for (int k = 1; k < n_keep; ++k) {
             const int src_node = d_tc[2 + k];
             if (src_node != k) {
@@ -671,7 +670,9 @@ __global__ void __launch_bounds__(256) qsa_tree_compact_kv_layers_kernel(
                         vp[rd * head_dim + i] = vp[rs * head_dim + i];
                     }
                 }
+                uint16_t* hkp = layers.host[qi].k_pool;
                 if (hkp != nullptr) {
+                    uint16_t* hvp = layers.host[qi].v_pool;
                     const long long hrs = ((long long) sb * kv_heads + h) * page_size + so;
                     const long long hrd = ((long long) db * kv_heads + h) * page_size + doff;
                     for (int i = d; i < head_dim; i += 256) {
@@ -688,10 +689,6 @@ __global__ void __launch_bounds__(256) qsa_tree_compact_kv_layers_kernel(
         int8_t* vq = layers.v_q[qi];
         uint16_t* ks = layers.k_scale[qi];
         uint16_t* vs = layers.v_scale[qi];
-        int8_t* hkq = layers.host[qi].k_q;
-        int8_t* hvq = layers.host[qi].v_q;
-        uint16_t* hks = layers.host[qi].k_scale;
-        uint16_t* hvs = layers.host[qi].v_scale;
         for (int k = 1; k < n_keep; ++k) {
             const int src_node = d_tc[2 + k];
             if (src_node != k) {
@@ -711,7 +708,11 @@ __global__ void __launch_bounds__(256) qsa_tree_compact_kv_layers_kernel(
                         vs[rd * groups + d] = vs[rs * groups + d];
                     }
                 }
+                int8_t* hkq = layers.host[qi].k_q;
                 if (hkq != nullptr) {
+                    int8_t* hvq = layers.host[qi].v_q;
+                    uint16_t* hks = layers.host[qi].k_scale;
+                    uint16_t* hvs = layers.host[qi].v_scale;
                     const long long hrs = ((long long) sb * kv_heads + h) * page_size + so;
                     const long long hrd = ((long long) db * kv_heads + h) * page_size + doff;
                     for (int i = d; i < head_dim; i += 256) {
@@ -730,8 +731,6 @@ __global__ void __launch_bounds__(256) qsa_tree_compact_kv_layers_kernel(
         const int q4_bytes = (head_dim / 32) * 18;
         uint8_t* kq4 = layers.k_q4[qi];
         uint8_t* vq4 = layers.v_q4[qi];
-        uint8_t* hkq4 = layers.host[qi].k_q4;
-        uint8_t* hvq4 = layers.host[qi].v_q4;
         for (int k = 1; k < n_keep; ++k) {
             const int src_node = d_tc[2 + k];
             if (src_node != k) {
@@ -747,7 +746,9 @@ __global__ void __launch_bounds__(256) qsa_tree_compact_kv_layers_kernel(
                         vq4[rd * q4_bytes + i] = vq4[rs * q4_bytes + i];
                     }
                 }
+                uint8_t* hkq4 = layers.host[qi].k_q4;
                 if (hkq4 != nullptr) {
+                    uint8_t* hvq4 = layers.host[qi].v_q4;
                     const long long hrs = ((long long) sb * kv_heads + h) * page_size + so;
                     const long long hrd = ((long long) db * kv_heads + h) * page_size + doff;
                     for (int i = d; i < q4_bytes; i += 256) {
@@ -764,9 +765,6 @@ __global__ void __launch_bounds__(256) qsa_tree_compact_kv_layers_kernel(
         int8_t* kq = layers.k_q[qi];
         uint16_t* ks = layers.k_scale[qi];
         uint8_t* vq4 = layers.v_q4[qi];
-        int8_t* hkq = layers.host[qi].k_q;
-        uint16_t* hks = layers.host[qi].k_scale;
-        uint8_t* hvq4 = layers.host[qi].v_q4;
         for (int k = 1; k < n_keep; ++k) {
             const int src_node = d_tc[2 + k];
             if (src_node != k) {
@@ -781,14 +779,19 @@ __global__ void __launch_bounds__(256) qsa_tree_compact_kv_layers_kernel(
                     if (d < groups) ks[rd * groups + d] = ks[rs * groups + d];
                     for (int i = d; i < q4_bytes; i += 256) vq4[rd * q4_bytes + i] = vq4[rs * q4_bytes + i];
                 }
-                const long long hrs = ((long long) sb * kv_heads + h) * page_size + so;
-                const long long hrd = ((long long) db * kv_heads + h) * page_size + doff;
-                if (hkq != nullptr) {
-                    for (int i = d; i < head_dim; i += 256) hkq[hrd * head_dim + i] = hkq[hrs * head_dim + i];
-                    if (d < groups) hks[hrd * groups + d] = hks[hrs * groups + d];
-                }
-                if (hvq4 != nullptr) {
-                    for (int i = d; i < q4_bytes; i += 256) hvq4[hrd * q4_bytes + i] = hvq4[hrs * q4_bytes + i];
+                int8_t* hkq = layers.host[qi].k_q;
+                uint8_t* hvq4 = layers.host[qi].v_q4;
+                if (hkq != nullptr || hvq4 != nullptr) {
+                    const long long hrs = ((long long) sb * kv_heads + h) * page_size + so;
+                    const long long hrd = ((long long) db * kv_heads + h) * page_size + doff;
+                    if (hkq != nullptr) {
+                        uint16_t* hks = layers.host[qi].k_scale;
+                        for (int i = d; i < head_dim; i += 256) hkq[hrd * head_dim + i] = hkq[hrs * head_dim + i];
+                        if (d < groups) hks[hrd * groups + d] = hks[hrs * groups + d];
+                    }
+                    if (hvq4 != nullptr) {
+                        for (int i = d; i < q4_bytes; i += 256) hvq4[hrd * q4_bytes + i] = hvq4[hrs * q4_bytes + i];
+                    }
                 }
             }
             __syncthreads();

@@ -91,6 +91,8 @@ public:
     /// `tail` (>= 0, a fused layout only): the MMQ rows, in tokens, the layout holds for a chunk below the stream floor
     /// (loan_rules.hpp: a lent layout is sized for its segment's own short last chunk, not for floor - 1); -1: floor - 1.
     bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail = -1);
+    /// The stream `init` was given (`cudaStream_t`, null before `init`).
+    void* stream() const;
     int64_t chunk() const;
     /// The tail the layout in place was carved with (-1: the default, floor - 1), and the MMQ tokens a chunk below the
     /// floor may bring into it (a layout that is not fused takes any chunk it has: INT64_MAX).
@@ -309,8 +311,8 @@ public:
     /// Per-request Looped adapter configuration (propagated to every stage in a layer split):
     /// `passes == 1` bypasses the recurrent core & LoRAs for exact stock 48-layer prefill; `passes >= 2` runs the
     /// loaded looped depth with per-token LoopCD-Hidden (`cd_omega`, optional `<think>`-span gating starting from
-    /// `in_thinking` at `pos0`). No-op when `--loop-adapter` is not loaded.
-    void set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking);
+    /// `in_thinking` at `pos0`). `adaptive_override`: -1 = adapter default, 0 = max_depth, 1 = adaptive.
+    void set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, int adaptive_override = -1);
 
 #endif
     /// LAYER SPLIT: `helper` is another stage's prompt path (another GPU).  A prompt of one chunk runs the stages one
@@ -441,6 +443,7 @@ private:
     float loop_cd_omega_ = 0.0f;                      ///< per-request LoopCD-Hidden weight
     bool loop_cd_thinking_ = false;                   ///< per-request <think>-only LoopCD-Hidden gating
     bool loop_cd_in_thinking_ = false;                ///< thinking-span state at pos0 of this run/chunk
+    int loop_adaptive_override_ = -1;                 ///< -1 = adapter default, 0 = max_depth, 1 = adaptive
     bool run_cyclic(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
 
 #endif

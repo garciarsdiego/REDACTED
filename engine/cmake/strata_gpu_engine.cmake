@@ -1275,6 +1275,22 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_test(NAME ple_iq4nl_dequant_test COMMAND ple_iq4nl_dequant_test)
   set_tests_properties(ple_iq4nl_dequant_test PROPERTIES SKIP_RETURN_CODE 77)
 
+  # Strata v5: PLE Q5_0 compact GPU dequant + SIMD + chunk-dedup parity vs CPU reference
+  add_executable(ple_q5_dequant_test src/kernels/ple_q5_dequant_test.cpp)
+  target_include_directories(ple_q5_dequant_test PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(ple_q5_dequant_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME ple_q5_dequant_test COMMAND ple_q5_dequant_test)
+  set_tests_properties(ple_q5_dequant_test PROPERTIES SKIP_RETURN_CODE 77)
+
+  if(STRATA_WITH_LOOP_BUILD)
+    # Strata v5: Adaptive-Looped-Qwen4 v3 parity (WorkspaceEntry, CrossPassMixer, HC syndrome L27, commit_p1)
+    add_executable(loop_v3_parity_test src/kernels/loop_v3_parity_test.cpp)
+    target_include_directories(loop_v3_parity_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(loop_v3_parity_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME loop_v3_parity_test COMMAND loop_v3_parity_test)
+    set_tests_properties(loop_v3_parity_test PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+
   # Plan v0.3 P7: INT8 KV storage vs a host reference and vs the FP16 path (GPU, synthetic, no model).
   add_executable(kv_q8_parity src/kernels/kv_q8_parity.cpp)
   target_include_directories(kv_q8_parity PRIVATE ${_strata_gpu_include_directories})

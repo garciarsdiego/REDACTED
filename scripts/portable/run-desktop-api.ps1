@@ -1,18 +1,26 @@
 <#
 .SYNOPSIS
-    Launches the Strata v4 Qwen4-35B-A3B OpenAI-compatible HTTP API server tuned for a 16 GB+ Desktop GPU
-    (e.g., RTX 5060 Ti 16 GB sm_120 + Ryzen 9 9950X + NVMe).
+    Launches the Strata v5 Qwen4-35B-A3B OpenAI/Anthropic HTTP API server tuned for 16 GB+ Desktop GPUs
+    (e.g., 1x or 2x RTX 5060 Ti 16 GB sm_120 + Ryzen 9 9950X + NVMe).
 .DESCRIPTION
-    v4 Defaults ("RTX 3060 Max-Residency Edition", Tier 1 + Tier 2):
-      - Model auto-detection (-Model auto|iq3_xxs|q4_k_xl, default auto): selects GSQ-RCO-IQ3_XXS
-        when iq3_xxs\trunk40-iq3xxs.gguf + iq3_xxs\pack-iq3xxs are present (100% 10,240/10,240
-        VRAM expert residency on 16 GB!), falling back to UD-Q4_K_XL otherwise.
-      - Uses dual-arch strata.exe (sm_86 + sm_120/120a).
+    v5 Defaults (100% backward-compatible with v4 parameters):
+      - Binary auto-selection: automatically picks strata-sm120.exe (Blackwell 120a + Zen 5 AVX-512) when
+        present and all targeted GPUs report compute capability 12.x via nvidia-smi; falls back to dual-arch
+        strata.exe (sm_86 + sm_120) otherwise or when -UseDualArch is passed.
+      - Model auto-detection (-Model auto|iq3_xxs|q4_k_xl|custom, default auto): selects GSQ-RCO-IQ3_XXS
+        when iq3_xxs\trunk40-iq3xxs.gguf + iq3_xxs\pack-iq3xxs are present, falling back to UD-Q4_K_XL/custom.
+      - Multi-GPU topology (-Topology layer_split|peer_device, default layer_split): preserves -LayerSplit
+        behavior by default, or uses --peer-device 1 when -Topology peer_device is selected with multiple GPUs.
+      - Adaptive-Looped Qwen4 sidecar: pass -LoopSidecar <path> (defaults -LoopMode to adaptive if omitted)
+        and optional -LoopMode off|adaptive|max_depth, -LoopTau1, -LoopTau2, -LoopKvMode per_pass|commit_p1
+        (defaults to commit_p1 when sidecar is active).
+      - Persistent per-turn JSONL session logging: pass -LogSession (writes timestamped JSONL under logs\)
+        or -SessionLog <path.jsonl> (explicit output path). Export with scripts\portable\export-session-log.py.
       - DFlash2 speculative drafter (STRATA_DF2_HEAD=native, --draft-tap block-input, --draft-conf 0.50,
-        --spec 6, --lookup-max-t 12); pass -UseMtp for MTP fallback (uses --mtp-shortlist 65536 under -Simulate6GB).
-      - Elastic 64K default context or 128K via -LongContext128K; supports -KvRamOffload / -NoKvRamOffload
-        (MFlashKV RAM-tiered KV, auto-enabled at 128K under -Simulate6GB), --vram-headroom-mb (default 384 on
-        16 GB desktop, 256 under -Simulate6GB), --ple-io ram, 12 GiB RAM prefix cache, and optional -Simulate6GB.
+        --spec 6, --lookup-max-t 12); pass -UseMtp for MTP fallback.
+      - Elastic 64K default context or 128K via -LongContext128K; supports -KvRamOffload / -NoKvRamOffload,
+        --vram-headroom-mb (default 384 on 16 GB desktop, 256 under -Simulate6GB), --ple-io ram, 12 GiB RAM
+        prefix cache, and optional -Simulate6GB.
 #>
 param(
     [ValidateSet("auto", "iq3_xxs", "q4_k_xl", "custom")]
@@ -26,6 +34,8 @@ param(
     [int]$Port = 8095,
     [string]$Gpu = "1",
     [string]$LayerSplit = "auto",
+    [ValidateSet("layer_split", "peer_device")]
+    [string]$Topology = "layer_split",
     [int]$MaxContext = 65536,
     [string]$Kv = "",
     [int]$VramReserveMiB = 0,
@@ -37,7 +47,17 @@ param(
     [switch]$Simulate6GB,
     [switch]$UseMtp,
     [switch]$NoDraft,
-    [switch]$NoMtp
+    [switch]$NoMtp,
+    [switch]$UseDualArch,
+    [string]$LoopSidecar = "",
+    [ValidateSet("off", "adaptive", "max_depth")]
+    [string]$LoopMode = "off",
+    [double]$LoopTau1 = 0,
+    [double]$LoopTau2 = 0,
+    [ValidateSet("", "per_pass", "commit_p1")]
+    [string]$LoopKvMode = "",
+    [switch]$LogSession,
+    [string]$SessionLog = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -45,11 +65,66 @@ if ($KvRamOffload -and $NoKvRamOffload) {
     throw "Cannot specify both -KvRamOffload and -NoKvRamOffload."
 }
 
+function Test-AllTargetGpusSm120 {
+    param([string[]]$TargetIndices)
+    if (-not $TargetIndices -or $TargetIndices.Count -eq 0) {
+        return $false
+    }
+    try {
+        $raw = & nvidia-smi --query-gpu=index,compute_cap --format=csv,noheader 2>$null
+        if ($LASTEXITCODE -ne 0 -or -not $raw) {
+            return $false
+        }
+    } catch {
+        return $false
+    }
+    $caps = @{}
+    foreach ($line in @($raw)) {
+        $parts = "$line" -split ","
+        if ($parts.Count -ge 2) {
+            $idx = $parts[0].Trim()
+            $cap = $parts[1].Trim()
+            if ($idx -ne "" -and $cap -ne "") {
+                $caps[$idx] = $cap
+            }
+        }
+    }
+    if ($caps.Count -eq 0) {
+        return $false
+    }
+    foreach ($t in $TargetIndices) {
+        if (-not $caps.ContainsKey($t)) {
+            return $false
+        }
+        if ($caps[$t] -notmatch '^12\.') {
+            return $false
+        }
+    }
+    return $true
+}
+
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$Exe = Join-Path $Root "strata.exe"
+$gpuIndices = @($Gpu -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+$isMultiGpu = $gpuIndices.Count -gt 1
+
+if ($Topology -eq "peer_device" -and -not $isMultiGpu) {
+    throw "-Topology peer_device requires multiple GPUs (for example -Gpu 0,1)."
+}
+
+$ExeSm120 = Join-Path $Root "strata-sm120.exe"
+$ExeDual = Join-Path $Root "strata.exe"
+$Exe = ""
+$binaryDesc = ""
+if (-not $UseDualArch -and (Test-Path $ExeSm120) -and (Test-AllTargetGpusSm120 -TargetIndices $gpuIndices)) {
+    $Exe = $ExeSm120
+    $binaryDesc = "sm_120-only Blackwell + Zen 5 AVX-512"
+} else {
+    $Exe = $ExeDual
+    $binaryDesc = if ($UseDualArch) { "dual-arch sm_86 + sm_120 (-UseDualArch)" } else { "dual-arch sm_86 + sm_120" }
+}
 $ServerPy = Join-Path $Root "server\serve\server.py"
 
-if (-not (Test-Path $Exe)) { throw "Missing strata.exe at $Exe" }
+if (-not (Test-Path $Exe)) { throw "Missing strata binary at $Exe" }
 if (-not (Test-Path $ServerPy)) { throw "Missing server.py at $ServerPy" }
 
 if ($Simulate6GB -and -not $PSBoundParameters.ContainsKey("VramHeadroomMiB")) {
@@ -208,11 +283,46 @@ if (-not $NoDraft) {
     }
 }
 
+# Adaptive-Looped Qwen4 sidecar resolution
+if ($LoopSidecar) {
+    if (-not (Test-Path $LoopSidecar)) {
+        throw "Loop sidecar not found at $LoopSidecar"
+    }
+    if (-not $PSBoundParameters.ContainsKey("LoopMode")) {
+        $LoopMode = "adaptive"
+    }
+} elseif ($LoopMode -ne "off") {
+    $parentModelsLoop = Split-Path -Parent $ModelDir
+    foreach ($c in @(
+        (Join-Path $ModelDir "loop-adaptive\loop_sidecar.safetensors"),
+        (Join-Path $parentModelsLoop "qwen4-35b-a3b\loop-adaptive\loop_sidecar.safetensors"),
+        (Join-Path $env:USERPROFILE "Documents\Strata\Models\qwen4-35b-a3b\loop-adaptive\loop_sidecar.safetensors"),
+        (Join-Path $Root "loop_sidecar.safetensors")
+    )) {
+        if ($c -and (Test-Path $c)) { $LoopSidecar = $c; break }
+    }
+    if (-not $LoopSidecar) {
+        throw "Requested -LoopMode $LoopMode but -LoopSidecar was not provided and loop_sidecar.safetensors was not found."
+    }
+}
+
+$effectiveLoopKvMode = ""
+$loopActive = ($LoopSidecar -ne "") -and ($LoopMode -ne "off")
+if ($loopActive) {
+    $effectiveLoopKvMode = if ($LoopKvMode) { $LoopKvMode } else { "commit_p1" }
+}
+
+# Session log resolution
+$resolvedSessionLog = ""
+if ($SessionLog) {
+    $resolvedSessionLog = $SessionLog
+} elseif ($LogSession) {
+    $stamp = (Get-Date).ToString("yyyyMMdd-HHmmss")
+    $resolvedSessionLog = Join-Path $Root "logs\session-$stamp.jsonl"
+}
+
 $effectiveMaxContext = if ($LongContext128K) { 131072 } elseif ($MaxContext -gt 0) { $MaxContext } else { 65536 }
 $effectiveKv = if ($Kv) { $Kv } elseif ($SelectedModel -eq "iq3_xxs") { "k8v4" } else { "int8" }
-
-$gpuIndices = @($Gpu -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
-$isMultiGpu = $gpuIndices.Count -gt 1
 
 $engineArgs = @(
     "--pack", $PackDir,
@@ -230,6 +340,8 @@ $engineArgs = @(
 )
 if (-not $isMultiGpu) {
     $engineArgs += @("--gpu", $Gpu)
+} elseif ($Topology -eq "peer_device") {
+    $engineArgs += @("--peer-device", "1")
 }
 
 if ($ProfileLoad -and (Test-Path $ProfileLoad)) {
@@ -263,6 +375,8 @@ if ($drafterMode -eq "dflash2") {
     $engineArgs += @("--spec", "2", "--suffix-draft", "0")
 }
 
+$multiGpuLabel = if ($Topology -eq "peer_device") { "peer-device=1" } else { "layer-split=$LayerSplit" }
+
 $modeDesc = ""
 if ($Simulate6GB) {
     $reserve = if ($VramReserveMiB -gt 0) { $VramReserveMiB } else { 10400 }
@@ -289,12 +403,12 @@ if ($Simulate6GB) {
         $engineArgs += @("--kv-ram-offload")
         if ($Kv) { $engineArgs += @("--kv", $Kv) }
         $kvLabel = if ($Kv) { "${Kv}_ram" } else { "q4_0_ram" }
-        $modeDesc = "Desktop $(if ($isMultiGpu) { "Multi-GPU ($Gpu, split=$LayerSplit)" } else { '16 GB+' }) ($effectiveMaxContext MFlashKV $kvLabel, headroom $VramHeadroomMiB MiB)"
+        $modeDesc = "Desktop $(if ($isMultiGpu) { "Multi-GPU ($Gpu, $multiGpuLabel)" } else { '16 GB+' }) ($effectiveMaxContext MFlashKV $kvLabel, headroom $VramHeadroomMiB MiB)"
     } else {
         if ($NoKvRamOffload) { $engineArgs += @("--no-kv-ram-offload") }
         if ($isMultiGpu) {
             $engineArgs += @("--kv", $effectiveKv)
-            $modeDesc = "Desktop Multi-GPU ($Gpu, layer-split=$LayerSplit, $effectiveMaxContext static $effectiveKv, headroom $VramHeadroomMiB MiB)"
+            $modeDesc = "Desktop Multi-GPU ($Gpu, $multiGpuLabel, $effectiveMaxContext static $effectiveKv, headroom $VramHeadroomMiB MiB)"
         } else {
             $engineArgs += @("--kv", $effectiveKv, "--kv-grow")
             $modeDesc = "Desktop 16 GB+ ($effectiveMaxContext elastic $effectiveKv, headroom $VramHeadroomMiB MiB)"
@@ -318,20 +432,36 @@ $cfg = @{
 }
 if ($isMultiGpu) {
     $cfg["gpu"] = $Gpu
-    $cfg["layer_split"] = $LayerSplit
+    if ($Topology -eq "layer_split") {
+        $cfg["layer_split"] = $LayerSplit
+    }
 }
 $cfg | ConvertTo-Json -Depth 5 | Set-Content -Path $cfgPath -Encoding UTF8
 
-Write-Host "=== Strata v4 Qwen4-35B-A3B (Desktop API Server) ===" -ForegroundColor Cyan
-Write-Host "Binary   : $Exe (dual-arch sm_86 + sm_120)"
+$loopDesc = if ($loopActive) {
+    $tauParts = @()
+    if ($LoopTau1 -gt 0) { $tauParts += ("tau1=" + [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, "{0}", $LoopTau1)) }
+    if ($LoopTau2 -gt 0) { $tauParts += ("tau2=" + [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, "{0}", $LoopTau2)) }
+    $tauSuffix = if ($tauParts.Count -gt 0) { ", " + ($tauParts -join ", ") } else { "" }
+    "$LoopMode (passes=3, kv=$effectiveLoopKvMode$tauSuffix, sidecar=$LoopSidecar)"
+} else {
+    "off"
+}
+
+Write-Host "=== Strata v5 Qwen4-35B-A3B (Desktop API Server) ===" -ForegroundColor Cyan
+Write-Host "Binary   : $Exe ($binaryDesc)"
 Write-Host "Model    : $SelectedModel ($ModelName) [requested=$Model]"
 Write-Host "ModelDir : $ModelDir"
 Write-Host "PackDir  : $PackDir"
 Write-Host "PLE GGUF : $PleShard"
 Write-Host "Profile  : $(if ($ProfileLoad) { $ProfileLoad } else { '(none)' })"
 Write-Host "Drafter  : $drafterMode $(if ($drafterMode -eq 'dflash2') { "($DraftModel, HEAD=native, lookup=12)" } elseif ($drafterMode -eq 'mtp') { "($MtpDir$(if ($Simulate6GB) { ', MTP shortlist 65536' } else { '' }), lookup=12)" } else { '(disabled)' })"
+Write-Host "Loop     : $loopDesc"
 Write-Host "Mode     : $modeDesc"
-Write-Host "GPU      : $Gpu $(if ($isMultiGpu) { "(layer-split=$LayerSplit)" } else { '' })"
+Write-Host "GPU      : $Gpu $(if ($isMultiGpu) { "($multiGpuLabel)" } else { '' })"
+if ($resolvedSessionLog) {
+    Write-Host "LogFile  : $resolvedSessionLog"
+}
 Write-Host "Endpoint : http://${HostAddr}:${Port}/v1/chat/completions"
 Write-Host ""
 Write-Host "Test with PowerShell:" -ForegroundColor Yellow
@@ -341,9 +471,31 @@ Invoke-RestMethod -Uri 'http://${HostAddr}:${Port}/v1/chat/completions' -Method 
 "@
 Write-Host ""
 
-$env:PYTHONPATH = Join-Path $Root "server"
+$serverArgs = @("--engine", "strata", "--config", $cfgPath)
 if ($isMultiGpu) {
-    & python $ServerPy --engine strata --config $cfgPath --gpu $Gpu --host $HostAddr --port $Port --no-api-key
-} else {
-    & python $ServerPy --engine strata --config $cfgPath --host $HostAddr --port $Port --no-api-key
+    $serverArgs += @("--gpu", $Gpu)
 }
+$serverArgs += @("--host", $HostAddr, "--port", "$Port", "--no-api-key")
+
+if ($loopActive) {
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $serverArgs += @("--loop-sidecar", $LoopSidecar, "--loop-passes", "3")
+    if ($LoopMode -eq "adaptive") {
+        $serverArgs += @("--loop-adaptive")
+    }
+    if ($LoopTau1 -gt 0) {
+        $serverArgs += @("--loop-tau1", [string]::Format($inv, "{0}", $LoopTau1))
+    }
+    if ($LoopTau2 -gt 0) {
+        $serverArgs += @("--loop-tau2", [string]::Format($inv, "{0}", $LoopTau2))
+    }
+    if ($effectiveLoopKvMode) {
+        $serverArgs += @("--loop-kv-mode", $effectiveLoopKvMode)
+    }
+}
+if ($resolvedSessionLog) {
+    $serverArgs += @("--session-log", $resolvedSessionLog)
+}
+
+$env:PYTHONPATH = Join-Path $Root "server"
+& python $ServerPy @serverArgs

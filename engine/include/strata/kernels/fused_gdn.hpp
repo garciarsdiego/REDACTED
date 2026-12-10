@@ -38,4 +38,16 @@ void fused_gdn_step_norm_silu(float* state, const float* q, const float* k, cons
                               const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k,
                               int h_v, void* stream);
 
+/// Multi-token verify-with-rollback GDN recurrence (3 barriers/token, hoisted exp/beta, streaming st.global.cs stores).
+/// `rollback_states` may be null (read-only verify or write_final_state=true single-step commit). Bitwise fused_gdn_step_norm.
+void fused_gdn_verify_rollback(float* state, float* rollback_states, size_t rollback_stride, const float* hbuf, int C,
+                               const float* gate, const float* beta, const float* z, const float* gamma, float eps,
+                               float* y, int h_k, int h_v, int T, bool write_final_state, void* stream);
+
+/// SiLU output gate variant of fused_gdn_verify_rollback (Qwen3.6 / qwen35moe).
+void fused_gdn_verify_rollback_silu(float* state, float* rollback_states, size_t rollback_stride, const float* hbuf,
+                                    int C, const float* gate, const float* beta, const float* z, const float* gamma,
+                                    float eps, float* y, int h_k, int h_v, int T, bool write_final_state,
+                                    void* stream);
+
 }  // namespace strata::kernels

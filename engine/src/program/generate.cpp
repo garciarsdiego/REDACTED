@@ -1449,6 +1449,8 @@ struct Options {
     bool draft_mtp_spec_set = false;   ///< --draft-mtp-spec was given: it is also the window the MTP runs when --draft dflash2 falls back to it (the wider --spec was for DFlash2)
     double draft_mtp_min_p = -1.0;   ///< --draft-mtp-min-p P: the MTP requests' --spec-min-p under --draft auto (-1 = --spec-min-p)
     int draft_cap = 0;   ///< --draft-cap N: the widest verify window with --draft dflash2 (0 = by card class, see where the drafter loads)
+    float verify_trunc_tau = 0.0f; ///< --verify-trunc-tau F: in-graph DFlash2 MoE routing truncation threshold (0 = off; STRATA_VERIFY_TRUNC_TAU)
+    bool verify_trunc_tau_set = false;
     /// A control vector on the residual stream (strata/kernels/cvec.hpp), with llama.cpp's flags: the
     /// `experimental-speed-projection` profile passes `--control-vector-scaled FILE:1.0 --control-vector-layer-range
     /// 4 44 --cvec-mode project --cvec-dir per-layer`.  None by default; --serve switches a loaded one per request.
@@ -1458,9 +1460,14 @@ struct Options {
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
 #ifdef STRATA_WITH_LOOP
     /// Looped Qwen3.8-Flash-Next recurrent core adapter (strata/kernels/loop_adapter.hpp). Opt-in.
-    std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors, optional sibling .json)
-    int loop_passes = 0;                   ///< --loop-passes N (default 2 when --loop-adapter is given)
+    std::string loop_adapter;              ///< --loop-adapter / --loop-sidecar FILE (.safetensors, optional sibling .json)
+    int loop_passes = 0;                   ///< --loop-passes N (default 3 for v3/adaptive, else 2 when --loop-adapter is given)
     std::string loop_coda = "universal";   ///< --loop-coda universal|compact: the dual-coda file's coda LoRA set (compact for the Compact tier)
+    bool loop_adaptive = false;            ///< --loop-adaptive: Adaptive-Looped v3 per-token early exit at core exit
+    float loop_tau1 = 2.536153f;           ///< --loop-tau1 F: HC syndrome early-exit threshold after pass 1
+    float loop_tau2 = 2.607781f;           ///< --loop-tau2 F: HC syndrome early-exit threshold after pass 2
+    bool loop_tau_set = false;             ///< --loop-tau1 or --loop-tau2 passed explicitly
+    std::string loop_kv_mode;              ///< --loop-kv-mode per_pass|commit_p1 (empty = auto: commit_p1 for v3, per_pass for v1/v2)
     float loop_cd_omega = 0.0f;            ///< --loop-cd-omega F (optional LoopCD-Hidden weight, default 0.0)
     bool loop_cd_thinking = false;         ///< --loop-cd-thinking (gate LoopCD-Hidden to active <think>...</think> spans)
     int32_t loop_cd_think_start = 248068;  ///< --loop-cd-think-ids START END (<think>, default Qwen3.8-Flash-Next)
@@ -1653,15 +1660,20 @@ void usage() {
                  "  --draft auto         (serve) both drafters stay current; a request picks one: draft=mtp|dflash2, else --draft-rule df2|mtp|learn;\n"
                  "                       MTP requests use --draft-mtp-spec N (default 4) and --draft-mtp-min-p P\n"
                  "  --draft-cap N        the widest verify window with --draft dflash2 (default by card: 8 on Strix Halo / iGPU and on desktop Blackwell cc 12.0 with 15 GB or more, 6 on other Blackwell, --spec as given elsewhere)\n"
+                 "  --verify-trunc-tau F opt-in (DFlash2): in-graph MoE routing truncation threshold in [0, 1] (default 0 = off; STRATA_VERIFY_TRUNC_TAU)\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
 #ifdef STRATA_WITH_LOOP
-                 "  --loop-adapter FILE  Looped Qwen3.8-Flash-Next recurrent adapter (.safetensors + optional sibling .json)\n"
-                 "  --loop-passes N      recurrent core passes T when --loop-adapter is set (default 2; supports 2..8; 2..3 for the Qwen4 dual-coda file)\n"
+                 "  --loop-adapter FILE  Looped Qwen3.8-Flash-Next / Adaptive-Looped Qwen4 recurrent adapter (.safetensors + optional sibling .json; alias: --loop-sidecar)\n"
+                 "  --loop-passes N      recurrent core passes T when --loop-adapter is set (default 3 for v3/adaptive, else 2; supports 2..8)\n"
                  "  --loop-coda SET      Qwen4-35B-A3B-Loop.safetensors only: universal (Ultra / Balanced / GGUF, default) or compact (the Compact tier)\n"
+                 "  --loop-adaptive      Adaptive-Looped v3: enable per-token HC-syndrome early exit at core exit (requires T >= 3)\n"
+                 "  --loop-tau1 F        Adaptive-Looped v3: pass-1 early-exit syndrome threshold (default 2.536153)\n"
+                 "  --loop-tau2 F        Adaptive-Looped v3: pass-2 early-exit syndrome threshold (default 2.607781)\n"
+                 "  --loop-kv-mode MODE  loop KV/GDN state mode: per_pass or commit_p1 (default: auto -> commit_p1 for v3, per_pass for v1/v2)\n"
                  "  --loop-cd-omega F    optional ratio-preserving LoopCD-Hidden weight after final pass (default 0.0)\n"
                  "  --loop-cd-thinking   opt-in: gate LoopCD-Hidden to active <think>...</think> spans only\n"
                  "  --loop-cd-think-ids START END  <think> and </think> token IDs (default 248068 248069; implies --loop-cd-thinking)\n"
@@ -4445,6 +4457,36 @@ int main(int argc, char** argv) {
             parsed = true;
         }
         if (!parsed && a == "--no-mtp-shortlist") { o.mtp_shortlist_mode = 0; o.mtp_shortlist_rows = 0; parsed = true; }
+        if (!parsed && a == "--verify-trunc-tau") {
+            o.verify_trunc_tau = std::clamp(std::strtof(next("--verify-trunc-tau"), nullptr), 0.0f, 1.0f);
+            o.verify_trunc_tau_set = true;
+            parsed = true;
+        }
+#ifdef STRATA_WITH_LOOP
+        if (!parsed && (a == "--loop-adapter" || a == "--loop-sidecar")) { o.loop_adapter = next(a.c_str()); parsed = true; }
+        if (!parsed && a == "--loop-passes") { o.loop_passes = std::atoi(next("--loop-passes")); parsed = true; }
+        if (!parsed && a == "--loop-coda") { o.loop_coda = next("--loop-coda"); parsed = true; }
+        if (!parsed && a == "--loop-adaptive") { o.loop_adaptive = true; parsed = true; }
+        if (!parsed && a == "--loop-tau1") { o.loop_tau1 = std::strtof(next("--loop-tau1"), nullptr); o.loop_tau_set = true; parsed = true; }
+        if (!parsed && a == "--loop-tau2") { o.loop_tau2 = std::strtof(next("--loop-tau2"), nullptr); o.loop_tau_set = true; parsed = true; }
+        if (!parsed && a == "--loop-kv-mode") {
+            o.loop_kv_mode = next("--loop-kv-mode");
+            if (o.loop_kv_mode != "per_pass" && o.loop_kv_mode != "commit_p1") {
+                std::fprintf(stderr, "strata generate: --loop-kv-mode takes per_pass or commit_p1, got '%s'\n",
+                             o.loop_kv_mode.c_str());
+                return 2;
+            }
+            parsed = true;
+        }
+        if (!parsed && a == "--loop-cd-omega") { o.loop_cd_omega = std::strtof(next("--loop-cd-omega"), nullptr); parsed = true; }
+        if (!parsed && a == "--loop-cd-thinking") { o.loop_cd_thinking = true; parsed = true; }
+        if (!parsed && a == "--loop-cd-think-ids") {
+            o.loop_cd_think_start = (int32_t) std::atoi(next("--loop-cd-think-ids"));
+            o.loop_cd_think_end = (int32_t) std::atoi(next("--loop-cd-think-ids"));
+            o.loop_cd_thinking = true;
+            parsed = true;
+        }
+#endif
         if (!parsed) {
         if (a == "--expert-cache") {
             const std::string v = next("--expert-cache");
@@ -4686,18 +4728,6 @@ int main(int argc, char** argv) {
             else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
             else { std::fprintf(stderr, "--cvec-dir: per-layer or single:L, got '%s'\n", d.c_str()); return 2; }
         }
-#ifdef STRATA_WITH_LOOP
-        else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
-        else if (a == "--loop-passes") o.loop_passes = std::atoi(next("--loop-passes"));
-        else if (a == "--loop-coda") o.loop_coda = next("--loop-coda");
-        else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(next("--loop-cd-omega"), nullptr);
-        else if (a == "--loop-cd-thinking") o.loop_cd_thinking = true;
-        else if (a == "--loop-cd-think-ids") {
-            o.loop_cd_think_start = (int32_t) std::atoi(next("--loop-cd-think-ids"));
-            o.loop_cd_think_end = (int32_t) std::atoi(next("--loop-cd-think-ids"));
-            o.loop_cd_thinking = true;
-        }
-#endif
         else if (a == "--no-spec-split") o.spec_split = false;
         else if (a == "--eos-ids") {
             std::string e;
@@ -6730,9 +6760,9 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (native_pack) skip.insert("token_embd.weight");
-        // STRATA_HC_Q8=1 (single GPU): the layers' hyper-connection down / up projections live only as Q8_0 (NativeDense
-        // quantizes them from the pack file), so their bf16 copy is not loaded
-        if (!o.native_dense_gguf.empty() && !multi_gpu && strata::core::NativeDense::hc_q8_requested())
+        // STRATA_HC_Q8=1 (single & multi-GPU; g_hc_scratch/g_hc_ev are per-device): the layers' hyper-connection
+        // down / up projections live only as Q8_0 (NativeDense quantizes them from the pack file), so their bf16 copy is not loaded
+        if (!o.native_dense_gguf.empty() && strata::core::NativeDense::hc_q8_requested())
             strata::core::NativeDense::add_hc_skip(o.pack, skip);
     }
     // Layer split: every GPU holds only the dense weights of ITS layers (the PLE tensors stay everywhere).
@@ -6765,9 +6795,41 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: --loop-adapter does not support --batch > 0 yet\n");
             return 2;
         }
-        const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
+        int default_passes = o.loop_adaptive ? 3 : 2;
+        if (o.loop_passes <= 0 && !o.loop_adaptive) {
+            // Peek sibling .json to auto-default T=3 for Adaptive-Looped v3 sidecars ("version": 3 or "T_max": 3).
+            std::string jpath = o.loop_adapter;
+            const size_t dot = jpath.rfind(".safetensors");
+            if (dot != std::string::npos && dot + 12 == jpath.size()) jpath.replace(dot, 12, ".json");
+            if (std::FILE* jf = std::fopen(jpath.c_str(), "rb")) {
+                char jbuf[4096];
+                const size_t jn = std::fread(jbuf, 1, sizeof(jbuf) - 1, jf);
+                std::fclose(jf);
+                jbuf[jn] = '\0';
+                const std::string jt(jbuf, jn);
+                if (jt.find("\"version\": 3") != std::string::npos || jt.find("\"version\":3") != std::string::npos ||
+                    jt.find("\"T_max\": 3") != std::string::npos || jt.find("\"T_max\":3") != std::string::npos) {
+                    default_passes = 3;
+                }
+            }
+        }
+        const int passes = o.loop_passes > 0 ? o.loop_passes : default_passes;
+        if (o.loop_adaptive && passes < 3) {
+            std::fprintf(stderr, "strata generate: --loop-adaptive requires --loop-passes >= 3 (got %d)\n", passes);
+            return 2;
+        }
         std::string loop_sum, loop_err;
         strata::kernels::loop_adapter_set_coda(o.loop_coda);
+        if (o.loop_adaptive || o.loop_tau_set) {
+            strata::kernels::LoopAdaptiveConfig acfg;
+            acfg.enabled = o.loop_adaptive;
+            acfg.tau1 = o.loop_tau1;
+            acfg.tau2 = o.loop_tau2;
+            acfg.commit_p1 = o.loop_kv_mode.empty() ? true : (o.loop_kv_mode == "commit_p1");
+            strata::kernels::loop_adapter_set_adaptive(acfg);
+        } else if (!o.loop_kv_mode.empty()) {
+            strata::kernels::loop_adapter_set_commit_p1(o.loop_kv_mode == "commit_p1");
+        }
         if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc,
                                                 loop_sum, loop_err, o.loop_cd_thinking, o.loop_cd_think_start,
                                                 o.loop_cd_think_end)) {
@@ -7269,20 +7331,37 @@ int main(int argc, char** argv) {
                 for (int64_t l = 0; l < elay.n_layers; ++l)
                     experts_ram += elay.blob_bytes(l) * (uint64_t) elay.n_expert;
             }
-#if defined(STRATA_WITH_LOOP) && !defined(_WIN32) && !defined(__APPLE__) && !defined(STRATA_GPU_METAL)   // STRATA_WITH_LOOP is defined by the q4_lite geometry only: every other build compiles the text it had
-            {   // the owner's rule (12-04): RAM before the drive.  The RAM copy of the experts is only the complement of what the card's cache holds (pin_cache_complement), so the experts the
-                // card will hold do not count against the table.  The cache is sized later: estimate it from the free VRAM now, less the reserve and 6 GiB for the trunk, the K/V, the drafter and
-                // the graphs, and take 60 % of that; never below a quarter of the experts.  A wrong guess only shrinks the RAM copy (the soft mode reads the rest from the files), it never fails
-                // a load.  Not on Windows (error 1453 on a locked table that took the lockable memory, 2026-10-26).
-                size_t fb_p = 0, tb_p = 0;
-                if (experts_ram > 0 && cudaMemGetInfo(&fb_p, &tb_p) == cudaSuccess) {
-                    const uint64_t keep = (uint64_t) (std::max(o.vram_reserve_mib, 0) + 6144) << 20;
-                    const uint64_t card_est = fb_p > keep ? (uint64_t) ((double) (fb_p - keep) * 0.6) : 0;
+#if defined(STRATA_WITH_LOOP) && !defined(__APPLE__) && !defined(STRATA_GPU_METAL)   // STRATA_WITH_LOOP is defined by the q4_lite geometry only: every other build compiles the text it had
+            {   // the owner's rule (12-04): RAM before the drive.  The RAM copy of the experts is only the complement of what the card(s)'s cache holds (pin_cache_complement), so the experts the
+                // GPU(s) will hold do not count against the table.  The cache is sized later: estimate it across primary + split GPUs from free VRAM now, less the reserve and 6 GiB per card for
+                // the trunk, K/V, drafter and graphs, and take 60 % of that; never below a quarter of the experts.  On Windows < 48 GiB RAM, unlocked mmap avoids VirtualLock error 1453.
+                uint64_t card_est = 0;
+                const uint64_t keep = (uint64_t) (std::max(o.vram_reserve_mib, 0) + 6144) << 20;
+                std::vector<int> ple_devs{primary_device};
+                for (int sd : split_devs) {
+                    if (std::find(ple_devs.begin(), ple_devs.end(), sd) == ple_devs.end()) ple_devs.push_back(sd);
+                }
+                for (int d : ple_devs) {
+                    const strata::core::OnDevice on_p(d);
+                    size_t fb_p = 0, tb_p = 0;
+                    if (cudaMemGetInfo(&fb_p, &tb_p) == cudaSuccess) {
+                        if (fb_p > keep) card_est += (uint64_t) ((double) (fb_p - keep) * 0.6);
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+                if (experts_ram > 0 && card_est > 0) {
                     experts_ram = std::max<uint64_t>(experts_ram > card_est ? experts_ram - card_est : 0, experts_ram / 4);
-                } else {
-                    (void) cudaGetLastError();
                 }
             }
+#endif
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL)
+            const bool win_ple_unlocked_mmap = []() {
+                const uint64_t host_tot = strata::platform::total_physical_memory();
+                return host_tot > 0 && host_tot < (48ull << 30);
+            }();
+#else
+            constexpr bool win_ple_unlocked_mmap = false;
 #endif
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
             const bool rdna23_ram_guard = strata::core::rdna23_active_for(primary_device);
@@ -7339,16 +7418,27 @@ int main(int argc, char** argv) {
             } else if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30)) {
                 ple_table.close();
                 pio.mode = strata::kernels::PleIo::Mmap;
-                pio.lock = !halo_ple_unlocked_mmap;
+                pio.lock = !halo_ple_unlocked_mmap && !win_ple_unlocked_mmap;
                 pio.keepalive_ms = 0;
                 std::string ram_err;
-                if (ple_table.open(o.ple_gguf, ram_err, pio)) {
+                bool ple_ram_ok = ple_table.open(o.ple_gguf, ram_err, pio);
+#if defined(_WIN32)
+                if (!ple_ram_ok && pio.lock) {
+                    // VirtualLock quota exceeded (e.g. error 1453): fall back to unlocked mmap before direct SSD.
+                    std::fprintf(stderr, "strata generate: locked PLE table failed (%s); retrying unlocked mmap\n",
+                                 ram_err.c_str());
+                    pio.lock = false;
+                    ram_err.clear();
+                    ple_ram_ok = ple_table.open(o.ple_gguf, ram_err, pio);
+                }
+#endif
+                if (ple_ram_ok) {
                     ple_auto_ram = true;
                     ple_lock_by_policy = ple_table.locked();
                     std::fprintf(stderr, "strata generate: --ple-io %s chosen by the residency policy (the table is "
                                          "%.1f GiB, the expert arena still to fill %.1f GiB and %.1f GiB of RAM is available; "
                                          "STRATA_PLE_AUTO_RAM=0 keeps the direct reads, --ple-io direct forces them)\n",
-                                 pio.lock ? "ram" : "mmap (unlocked, STRATA_HALO_Q4=1)",
+                                 pio.lock ? "ram" : (halo_ple_unlocked_mmap ? "mmap (unlocked, STRATA_HALO_Q4=1)" : "mmap (unlocked)"),
                                  (double) need / (1ull << 30), (double) experts_ram / (1ull << 30),
                                  (double) *available / (1ull << 30));
                 } else {
@@ -7507,6 +7597,7 @@ int main(int argc, char** argv) {
         }
     }
     strata::core::Verifier::set_commit_async(!multi_gpu);   // see Verifier::set_commit_async
+    strata::core::Verifier::set_commit_async_split(multi_gpu, true);
     // --draft-fallback none: the MTP layer is not loaded and every "is there an MTP" test below sees --mtp as absent; DFlash2 drafts alone.  The draft
     // vocabulary file is taken from the --mtp directory first.  Anything DFlash2 cannot do here is an error at start (below), never a silent MTP.
     bool df2_solo = false;
@@ -7941,7 +8032,7 @@ int main(int argc, char** argv) {
         rin.prompt_buffers_mib = pf;
         rin.later = later;
         rin.drafter = drafter;
-        rin.drafter_mib = mtp_drafter_mib;
+        rin.drafter_mib = df2_solo ? 0 : mtp_drafter_mib;
         rin.df2_bind_mib = search && drafter && df2_last ? strata::program::stage_reserve::df2_search_mib(o.serve) : 0;
         rin.pipe_window_mib = kPipeWindowMib;
         rin.pipe_snap_mib = kPipeSnapMib;
@@ -10024,13 +10115,19 @@ int main(int argc, char** argv) {
         // such limit, so there the whole arena is pinned (#253).  STRATA_ARENA_PIN_GIB overrides both ways.
         const int pin_env = strata::core::arena_pin_cap_gib();   // -1 unset, -2 "auto" (#243, Windows sliced pin)
         const bool pin_wddm_cap = pin_env < 0 && (o.expert_cache_remote[0] > 0 || multi_gpu) && under_wddm();
-        const uint64_t pin_limit = pin_env >= 0 ? (uint64_t) pin_env << 30 : pin_wddm_cap ? (8ull << 30) : 0;
+        const uint64_t wddm_cap_gib = []() -> uint64_t {
+            const uint64_t tot = strata::platform::total_physical_memory();
+            if (tot >= (60ull << 30)) return 16ull;
+            if (tot >= (44ull << 30)) return 12ull;
+            return 8ull;
+        }();
+        const uint64_t pin_limit = pin_env >= 0 ? (uint64_t) pin_env << 30 : pin_wddm_cap ? (wddm_cap_gib << 30) : 0;
         if (pin_env >= 0)
             std::fprintf(stderr, "strata generate: STRATA_ARENA_PIN_GIB=%d: %s\n", pin_env,
                          pin_env == 0 ? "the whole expert arena is pinned" : "the expert arena's pinning is capped");
         else if (pin_wddm_cap)
-            std::fprintf(stderr, "strata generate: multi-GPU under WDDM: at most 8 GiB of the expert arena is pinned "
-                                 "(STRATA_ARENA_PIN_GIB changes it)\n");
+            std::fprintf(stderr, "strata generate: multi-GPU under WDDM: at most %llu GiB of the expert arena is pinned "
+                                 "(STRATA_ARENA_PIN_GIB changes it)\n", (unsigned long long) wddm_cap_gib);
         // ---- STRATA_PIN_BY_NEED=1 (default off: the prefix pinning above, byte-identical).  WDDM does not let the
         // pin grow past ~RAM/2, and the prefix spends it on layers 0-31 whatever the GPU holds: layers 32-47 stay 100 %
         // CPU while ~10 GiB of pinned blobs sit in GPU-resident experts no DMA ever reads.  Pinning is registered
@@ -10044,9 +10141,10 @@ int main(int argc, char** argv) {
         std::vector<std::pair<int32_t, int32_t>> pin_cand;   // the non-resident estimate, by decreasing rank, then the resident one
         size_t pin_nonres = 0;                               // (how many of them are the non-resident estimate)
         const char* pn_env = std::getenv("STRATA_PIN_BY_NEED");
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
-        // Windows HIP under WDDM: enable pin-by-need by default on single-GPU discrete runs with a profile so ~10-15 GiB
-        // of WDDM's ~RAM/2 pinned-memory quota is not wasted on experts that already reside in VRAM.
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL)
+        // Windows under WDDM (CUDA & HIP): enable pin-by-need by default on single-GPU discrete runs with a profile so
+        // ~10-15 GiB of WDDM's ~RAM/2 pinned-memory quota is not wasted on experts that already reside in VRAM.
+        // STRATA_PIN_BY_NEED=0 opts out back to prefix pinning.
         const bool pn_wddm_hip_default = (pn_env == nullptr || pn_env[0] == '\0') && under_wddm() && spill_discrete_gpu() &&
                                          !strata::qwen_defaults_026() && !profile.empty() && !multi_gpu && o.peer_device < 1 &&
                                          !std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; });
@@ -15117,12 +15215,18 @@ int main(int argc, char** argv) {
                     std::memset(hh, 0, hb);
                 }
             }
-            // STRATA_SPLIT_OVERLAP=1 (opt-in; measured on 2x RX 7900 XTX only): a ready word per hand-off, raised by the
-            // writing stage's GPU, so the next stage's window is launched early and the host never syncs between
-            // stages (Verifier::set_handoff_flags).  Not for --split-device 0 (both stages on one GPU).
-            const bool overlap_asked = [] {
-                const char* v = std::getenv("STRATA_SPLIT_OVERLAP");
-                return v != nullptr && std::atoi(v) != 0;
+            // STRATA_SPLIT_OVERLAP=1 (default ON for distinct-GPU Windows WDDM CUDA PP2; STRATA_SPLIT_OVERLAP=0 opts out):
+            // a ready word per hand-off, raised by the writing stage's GPU, so the next stage's window is launched early
+            // and the host never syncs between stages (Verifier::set_handoff_flags).  Not for --split-device 0.
+            const char* overlap_env = std::getenv("STRATA_SPLIT_OVERLAP");
+            const bool overlap_env_on = overlap_env != nullptr && overlap_env[0] != '\0' && std::atoi(overlap_env) != 0;
+            const bool overlap_asked = [&] {
+                if (overlap_env != nullptr && overlap_env[0] != '\0') return std::atoi(overlap_env) != 0;
+#if defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+                return under_wddm();
+#else
+                return false;
+#endif
             }();
 #ifdef STRATA_WITH_LOOP
             // --loop-adapter with a cut inside the recurrent core: the window visits the stages in turn (a cyclic split)
@@ -15137,12 +15241,12 @@ int main(int argc, char** argv) {
             // --pipeline-windows (#859) runs its own overlapped loop with its own hand-offs: the two do not mix
 #ifdef STRATA_WITH_LOOP
             const bool overlap = overlap_asked && !split_same && o.pipeline_windows == 0 && !cyc_split;
-            if (overlap_asked && cyc_split)
+            if (overlap_env_on && cyc_split)
                 std::fprintf(stderr, "strata serve: STRATA_SPLIT_OVERLAP is off on a cyclic layer split (--loop-adapter)\n");
 #else
             const bool overlap = overlap_asked && !split_same && o.pipeline_windows == 0;
 #endif
-            if (overlap_asked && o.pipeline_windows > 0)
+            if (overlap_env_on && o.pipeline_windows > 0)
                 std::fprintf(stderr, "strata serve: STRATA_SPLIT_OVERLAP is off beside --pipeline-windows %d "
                                      "(that loop overlaps the stages itself)\n", o.pipeline_windows);
             std::vector<uint32_t*> hflag_h((size_t) n_stages - 1, nullptr), hflag_d((size_t) n_stages - 1, nullptr);
@@ -15309,8 +15413,10 @@ int main(int argc, char** argv) {
             }
             // the setters reach the later stages; the pipeline never chains run/commit
             for (int st = 0; st + 1 < n_stages; ++st) stage_ver_p(st, 1).set_next(&stage_ver_p(st + 1, 1), &split_drive_b);
+            if (o.verify_trunc_tau_set) ver_b.set_verify_trunc_tau(o.verify_trunc_tau);
         }
         ver.set_remote_expert_opt(remote_opt.get());
+        if (o.verify_trunc_tau_set) ver.set_verify_trunc_tau(o.verify_trunc_tau);
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
 #if defined(STRATA_HAVE_DFLASH2)
@@ -15347,7 +15453,18 @@ int main(int argc, char** argv) {
             std::vector<int64_t> reached;
             std::vector<int> slot0, nt;
             std::vector<cudaStream_t> cs;   // per stage: its copies into the landing (on the stage's own card)
-            ~Df2PromptLand() { if (dev != nullptr) { cudaSetDevice(dev_id); cudaFree(dev); } }
+            std::vector<cudaEvent_t> ev;    // per stage: marks completion of the copy on cs[k]
+            std::vector<int> ev_dev;        // per stage: CUDA device owning cs[k] and ev[k]
+            ~Df2PromptLand() {
+                for (size_t k = 0; k < ev.size(); ++k) {
+                    if (ev[k] != nullptr || (k < cs.size() && cs[k] != nullptr)) {
+                        const strata::core::OnDevice on_k(k < ev_dev.size() ? ev_dev[k] : 0);
+                        if (ev[k] != nullptr) (void) cudaEventDestroy(ev[k]);
+                        if (k < cs.size() && cs[k] != nullptr) (void) cudaStreamDestroy(cs[k]);
+                    }
+                }
+                if (dev != nullptr) { const strata::core::OnDevice on_d(dev_id); (void) cudaFree(dev); }
+            }
         } dland;
         auto df2_stage_prefill = [&](int k) -> strata::prefill::Prefill& { return k == 0 ? sp : stages[(size_t) k - 1]->sp; };
         auto df2_stage_prompt_taps_reserve = [&](std::string& why) -> bool {
@@ -15370,10 +15487,15 @@ int main(int argc, char** argv) {
                 return false;
             }
             dland.cs.assign((size_t) n_stages, nullptr);
+            dland.ev.assign((size_t) n_stages, nullptr);
+            dland.ev_dev.assign((size_t) n_stages, primary_device);
             for (int k = 0; k < n_stages; ++k) {
                 if (dland.nt[(size_t) k] == 0) continue;
-                const strata::core::OnDevice on_s(k == 0 ? 0 : stages[(size_t) k - 1]->dev);
+                const int sdev = k == 0 ? primary_device : stages[(size_t) k - 1]->dev;
+                dland.ev_dev[(size_t) k] = sdev;
+                const strata::core::OnDevice on_s(sdev);
                 if (cudaStreamCreateWithFlags(&dland.cs[(size_t) k], cudaStreamNonBlocking) != cudaSuccess) { why = "the prompt tap copy stream"; return false; }
+                if (cudaEventCreateWithFlags(&dland.ev[(size_t) k], cudaEventDisableTiming) != cudaSuccess) { why = "the prompt tap copy event"; return false; }
                 if (!df2_stage_prefill(k).reserve_taps(df2.tap_layers(), 2048, g.n_embd, why, o.draft_tap_block)) return false;
             }
             return true;
@@ -15387,15 +15509,30 @@ int main(int argc, char** argv) {
                     const int64_t row = pos0 - dland.first;
                     if (row < 0 || row + rows > 2048) { e = "DFlash2 prompt taps: rows outside the landing"; return false; }
                     const size_t w = (size_t) dland.nt[(size_t) k] * N * 4;
-                    cudaError_t ce = cudaMemcpy2DAsync(dland.dev + ((size_t) row * ntot + (size_t) dland.slot0[(size_t) k]) * N, ntot * N * 4, taps, w, w,
-                                                       (size_t) rows, cudaMemcpyDefault, dland.cs[(size_t) k]);
-                    if (ce == cudaSuccess) ce = cudaStreamSynchronize(dland.cs[(size_t) k]);
+                    cudaError_t ce = cudaSuccess;
+                    {
+                        const strata::core::OnDevice on_s(dland.ev_dev[(size_t) k]);
+                        ce = cudaMemcpy2DAsync(dland.dev + ((size_t) row * ntot + (size_t) dland.slot0[(size_t) k]) * N, ntot * N * 4, taps, w, w,
+                                               (size_t) rows, cudaMemcpyDefault, dland.cs[(size_t) k]);
+                        if (ce == cudaSuccess) ce = cudaEventRecord(dland.ev[(size_t) k], dland.cs[(size_t) k]);
+                        if (ce == cudaSuccess && df2_stage_prefill(k).stream() != nullptr)
+                            ce = cudaStreamWaitEvent((cudaStream_t) df2_stage_prefill(k).stream(), dland.ev[(size_t) k], 0);
+                    }
                     if (ce != cudaSuccess) { e = std::string("DFlash2 prompt taps: ") + cudaGetErrorString(ce); return false; }
                     if (dland.flushed < 0) dland.flushed = pos0;   // the first delivered row: a request that resumes reads from there on
                     dland.reached[(size_t) k] = pos0 + rows;
                     int64_t m = INT64_MAX;
                     for (int j = 0; j < n_stages; ++j) if (dland.nt[(size_t) j] > 0) m = std::min(m, dland.reached[(size_t) j]);
                     if (m > dland.flushed) {
+                        {
+                            const strata::core::OnDevice on_d(dland.dev_id);
+                            for (int j = 0; j < n_stages; ++j) {
+                                if (dland.nt[(size_t) j] > 0 && dland.ev[(size_t) j] != nullptr) {
+                                    ce = cudaStreamWaitEvent(df2.stream(), dland.ev[(size_t) j], 0);
+                                    if (ce != cudaSuccess) { e = std::string("DFlash2 prompt taps: ") + cudaGetErrorString(ce); return false; }
+                                }
+                            }
+                        }
                         if (!df2.context(dland.dev + (size_t) (dland.flushed - dland.first) * ntot * N, m - dland.flushed, dland.flushed, e)) return false;
                         dland.flushed = m;
                     }
@@ -15676,9 +15813,11 @@ int main(int argc, char** argv) {
         ConvCheckpoint::PromptPlan seg_plan;
         bool cvec_cached = true;   // the control vector's state the live session and the checkpoints were read with
 #ifdef STRATA_WITH_LOOP
-        uint64_t loop_key_cached = strata::kernels::loop_cache_key(
-            strata::kernels::loop_adapter().num_passes, strata::kernels::loop_adapter().cd_omega,
-            strata::kernels::loop_adapter().cd_thinking);   // looped execution mode the live session and checkpoints were read with
+        uint64_t loop_key_cached = strata::kernels::loop_cache_key_for_v3(
+            strata::kernels::loop_adapter().loaded(), strata::kernels::loop_adapter().num_passes,
+            strata::kernels::loop_adapter().cd_omega, strata::kernels::loop_adapter().cd_thinking,
+            strata::kernels::loop_adapter().think_start_id, strata::kernels::loop_adapter().think_end_id,
+            strata::kernels::loop_adapter().adaptive, strata::kernels::loop_adapter().is_commit_p1());   // looped execution mode the live session and checkpoints were read with
 #endif
         // without --mtp the conversation cache stays on: a parked image carries the draft layer's K/V only when there is one
         // (the snapshots accept a null draft)
@@ -15868,6 +16007,8 @@ int main(int argc, char** argv) {
                     c.switches.push_back({"loop_passes", lad.num_passes});
                     c.switches.push_back({"loop_core_start", lad.core_start});
                     c.switches.push_back({"loop_core_end", lad.core_end});
+                    c.switches.push_back({"loop_adaptive", lad.is_adaptive() ? 1 : 0});
+                    c.switches.push_back({"loop_commit_p1", lad.is_commit_p1() ? 1 : 0});
                 }
 #endif
                 config_fp = strata::core::session_config_fingerprint(c);
@@ -18159,9 +18300,14 @@ int main(int argc, char** argv) {
             std::string loop_info_s;
             if (strata::kernels::loop_adapter().loaded()) {
                 const auto& lad = strata::kernels::loop_adapter();
-                char lbuf[160];
-                std::snprintf(lbuf, sizeof lbuf, " loop_passes=%d loop_cd_omega=%g loop_cd_thinking=%d",
-                              lad.num_passes, (double) lad.cd_omega, lad.cd_thinking ? 1 : 0);
+                char lbuf[320];
+                std::snprintf(lbuf, sizeof lbuf,
+                              " loop_passes=%d loop_cd_omega=%g loop_cd_thinking=%d loop_adaptive=%d"
+                              " loop_tau1=%g loop_tau2=%g loop_kv_mode=%s loop_mode=%s",
+                              lad.num_passes, (double) lad.cd_omega, lad.cd_thinking ? 1 : 0,
+                              lad.is_adaptive() ? 1 : 0, (double) lad.adaptive.tau1, (double) lad.adaptive.tau2,
+                              lad.is_commit_p1() ? "commit_p1" : "per_pass",
+                              lad.is_adaptive() ? "adaptive" : "max_depth");
                 loop_info_s = lbuf;
             }
 #endif
@@ -21194,11 +21340,15 @@ int main(int argc, char** argv) {
 #ifdef STRATA_WITH_LOOP
             // Looped adapter per-request overrides (absent = engine start-up defaults):
             //   loop_passes=N: 1 (stock 48-layer bypass) or the loaded --loop-passes N
+            //   loop_mode=off|adaptive|max_depth: v3 per-request execution mode
+            //   loop_adaptive=0|1: per-request adaptive early-exit toggle
             //   loop_cd_omega=F: per-request LoopCD-Hidden extrapolation weight (0.0 disables)
             //   loop_cd_thinking=0|1: per-request <think>-only LoopCD-Hidden gating toggle
             const auto& req_la = strata::kernels::loop_adapter();
             int req_loop_passes = req_la.loaded() ? req_la.num_passes : 1;
             bool req_loop_passes_set = false;
+            int req_loop_adaptive_ovr = -1;
+            std::string req_loop_mode;
             float req_loop_cd_omega = req_la.loaded() ? req_la.cd_omega : 0.0f;
             bool req_loop_cd_thinking = req_la.loaded() ? req_la.cd_thinking : false;
 #endif
@@ -21257,6 +21407,8 @@ int main(int argc, char** argv) {
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
 #ifdef STRATA_WITH_LOOP
                     else if (key == "loop_passes") { req_loop_passes = std::atoi(tok.c_str() + eq + 1); req_loop_passes_set = true; }
+                    else if (key == "loop_mode") req_loop_mode = tok.substr(eq + 1);
+                    else if (key == "loop_adaptive") req_loop_adaptive_ovr = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
                     else if (key == "loop_cd_omega") req_loop_cd_omega = fv;
                     else if (key == "loop_cd_thinking") req_loop_cd_thinking = std::atoi(tok.c_str() + eq + 1) != 0;
 #endif
@@ -21316,6 +21468,40 @@ int main(int argc, char** argv) {
             }
             strata::prefill::Prefill::set_pipe_request(req_pipe);   // every request sets it: none carries over
 #ifdef STRATA_WITH_LOOP
+            if (!req_loop_mode.empty()) {
+                if (req_loop_mode == "off") {
+                    req_loop_passes = 1;
+                    req_loop_passes_set = true;
+                    req_loop_adaptive_ovr = 0;
+                } else if (req_loop_mode == "adaptive") {
+                    if (!req_la.loaded()) {
+                        std::printf("ERR loop_mode: engine was started without --loop-adapter (only off is valid)\n");
+                        continue;
+                    }
+                    if (req_la.num_passes < 3) {
+                        std::printf("ERR loop_mode: adaptive requires --loop-passes >= 3 (loaded %d)\n", req_la.num_passes);
+                        continue;
+                    }
+                    req_loop_passes = req_la.num_passes;
+                    req_loop_passes_set = true;
+                    req_loop_adaptive_ovr = 1;
+                } else if (req_loop_mode == "max_depth") {
+                    if (!req_la.loaded()) {
+                        std::printf("ERR loop_mode: engine was started without --loop-adapter (only off is valid)\n");
+                        continue;
+                    }
+                    req_loop_passes = req_la.num_passes;
+                    req_loop_passes_set = true;
+                    req_loop_adaptive_ovr = 0;
+                } else {
+                    std::printf("ERR loop_mode: expected off, adaptive or max_depth, got '%s'\n", req_loop_mode.c_str());
+                    continue;
+                }
+            }
+            if (req_loop_adaptive_ovr == 1 && (!req_la.loaded() || req_la.num_passes < 3)) {
+                std::printf("ERR loop_adaptive: requires a loaded --loop-adapter with --loop-passes >= 3\n");
+                continue;
+            }
             if (req_loop_passes_set) {
                 if (!req_la.loaded()) {
                     if (req_loop_passes != 1) {
@@ -21335,7 +21521,11 @@ int main(int argc, char** argv) {
             }
             if (!req_la.loaded() || req_loop_passes <= 1) {
                 req_loop_cd_omega = 0.0f;
+                if (req_loop_adaptive_ovr < 0) req_loop_adaptive_ovr = 0;
             }
+            const bool req_loop_adaptive_eff =
+                req_la.loaded() && req_loop_passes > 1 &&
+                (req_loop_adaptive_ovr >= 0 ? (req_loop_adaptive_ovr != 0) : req_la.is_adaptive());
 #endif
             bool req_df2 = use_df2;   // --draft auto: this request's drafter, decided once the prompt is parsed (below)
             std::vector<float> req_bias;
@@ -21544,8 +21734,11 @@ int main(int argc, char** argv) {
             };
             const bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
 #ifdef STRATA_WITH_LOOP
-            const uint64_t want_loop_key =
-                strata::kernels::loop_cache_key(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking);
+            strata::kernels::LoopAdaptiveConfig req_loop_acfg = req_la.adaptive;
+            req_loop_acfg.enabled = req_loop_adaptive_eff;
+            const uint64_t want_loop_key = strata::kernels::loop_cache_key_for_v3(
+                req_la.loaded(), req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
+                req_la.think_start_id, req_la.think_end_id, req_loop_acfg, req_la.is_commit_p1());
 #endif
             // the last request's final commit may still be running on the verifier's stream (set_commit_async):
             // everything below reads, restores or zeroes the session from other streams and the host (the end of the
@@ -22917,7 +23110,8 @@ int main(int argc, char** argv) {
                 if (pipe && n_stages == 2 && pl_pw >= 1 && std::getenv("STRATA_LOGPOS") == nullptr) return read_windows_pl(a, b, e);
 #ifdef STRATA_WITH_LOOP
                 if (req_la.loaded() &&
-                    !ver.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking, think_before(a), e))
+                    !ver.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking, think_before(a), e,
+                                          req_loop_adaptive_ovr))
                     return false;
 #endif
                 strata::core::progress_at("reading the prompt (verify windows), from token", a);   // #217: not "batched"
@@ -23348,7 +23542,7 @@ int main(int argc, char** argv) {
                     if (segs.size() < 2) {
                         if (req_la.loaded())
                             sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
-                                                think_before(lead.pos0));
+                                                think_before(lead.pos0), req_loop_adaptive_ovr);
                         return sp.run(lead.tokens, lead.n, lead.pos0, ce);
                     }
 #else
@@ -23374,7 +23568,7 @@ int main(int argc, char** argv) {
 #ifdef STRATA_WITH_LOOP
                             if (req_la.loaded())
                                 sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
-                                                    think_before(lead.pos0));
+                                                    think_before(lead.pos0), req_loop_adaptive_ovr);
 #endif
                             return sp.run(lead.tokens, lead.n, lead.pos0, ce);
                         }
@@ -23409,7 +23603,7 @@ int main(int argc, char** argv) {
 #ifdef STRATA_WITH_LOOP
                         if (req_la.loaded())
                             sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
-                                                think_before(q));
+                                                think_before(q), req_loop_adaptive_ovr);
 #endif
                         run_ok = sp.run(ids.data() + q, r - q, q, e);
                     }
@@ -23726,7 +23920,7 @@ int main(int argc, char** argv) {
 #ifdef STRATA_WITH_LOOP
                                 if (req_la.loaded())
                                     sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
-                                                        think_before(q0));
+                                                        think_before(q0), req_loop_adaptive_ovr);
 #endif
                                 read_ok = sp.run(ids.data() + q0, b0 - q0, q0, read_err);
                             } catch (const std::exception& x) {
@@ -24374,6 +24568,9 @@ int main(int argc, char** argv) {
             strata::spec::PromptLookupSource lookup_src(sfx);
             static const bool chain_fixed = std::getenv("STRATA_LOOKUP_CHAIN_FIXED") != nullptr;   // no policy gate
             int64_t draft_offered = 0, draft_accepted = 0;
+#ifdef STRATA_WITH_LOOP
+            int64_t loop_passes_sum = 0, loop_passes_tok = 0;
+#endif
             // what the session holds once this request is done: the prompt read so far, then every committed token
             std::vector<int32_t> consumed;
             consumed.reserve((size_t) (n + max_new + S));
@@ -25313,7 +25510,8 @@ int main(int argc, char** argv) {
             if (df2_trace != nullptr) std::fprintf(df2_trace, "# request prompt %lld df2 %d spec %d\n", (long long) n, req_df2 ? 1 : 0, S_mtp);
 #ifdef STRATA_WITH_LOOP
             if (req_la.loaded() && !pl_ran && !cancelled &&
-                !ver.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking, think_before(p), err)) {
+                !ver.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking, think_before(p), err,
+                                      req_loop_adaptive_ovr)) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
@@ -25656,6 +25854,7 @@ int main(int argc, char** argv) {
                 // (never on a first window: a merged one holds prompt tokens, not drafts)
                 if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
+                if (req_df2 && !first_window && !from_sfx && T > 1) ver.set_draft_probs(dprob.data(), T - 1);
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
                 if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
@@ -25743,6 +25942,19 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
+#ifdef STRATA_WITH_LOOP
+                if (req_la.loaded()) {
+                    if (!merged) {
+                        loop_passes_sum += ver.last_loop_passes_sum(a + 1);
+                        loop_passes_tok += (int64_t) (a + 1);
+                    } else {
+                        const int64_t s_all = ver.last_loop_passes_sum(a + 1);
+                        const int64_t s_pre = a > 0 ? ver.last_loop_passes_sum(a) : 0;
+                        loop_passes_sum += std::max<int64_t>(1, s_all - s_pre);
+                        loop_passes_tok += 1;
+                    }
+                }
+#endif
                 if (nonfinite_hit(ver, first_window ? "first decode" : "decode")) {   // #879: none of its tokens goes out
                     if (adapt_thr.joinable()) adapt_thr.join();
                     if (!adapt_ok) {
@@ -26260,15 +26472,24 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata follow: %lld rows on the forced text, %lld of their picks were the forced token (%.2f%%)\n",
                              (long long) fol_rows, (long long) fol_same, 100.0 * (double) fol_same / (double) fol_rows);
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
+            char loop_txt[64] = "";
+#ifdef STRATA_WITH_LOOP
+            if (req_la.loaded()) {
+                const double avg_p = loop_passes_tok > 0
+                    ? (double) loop_passes_sum / (double) loop_passes_tok
+                    : (req_loop_passes <= 1 ? 1.0 : (double) req_la.num_passes);
+                std::snprintf(loop_txt, sizeof(loop_txt), " loop_avg_passes=%.3f", avg_p);
+            }
+#endif
             std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
-                        "experts_streamed=%lld\n",
+                        "experts_streamed=%lld%s\n",
                         (long long) produced_n,
                         (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
                         (long long) resume, (long long) req_hits, (long long) req_look,
                         (long long) (src.ram_reads() - ram0), (long long) (src.file_reads() - files0),
                         (double) (src.file_read_bytes() - file_bytes0) / 1e6, (long long) read_n,
                         (long long) req_offload, chain_txt, (long long) req_chunk,
-                        (long long) (sp.chain_experts_streamed() - streamed0));
+                        (long long) (sp.chain_experts_streamed() - streamed0), loop_txt);
             std::fflush(stdout);
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
@@ -27265,6 +27486,7 @@ int main(int argc, char** argv) {
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
+        if (o.verify_trunc_tau_set) ver.set_verify_trunc_tau(o.verify_trunc_tau);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -28057,6 +28279,8 @@ int main(int argc, char** argv) {
             // the MTP's q lists judge only candidates the MTP drew: DFlash2's are a deterministic pick (exact-match path)
             else if (strata::spec::mtp_q_applies(use_mtp, spec_uses_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp) && o.spec_corrupt <= 0)
                 ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
+            if (spec_uses_df2 && !first_window && !from_sfx && !round_is_tree && T > 1)
+                ver.set_draft_probs(dprob.data(), T - 1);
             const auto decode_pool_fn = use_mtp && mtp.prob() ? &drive_pool_multi_invariant : &drive_pool_multi;
             const bool run_ok = round_is_tree
                 ? ver.run_tree(T, cur_tree, p, decode_pool_fn, &drive, outv.data(), err)

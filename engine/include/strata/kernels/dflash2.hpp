@@ -127,4 +127,10 @@ void df2_tap_gr(const float* R, int64_t R_stride, const float* bo, int64_t bo_st
 /// out[r][:n_embd] = the mean of the hc streams of row r of R ([rows][hc][n_embd]) written to out + r * out_stride (a tap slot).
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream);
 
+/// In-Graph Verify Truncation via MoE Routing Masking (opt-in, no-op when tau <= 0.0f):
+/// computes likely surviving draft length L in [1, T] on-device from cumulative draft_probs[0..T-2] >= tau
+/// (anchor row 0 always kept) and copies row (L-1)'s K expert IDs into tail rows [L, T) before MoE dedup.
+void dflash2_verify_trunc_mask(const float* draft_probs, int32_t* expert_ids, int T, int K, float tau, void* stream,
+                               int32_t* out_len = nullptr);
+
 }  // namespace strata::kernels

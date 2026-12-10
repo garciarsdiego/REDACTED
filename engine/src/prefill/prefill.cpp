@@ -1919,6 +1919,9 @@ struct Prefill::Impl {
 #ifdef STRATA_WITH_LOOP
     float* hand_mp[2] = {};               // a cyclic split: the m_prev rows relayed beside them (set_cyclic)
     int64_t hand_rows = 0;                // the rows each hand-off buffer holds
+    strata::kernels::LoopAdaptiveScratch loop_adapt_sc;
+    strata::kernels::LoopCommitP1Scratch loop_p1_pre_sc;
+    strata::kernels::LoopCommitP1Scratch loop_p1_post_sc;
 #endif
     // STRATA_HANDOFF_PIPE: per hand-off buffer, "the chunk's work is done" and one "landed" event per piece
     int hand_pieces = 0;
@@ -2193,6 +2196,11 @@ void Prefill::release() {
     if (impl_->kv_released) cudaEventDestroy(impl_->kv_released);
     if (impl_->kv_ready) cudaEventDestroy(impl_->kv_ready);
     impl_->mflash_scratch.release();
+#ifdef STRATA_WITH_LOOP
+    strata::kernels::loop_adaptive_scratch_free(impl_->loop_adapt_sc);
+    strata::kernels::loop_commit_p1_free(impl_->loop_p1_pre_sc);
+    strata::kernels::loop_commit_p1_free(impl_->loop_p1_post_sc);
+#endif
     if (impl_->grp_host) cudaFreeHost(impl_->grp_host);
     if (impl_->lm.dev) cudaFree(impl_->lm.dev);
     if (impl_->lm.R_host) cudaFreeHost(impl_->lm.R_host);
@@ -3419,6 +3427,8 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     }
     return true;
 }
+
+void* Prefill::stream() const { return impl_ ? (void*) impl_->cs : nullptr; }
 
 int64_t Prefill::chunk() const { return impl_->T; }
 int64_t Prefill::layout_tail() const { return impl_->tail_req; }
@@ -4843,13 +4853,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             pv[0] = pv[1];
             pv[1] = tok;
         }
-        // STRATA_PLE_COMPACT=1: raw compact rows into the same pinned buffer; ple_land uploads and dequantizes on GPU.
-        // WAVE3(ram-ple-loop): replace gather_raw_iq4nl with gather_raw_compact(..., row_bytes_out) to accelerate Q5_0
-        // (e.g. qwen4-tunadao) alongside IQ4_NL, storing row_bytes_out in m.ple_compact_row_bytes[buf].
+        // STRATA_PLE_COMPACT=1: raw compact rows (IQ4_NL or Q5_0) into the same pinned buffer; ple_land uploads and dequantizes on GPU.
+        uint32_t ple_rb = 0;
         if (ple_compact_on() && m.ple_pageable[buf].empty() && m.ple_raw_dev != nullptr &&
-            ss.ple.table->gather_raw_iq4nl(m.ple_rows[buf].data(), (size_t) T, (uint8_t*) m.ple_emb_host[buf])) {
+            ss.ple.table->gather_raw_compact(m.ple_rows[buf].data(), (size_t) T, (uint8_t*) m.ple_emb_host[buf], ple_rb, e) &&
+            ple_rb > 0 && ple_rb <= m.ple_raw_row_bytes) {
             m.ple_compact[buf] = true;
-            m.ple_compact_row_bytes[buf] = (size_t) strata::kernels::PLE_ROW_BYTES;
+            m.ple_compact_row_bytes[buf] = (size_t) ple_rb;
             return true;
         }
         m.ple_compact[buf] = false;
@@ -4919,6 +4929,35 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #ifdef STRATA_WITH_LOOP
     const auto& la_pf = strata::kernels::loop_adapter();
     const bool loop_on = la_pf.loaded() && !loop_bypass_;
+    const bool eff_loop_adaptive = loop_on && la_pf.num_passes >= 3 &&
+                                   (loop_adaptive_override_ >= 0 ? (loop_adaptive_override_ != 0) : la_pf.adaptive.enabled);
+    const bool eff_commit_p1 = loop_on && la_pf.is_commit_p1();
+    int64_t loop_p1_core_gdn_lo = -1, loop_p1_core_gdn_n = 0;
+    if (eff_commit_p1) {
+        int64_t gi_scan = 0;
+        for (int64_t l_scan = 0; l_scan < g.n_layers; ++l_scan) {
+            if (core::is_qsa_layer(g, l_scan)) continue;
+            if (l_scan >= LB && l_scan < LE && l_scan >= la_pf.core_start && l_scan < la_pf.core_end) {
+                if (loop_p1_core_gdn_lo < 0) loop_p1_core_gdn_lo = gi_scan;
+                ++loop_p1_core_gdn_n;
+            }
+            ++gi_scan;
+        }
+        const size_t need_gdn_b = (size_t) loop_p1_core_gdn_n * (size_t) gdn_floats * sizeof(float);
+        if (need_gdn_b > 0) {
+            if (m.loop_p1_pre_sc.gdn_bytes < need_gdn_b &&
+                !strata::kernels::loop_commit_p1_alloc(m.loop_p1_pre_sc, need_gdn_b, err))
+                return false;
+            if (m.loop_p1_post_sc.gdn_bytes < need_gdn_b &&
+                !strata::kernels::loop_commit_p1_alloc(m.loop_p1_post_sc, need_gdn_b, err))
+                return false;
+        }
+    }
+    if (eff_loop_adaptive && (la_pf.core_end - 1 >= LB && la_pf.core_end - 1 < LE) &&
+        m.loop_adapt_sc.max_tok < (int) std::max<int64_t>(m.T_max, C)) {
+        if (!strata::kernels::loop_adaptive_scratch_alloc(m.loop_adapt_sc, (int) std::max<int64_t>(m.T_max, C), D, err))
+            return false;
+    }
     const float eff_cd_omega = loop_on ? (loop_req_set_ ? loop_cd_omega_ : la_pf.cd_omega) : 0.0f;
     const bool eff_cd_thinking = loop_req_set_ ? loop_cd_thinking_ : la_pf.cd_thinking;
     std::vector<float> cd_omega_host;
@@ -5132,8 +5171,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return false;
             }
             if (m.ple_compact[ple_buf]) {
-                // WAVE3(ram-ple-loop): dispatch ple_q5_0_dequant when compact_row_b == ple_format_info(PleFormat::Q5_0).row_bytes.
-                strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs);
+                if (ss.ple.table->format_id() == strata::kernels::PleFormat::Q5_0)
+                    strata::kernels::ple_q5_0_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs);
+                else
+                    strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs);
                 if (ple_side && cudaEventRecord(m.ple_raw_free, m.cs) != cudaSuccess) {
                     err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
@@ -5957,6 +5998,26 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pt.mark(kPfGdnConv, cs);   // "gdn" is the projections in; the rest on their own lines
                     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
                     const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
+#ifdef STRATA_WITH_LOOP
+                    const bool gdn_p1_core = eff_commit_p1 && l >= la_pf.core_start && l < la_pf.core_end &&
+                                             loop_p1_core_gdn_lo >= 0 && gi >= loop_p1_core_gdn_lo &&
+                                             gi < loop_p1_core_gdn_lo + loop_p1_core_gdn_n &&
+                                             m.loop_p1_pre_sc.d_gdn_snapshot != nullptr &&
+                                             m.loop_p1_post_sc.d_gdn_snapshot != nullptr;
+                    const size_t gdn_layer_bytes = (size_t) gdn_floats * sizeof(float);
+                    const size_t gdn_off_bytes = gdn_p1_core ? (size_t) (gi - loop_p1_core_gdn_lo) * gdn_layer_bytes : 0;
+                    if (gdn_p1_core) {
+                        if (pass == 0) {
+                            strata::kernels::loop_commit_p1_save(
+                                static_cast<uint8_t*>(m.loop_p1_pre_sc.d_gdn_snapshot) + gdn_off_bytes,
+                                state, gdn_layer_bytes, m.cs);
+                        } else if (stp.ephemeral_kv) {
+                            strata::kernels::loop_commit_p1_restore(
+                                state, static_cast<const uint8_t*>(m.loop_p1_pre_sc.d_gdn_snapshot) + gdn_off_bytes,
+                                gdn_layer_bytes, m.cs);
+                        }
+                    }
+#endif
                     bool fused_gdn = false;
 #if defined(STRATA_USE_HIP)
                     // gfx12, STRATA_GDN_CHUNKED=1: conv and recurrence together, the conv output as FP16 (their time then shows in "gdn conv+gates")
@@ -5972,6 +6033,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     else
                         gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
                                        ld_y);
+#ifdef STRATA_WITH_LOOP
+                    if (gdn_p1_core) {
+                        if (pass == 0) {
+                            strata::kernels::loop_commit_p1_save(
+                                static_cast<uint8_t*>(m.loop_p1_post_sc.d_gdn_snapshot) + gdn_off_bytes,
+                                state, gdn_layer_bytes, m.cs);
+                        } else if (stp.ephemeral_kv) {
+                            strata::kernels::loop_commit_p1_restore(
+                                state, static_cast<const uint8_t*>(m.loop_p1_post_sc.d_gdn_snapshot) + gdn_off_bytes,
+                                gdn_layer_bytes, m.cs);
+                        }
+                    }
+#endif
                     pt.mark(kPfGdnOut, cs);
 #ifdef STRATA_WITH_LOOP
                     if (!kva_state_only) {   // KVA: the out projection feeds only the residual write and the MoE half
@@ -6000,8 +6074,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #ifdef STRATA_WITH_LOOP
                     const int64_t qi = stp.qsa_slot;
                     const core::QsaState& st = ss.qsa_states[qi];
+                    const bool qsa_eph = loop_on && stp.ephemeral_kv;
 #else
                     const core::QsaState& st = ss.qsa_states[qsa_index];
+                    constexpr bool qsa_eph = false;
 #endif
                     const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
                                           *wv = need(v, "attn_v.weight", err), *wo = need(v, "attn_output.weight", err),
@@ -6012,28 +6088,32 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                           *wikn = need(v, "indexer.k_norm.weight", err);
                     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
                     pt.mark(kPfQsa, cs);
-                    if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
+                    if (!qsa_eph) {
+                        if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
 #ifdef STRATA_WITH_LOOP
-                    if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Kc, kKvW, pass, l, strata::kernels::LoopTarget::kQsaK, (int) T, m.cs);
+                        if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Kc, kKvW, pass, l, strata::kernels::LoopTarget::kQsaK, (int) T, m.cs);
 #endif
-                    if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
+                        if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
 #ifdef STRATA_WITH_LOOP
-                    if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Vc, kKvW, pass, l, strata::kernels::LoopTarget::kQsaV, (int) T, m.cs);
+                        if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Vc, kKvW, pass, l, strata::kernels::LoopTarget::kQsaV, (int) T, m.cs);
 #endif
+                    }
                     // KVA: the query projections have no consumer when only the KV/indexer state advances
                     if (!kva_state_only && !native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
 #ifdef STRATA_WITH_LOOP
                     if (loop_on && !kva_state_only) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Qf, kQFull, pass, l, strata::kernels::LoopTarget::kQsaQ, (int) T, m.cs);
 #endif
                     pt.mark(kPfQsaIdxG, cs);   // STRATA_PREFILL_TIMING: "qsa proj" is the k, v and q projections
-                    if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    if (!qsa_eph && !bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     if (!kva_state_only && !bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     pt.mark(kPfQsaPrep, cs);
-                    if (qsa_fuse_nr()) {
-                        rms_rope_rows(m.Kc, kKvW, kHeadDim, m.Kc, kKvW, (const float*) wkn->data, T, kNKv, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), m.cs);
-                    } else {
-                        rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, m.cs);
-                        rope(m.Kc, T, kNKv, kHeadDim, kKvW, p0, strata::kernels::rope_scaling(), m.cs);
+                    if (!qsa_eph) {
+                        if (qsa_fuse_nr()) {
+                            rms_rope_rows(m.Kc, kKvW, kHeadDim, m.Kc, kKvW, (const float*) wkn->data, T, kNKv, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), m.cs);
+                        } else {
+                            rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, m.cs);
+                            rope(m.Kc, T, kNKv, kHeadDim, kKvW, p0, strata::kernels::rope_scaling(), m.cs);
+                        }
                     }
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
                     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks.
@@ -6048,7 +6128,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     if (staged) {
                         pt.mark(kPfKvStage, cs);
-                        if (kv_pending == qsa_index) {
+                        const int64_t stage_end = qsa_eph ? (p0 + T) : p0;
+                        if (!qsa_eph && kv_pending == qsa_index) {
                             if (cudaStreamWaitEvent(cs, m.kv_ready, 0) != cudaSuccess) {
                                 err = "prefill: waiting for KV prefetch";
                                 return false;
@@ -6056,7 +6137,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             kv_pending = -1;
                         } else strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
                                                             core::qsa_kv_format(st),
-                                                            (p0 + s.page_size - 1) / s.page_size, s, m.cs);
+                                                            (stage_end + s.page_size - 1) / s.page_size, s, m.cs);
                         pt.mark(kPfQsa, cs);
                         pf_step("reading the prompt (batched, step sync): the K/V staged from RAM at layer", l);
                     }
@@ -6073,6 +6154,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                     const bool host_by_dma = core::kv_host_dma_use(kv_host_dma, staged, m.stage.present());
                     const strata::kernels::KvHostPools* host_w = host_by_dma ? nullptr : &st.host;
+                    if (!qsa_eph) {
                     if (mflash) {
                         if (st.kv_hybrid) {
                             strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
@@ -6112,6 +6194,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                 (p0 + T + s.page_size - 1) / s.page_size, s, m.cs);
                     }
                     if (staged) pf_step("reading the prompt (batched, step sync): the K/V append at layer", l);
+                    }
                     if (qsa_fuse_nr()) {
                         rms_rope_rows(m.Qf, kNHead * 2 * kHeadDim, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), m.cs);
                     } else {
@@ -6131,6 +6214,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pt.mark(kPfQsaIdx, cs);
                     // C-2: the chunk's appends in three launches instead of one per token (the same end state:
                     // the queries below read it only after the whole chunk is appended). STRATA_INDEXER_PER_TOKEN=1: the old
+                    if (!qsa_eph) {
                     try {
                         static const bool per_token = std::getenv("STRATA_INDEXER_PER_TOKEN") != nullptr;
                         if (st.idx_pooled_fp16) {
@@ -6161,6 +6245,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         }
                     } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
+                    }
                     // KVA: the KV pages and the indexer's keys/pool are complete for this chunk.  Nothing that
                     // reads them (query side, selection, attention, output projection, the MoE half) has a
                     // consumer left, so the layer ends here.
@@ -8982,11 +9067,29 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (stp.save_anchor_after) {
                         cudaMemcpyAsync(m.R_anchor, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
                     }
+                    bool skipped_passes = false;
+                    if (eff_loop_adaptive && stp.is_core_exit && m.loop_adapt_sc.d_out_adapt != nullptr) {
+                        const bool can_skip = (cyc_vis_ == nullptr) && (pass < la_pf.num_passes - 1) && seq.empty() && !ps_on;
+                        strata::kernels::loop_adaptive_step_exit(m.R, pass, la_pf.adaptive, m.loop_adapt_sc,
+                                                                 (int) T, (int) HC, (int) N, m.cs, can_skip);
+                        if (pass == la_pf.num_passes - 1) {
+                            cudaMemcpyAsync(m.R, m.loop_adapt_sc.d_out_adapt, (size_t) T * D * sizeof(float),
+                                            cudaMemcpyDeviceToDevice, m.cs);
+                        } else if (can_skip && cudaStreamSynchronize(m.cs) == cudaSuccess &&
+                                   m.loop_adapt_sc.h_active_count != nullptr && *m.loop_adapt_sc.h_active_count == 0) {
+                            cudaMemcpyAsync(m.R, m.loop_adapt_sc.d_out_adapt, (size_t) T * D * sizeof(float),
+                                            cudaMemcpyDeviceToDevice, m.cs);
+                            while (sidx + 1 < loop_plan.size() && loop_plan[sidx + 1].pass > 0) ++sidx;
+                            normed = false;
+                            inj_ready = false;
+                            skipped_passes = true;
+                        }
+                    }
                     if (stp.save_mprev_after) {
                         if (pass == 0 && eff_cd_omega != 0.0f) {
                             cudaMemcpyAsync(m.R_m0, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
                         }
-                        if (pass == la_pf.num_passes - 1 && eff_cd_omega != 0.0f) {
+                        if ((pass == la_pf.num_passes - 1 || skipped_passes) && eff_cd_omega != 0.0f) {
                             strata::kernels::loop_cd_hidden_per_tok(m.R, m.R_m0, m.R, m.cd_omega, (int) T, m.cs);
                         }
                         cudaMemcpyAsync(m.R_mprev, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
@@ -11089,7 +11192,7 @@ void Prefill::set_cyclic(const std::vector<Prefill*>& paths, const std::vector<i
     }
 }
 
-void Prefill::set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking) {
+void Prefill::set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, int adaptive_override) {
     const auto& la = strata::kernels::loop_adapter();
     const bool bypass = la.loaded() && passes == 1;
     auto apply = [&](Prefill* p) {
@@ -11099,6 +11202,7 @@ void Prefill::set_loop_request(int passes, float cd_omega, bool cd_thinking, boo
         p->loop_cd_omega_ = cd_omega;
         p->loop_cd_thinking_ = cd_thinking;
         p->loop_cd_in_thinking_ = in_thinking;
+        p->loop_adaptive_override_ = adaptive_override;
     };
     if (cyc_ != nullptr) {
         for (Prefill* p : cyc_->paths) apply(p);

@@ -86,6 +86,37 @@ class Classification(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("1 vendored ggml entries skipped", out)
 
+    def test_sm_120a_falls_back_to_sm_120_in_allowed(self):
+        self.assertEqual(CS.base_arch("sm_120a"), "sm_120")
+        self.assertEqual(CS.base_arch("sm_121a"), "sm_121")
+        self.assertIsNone(CS.base_arch("sm_120"))
+        self.assertIsNone(CS.base_arch("sm_86"))
+        mangled = "_ZN6strata7kernels12_GLOBAL__N_113rope_table_kernelEPKiifPf"
+        demangled = "strata::kernels::(anonymous namespace)::rope_table_kernel(int const*, int, float, float*)"
+        key = "strata::kernels::{anonymous}::rope_table_kernel"
+        self.assertEqual(CS.ALLOWED[key]["sm_120"], (32, 0))
+        self.assertNotIn("sm_120a", CS.ALLOWED[key])
+        # At sm_120's allowance: passes on sm_120a
+        rows = [("dflash2.cu.o", "sm_120a", mangled, {"REG": 16, "STACK": 32, "LOCAL": 0})]
+        rc, out = quiet(CS.check, "x.a", rows, {mangled: demangled})
+        self.assertEqual(rc, 0, out)
+        # Over sm_120's allowance: fails on sm_120a
+        rows = [("dflash2.cu.o", "sm_120a", mangled, {"REG": 16, "STACK": 40, "LOCAL": 0})]
+        rc, out = quiet(CS.check, "x.a", rows, {mangled: demangled})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("over its allowance STACK 32 LOCAL 0", out)
+        # Explicit sm_120a entry overrides sm_120
+        with mock.patch.dict(CS.ALLOWED, {key: {"sm_120": (32, 0), "sm_120a": (16, 0)}}):
+            rows = [("dflash2.cu.o", "sm_120a", mangled, {"REG": 16, "STACK": 24, "LOCAL": 0})]
+            rc, out = quiet(CS.check, "x.a", rows, {mangled: demangled})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("over its allowance STACK 16 LOCAL 0", out)
+        # Unallowed kernel on sm_120a still fails as not in ALLOWED
+        rows = [("test.cu.o", "sm_120a", MANGLED, {"REG": 32, "STACK": 8, "LOCAL": 0})]
+        rc, out = quiet(CS.check, "x.a", rows, {MANGLED: DEMANGLED})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not in ALLOWED", out)
+
 
 KNOWN_NAME = "void strata::prefill::(anonymous namespace)::iq4_w4a8_kernel<12, 4, true>(int const*, int)"
 KNOWN_MANGLED = "_ZN6strata7prefill12_GLOBAL__N_116iq4_w4a8_kernelILi12ELi4ELb1EEEvPKii"
@@ -205,6 +236,64 @@ class Baseline(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(seen, {"sm_86": {KNOWN_KEY}})
         self.assertIn("known %s sm_86: STACK 48 LOCAL 0" % KNOWN_NAME, out)
+
+    def test_sm_120a_falls_back_to_sm_120_in_baseline_and_seen(self):
+        seen = {}
+        rc, out = quiet(CS.check, "x.a", [row(sm="sm_120a", stack=32)], NAMES, BASE, seen, True)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(seen, {"sm_120": {KNOWN_KEY}})
+        self.assertIn("1 of them known from the baseline, 0 not allowed", out)
+        self.assertNotIn("no baseline", out)
+        # Grown above sm_120 baseline still fails
+        rc, out = self.judge([row(sm="sm_120a", stack=40)])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("known instance grew: over its baseline STACK 32 LOCAL 0", out)
+        # Variant whose base arch has no baseline still reports no baseline and fails
+        rc, out = self.judge([row(sm="sm_60a", stack=48)])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("no baseline for sm_60a", out)
+
+
+class BuildDiscovery(unittest.TestCase):
+    def test_discover_static_libs_and_release_subdir_and_exe_fallback(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            # Empty dir -> nothing
+            self.assertEqual(CS.discover_build_libraries(d), [])
+            # Release/strata.exe fallback
+            rel = p / "Release"
+            rel.mkdir()
+            (rel / "strata.exe").write_bytes(b"")
+            self.assertEqual(CS.discover_build_libraries(d), [str(rel / "strata.exe")])
+            # Static libs in Release/ take precedence over strata.exe
+            (rel / "strata_kernels.lib").write_bytes(b"")
+            (rel / "strata_prefill.lib").write_bytes(b"")
+            self.assertEqual(CS.discover_build_libraries(d),
+                             [str(rel / "strata_kernels.lib"), str(rel / "strata_prefill.lib")])
+            # Top-level static libs (Ninja single-config) win over Release/
+            (p / "strata_kernels.lib").write_bytes(b"")
+            self.assertEqual(CS.discover_build_libraries(d), [str(p / "strata_kernels.lib")])
+
+    def test_main_build_flag_works_with_mocked_tools(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            (p / "strata_kernels.lib").write_bytes(b"")
+            (p / "strata_pf_fp4.lib").write_bytes(b"")  # stub lib with 0 SASS rows is skipped in --build mode
+            mangled = "_ZN6strata7kernels12_GLOBAL__N_113rope_table_kernelEPKiifPf"
+            demangled = "strata::kernels::(anonymous namespace)::rope_table_kernel(int const*, int, float, float*)"
+            rows_sm120a = [("dflash2.cu.o", "sm_120a", mangled, {"REG": 16, "STACK": 32, "LOCAL": 0})]
+
+            def fake_usage(_tool, path):
+                return rows_sm120a if path.endswith("strata_kernels.lib") else []
+
+            with mock.patch.object(CS, "find_tools", return_value=("cuobjdump", "cu++filt")), \
+                 mock.patch.object(CS, "resource_usage", side_effect=fake_usage), \
+                 mock.patch.object(CS, "demangle", return_value={mangled: demangled}), \
+                 mock.patch.object(sys, "argv", ["check_cuda_spills.py", "--build", d]):
+                rc, out = quiet(CS.main)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("baseline sm_120:", out)
+            self.assertIn("0 not allowed", out)
 
 
 class BaselineFile(unittest.TestCase):

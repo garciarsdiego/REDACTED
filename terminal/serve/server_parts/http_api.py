@@ -596,11 +596,20 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
             if not isinstance(value, bool):
                 raise SystemExit(f"[strata] config sampling.loop_cd_thinking={value!r}: expected true or false")
             out[key] = value
+        elif key == "loop_mode":
+            if not isinstance(value, str) or value.strip().lower() not in LOOP_MODES:
+                raise SystemExit(f"[strata] config sampling.loop_mode={value!r}: expected 'off', 'adaptive', or 'max_depth'")
+            out[key] = value.strip().lower()
+        elif key == "loop_adaptive":
+            if not isinstance(value, bool):
+                raise SystemExit(f"[strata] config sampling.loop_adaptive={value!r}: expected true or false")
+            out[key] = value
         else:
             print(f"[strata] config sampling.{key}={value!r}: unknown key, ignored", flush=True)
     return out
 
 
+LOOP_MODES = ("off", "adaptive", "max_depth")
 SPLIT_KEYS = ("split_fallback", "split_engine_note")
 
 
@@ -645,6 +654,14 @@ def check_request_sampling(req) -> None:
     lct = (req or {}).get("loop_cd_thinking")
     if lct is not None and not isinstance(lct, bool):
         raise ValueError("loop_cd_thinking: true or false")
+    lm = (req or {}).get("loop_mode")
+    if lm is not None:
+        if not isinstance(lm, str) or lm.strip().lower() not in LOOP_MODES:
+            raise ValueError("loop_mode: expected 'off', 'adaptive', or 'max_depth'")
+        req["loop_mode"] = lm.strip().lower()
+    la = (req or {}).get("loop_adaptive")
+    if la is not None and not isinstance(la, bool):
+        raise ValueError("loop_adaptive: true or false")
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none

@@ -309,6 +309,27 @@ struct RowSel {
     float* const* vsc = nullptr;
 };
 
+// Stack-free FP32 sin/cos for RoPE angles: libdevice's sincosf() allocates a 32-byte stack frame for its
+// Payne-Hanek slow path (|theta| > 105615). 3-part FP64 Cody-Waite reduction (20+20+53 = 93 bits of pi/2) +
+// degree-11/10 minimax-accurate Taylor polynomial on [-pi/4, pi/4] keeps 0 B stack frame and 0-ULP FP32 accuracy
+// across all int32 RoPE positions.
+__device__ __forceinline__ void rope_sincosf(float theta, float& sn, float& cs) {
+    constexpr double kInvPio2 = 0.636619772367581343075535053490057448;
+    constexpr double kPio2_1  = 0x1.921fa00000000p+0;    // 20-bit high part of pi/2 (exact product for |n| < 2^33)
+    constexpr double kPio2_2  = 0x1.5444200000000p-20;   // next 20 bits of pi/2
+    constexpr double kPio2_3  = 0x1.a308d313198a3p-41;   // remaining 53 bits of pi/2
+    const double d = (double) theta;
+    const double nf = rint(d * kInvPio2);
+    const double r = fma(-nf, kPio2_3, fma(-nf, kPio2_2, fma(-nf, kPio2_1, d)));
+    const double r2 = r * r;
+    const double s = r + r * r2 * (-1.0 / 6.0 + r2 * (1.0 / 120.0 + r2 * (-1.0 / 5040.0 + r2 * (1.0 / 362880.0 - r2 * (1.0 / 39916800.0)))));
+    const double c = 1.0 + r2 * (-0.5 + r2 * (1.0 / 24.0 + r2 * (-1.0 / 720.0 + r2 * (1.0 / 40320.0 - r2 * (1.0 / 3628800.0)))));
+    const int q = (int) ((long long) nf & 3LL);
+    const float sf = (float) s, cf = (float) c;
+    sn = (q == 0) ? sf : (q == 1) ? cf : (q == 2) ? -sf : -cf;
+    cs = (q == 0) ? cf : (q == 1) ? -sf : (q == 2) ? -cf : sf;
+}
+
 /// The attention layer's per-token preparation for T rows at positions *pos0 + t: q (from the [q | gate] pairs) and k
 /// RMS-normed per head with their weights, NEOX RoPE over the first n_rot dims, k / v into the cache, the gate kept.
 /// Rotary position of a cell: the cell itself (text) plus *rdelta (what the pictures before a text run did not use
@@ -344,7 +365,7 @@ __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, c
         const int rp = mtab ? __ldg(mtab + (size_t) pos * 3 + p % 3) : pos + dl;
         const float theta = (float) rp * powf(base, -2.0f * (float) p / (float) n_rot);
         float sn, cs;
-        sincosf(theta, &sn, &cs);
+        rope_sincosf(theta, sn, cs);
         v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
     }
     if (isq) {
@@ -388,7 +409,7 @@ __global__ void k_attn_prep_h(const float* qg, const float* kx, const float* vx,
         const int rp = mtab ? __ldg(mtab + (size_t) pos * 3 + p % 3) : pos + dl;
         const float theta = (float) rp * powf(base, -2.0f * (float) p / (float) n_rot);
         float sn, cs;
-        sincosf(theta, &sn, &cs);
+        rope_sincosf(theta, sn, cs);
         v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
     }
     if (isq) {
@@ -435,7 +456,7 @@ __global__ void k_attn_prep_q8(const float* qg, const float* kx, const float* vx
         const int rp = mtab ? __ldg(mtab + (size_t) pos * 3 + p % 3) : pos + dl;
         const float theta = (float) rp * powf(base, -2.0f * (float) p / (float) n_rot);
         float sn, cs;
-        sincosf(theta, &sn, &cs);
+        rope_sincosf(theta, sn, cs);
         v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
     }
     if (isq) {
@@ -492,7 +513,7 @@ __global__ void k_attn_prep_q4(const float* qg, const float* kx, const float* vx
         const int rp = mtab ? __ldg(mtab + (size_t) pos * 3 + p % 3) : pos + dl;
         const float theta = (float) rp * powf(base, -2.0f * (float) p / (float) n_rot);
         float sn, cs;
-        sincosf(theta, &sn, &cs);
+        rope_sincosf(theta, sn, cs);
         v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
     }
     if (isq) {

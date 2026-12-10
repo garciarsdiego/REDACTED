@@ -284,11 +284,35 @@ public:
     /// `passes == 1` switches to a lazily-captured stock 48-layer CUDA graph bank (bypassing extra passes, LoRAs,
     /// workspace/mixer, and LoopCD); `passes >= 2` runs the loaded looped graphs with live per-token LoopCD-Hidden
     /// (`cd_omega`, optional `<think>`-span gating starting from `in_thinking`).
-    bool set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err);
+    /// `adaptive_override`: -1 = adapter default, 0 = force max_depth (no early-exit blend), 1 = force adaptive.
+    bool set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err,
+                          int adaptive_override = -1);
 
     /// Update the committed `<think>`-span tracking state on this stage and any successors without changing `passes`.
     void set_loop_cd_in_thinking(bool in_thinking);
+
+    /// Effective adaptive early-exit active state on this verifier for looped passes >= 3.
+    bool loop_adaptive_active() const;
+
+    /// Sum of executed loop passes across the first `n_keep` tokens of the last finished window (from the stage
+    /// owning `L27 = core_end - 1`). Returns `n_keep * active_passes` when adaptive early-exit is not active.
+    int64_t last_loop_passes_sum(int n_keep) const;
 #endif
+
+    /// In-Graph Verify Truncation via MoE Routing Masking (opt-in; tau <= 0.0f = disabled, default).
+    /// Propagates down `next_` in layer splits. Set before graph capture (or pass STRATA_VERIFY_TRUNC_TAU env).
+    void set_verify_trunc_tau(float tau) {
+        verify_trunc_tau_ = tau > 0.0f ? tau : 0.0f;
+        if (next_) next_->set_verify_trunc_tau(verify_trunc_tau_);
+    }
+    /// Stage draft probabilities [0..n_probs-1] for the NEXT run() (when verify_trunc_tau_ > 0).
+    /// Propagates down `next_`. Cleared after staging so prompt / non-draft windows stay unmasked (1.0f).
+    void set_draft_probs(const float* probs, int n_probs) {
+        const int lim = std::min(n_probs, (int) strata::kernels::kVerifyLongT);
+        draft_probs_n_ = (lim > 0 && probs != nullptr) ? lim : 0;
+        for (int i = 0; i < draft_probs_n_; ++i) draft_probs_next_[i] = probs[i];
+        if (next_) next_->set_draft_probs(probs, n_probs);
+    }
 
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.
     bool commit(int n_keep, std::string& err);
@@ -757,7 +781,21 @@ private:
     bool loop_cd_in_thinking_ = false;
     float* h_cd_omega_ = nullptr;
     float* m_cd_omega_ = nullptr;
+    // Adaptive-Looped-Qwen4 v3: L27 4-stream HC syndrome early-exit blend + commit_p1 ephemeral scratch
+    int loop_adaptive_override_ = -1;     ///< -1 = adapter default, 0 = off (max_depth), 1 = on (adaptive)
+    bool loop_adaptive_captured_ = false; ///< adaptive flag baked into current looped window graphs
+    bool has_loop_core_exit_ = false;     ///< true on the stage owning core_end - 1 (L27)
+    strata::kernels::LoopAdaptiveScratch loop_adapt_sc_;
+    uint8_t* h_loop_done_mask_ = nullptr; ///< pinned host mirror of per-token exited pass (1..3)
+    uint8_t* m_loop_done_mask_ = nullptr;
 #endif
+    // In-Graph Verify Truncation via MoE Routing Masking (STRATA_VERIFY_TRUNC_TAU / --verify-trunc-tau)
+    float verify_trunc_tau_ = 0.0f;
+    float draft_probs_next_[strata::kernels::kVerifyLongT] = {};
+    int draft_probs_n_ = 0;
+    float* h_draft_probs_ = nullptr;
+    float* m_draft_probs_ = nullptr;
+    float* d_draft_probs_ = nullptr;
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
     void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
     bool staged_ = false;
@@ -936,6 +974,7 @@ private:
     float *R_anchor_ = nullptr, *R_mprev_ = nullptr, *R_m0_ = nullptr;   // Looped adapter residual checkpoints
     float *ab_alpha_ = nullptr, *ab_beta_ = nullptr;                     // Looped adapter GDN a/b LoRA scratch
     float *cd_omega_ = nullptr;                                          // Looped adapter per-token LoopCD omega [T]
+    float *qkv_eph_ = nullptr, *h_eph_ = nullptr, *gate_eph_ = nullptr, *beta_eph_ = nullptr; // commit_p1 ephemeral GDN
 #endif
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
