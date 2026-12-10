@@ -87,6 +87,31 @@
       }
     },
     {
+      "name": "windows-sm120-only",
+      "displayName": "Windows CUDA sm_120-only (Desktop Blackwell RTX 5060 Ti + Zen 5 AVX-512, Qwen4-35B-A3B q4_lite, Release)",
+      "description": "Builds the strata engine CLI/API server for Qwen4-35B-A3B (q4_lite geometry) targeting Desktop Blackwell (sm_120a-real only, 0 sm_86, 0 PTX) with host AVX-512 (/arch:AVX512 for Zen 5 / Ryzen 9 9950X) and static CUDA/MSVC runtimes.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "cl",
+        "CMAKE_CXX_COMPILER": "cl",
+        "CMAKE_LINKER": "link",
+        "STRATA_GEOMETRY": "q4_lite",
+        "STRATA_ENABLE_CUDA": "ON",
+        "STRATA_BUILD_TESTS": "OFF",
+        "STRATA_NATIVE_EXPERTS": "ON",
+        "STRATA_PORTABLE": "OFF",
+        "STRATA_Q6K_EXPERTS": "ON",
+        "STRATA_BUILD_HY4_FLASH": "OFF",
+        "STRATA_EXPERIMENTAL_SM60": "OFF",
+        "STRATA_CUDA_SM120_ONLY": "ON",
+        "CMAKE_CUDA_ARCHITECTURES": "120a-real",
+        "CMAKE_CUDA_RUNTIME_LIBRARY": "Static",
+        "CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreaded"
+      }
+    },
+    {
       "name": "hip-compile",
       "displayName": "HIP compile-only (the release flags of packaging/build_hip_linux.sh, no tests)",
       "description": "Builds the strata target for gfx1100 and gfx1201 with ROCm's hipcc. A release build links no ggml; if hipcc is not on PATH pass -DCMAKE_HIP_COMPILER=<rocm>/llvm/bin/clang++.",
@@ -108,6 +133,7 @@
     { "name": "cuda-compile", "configurePreset": "cuda-compile", "targets": ["strata"], "jobs": 0 },
     { "name": "windows-dual-86-120", "configurePreset": "windows-dual-86-120", "targets": ["strata"], "jobs": 0 },
     { "name": "windows-sm86-only", "configurePreset": "windows-sm86-only", "targets": ["strata"], "jobs": 0 },
+    { "name": "windows-sm120-only", "configurePreset": "windows-sm120-only", "targets": ["strata"], "jobs": 0 },
     { "name": "hip-compile", "configurePreset": "hip-compile", "targets": ["strata"], "jobs": 0 }
   ],
   "testPresets": [

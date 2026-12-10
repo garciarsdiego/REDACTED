@@ -43,9 +43,9 @@ int main() {
     unset("STRATA_EMULATE_CC");
     unset("STRATA_Q4_OPT");
 #ifdef STRATA_Q4_OPT
-    constexpr size_t kSm120Base = 17;
+    constexpr size_t kSm120Base = 18;
 #else
-    constexpr size_t kSm120Base = 12;
+    constexpr size_t kSm120Base = 13;
 #endif
     // GB10 (12.1): the five measured own-stack switches + 0.2.19 bit-exact pipeline/PLE/quant + native sm_121a mxf4nvf4
     {
@@ -110,6 +110,8 @@ int main() {
         CHECK(!find(t, "STRATA_HC_Q8"));
         CHECK(find(t, "STRATA_PREFILL_CPU_SHARE_NT") && *find(t, "STRATA_PREFILL_CPU_SHARE_NT") == "32");
         CHECK(find(t, "STRATA_PREFILL_NVFP4") && *find(t, "STRATA_PREFILL_NVFP4") == "w4a4");
+        CHECK(find(t, "STRATA_L2_PERSIST") && *find(t, "STRATA_L2_PERSIST") == "1");
+        CHECK(!find(t, "STRATA_NATIVE_WMMA_GEMM"));   // stays OFF by default on Blackwell sm_120
 #ifdef STRATA_Q4_OPT
         CHECK(find(t, "STRATA_GRAPH_PRIO") && *find(t, "STRATA_GRAPH_PRIO") == "1");
         CHECK(find(t, "STRATA_LFUSE_PAIR") && *find(t, "STRATA_LFUSE_PAIR") == "0");
@@ -301,8 +303,8 @@ int main() {
         unset("STRATA_PF_FUSED"); unset("STRATA_PF_FUSED_KQ"); unset("STRATA_PF_FUSED_SM40"); unset("STRATA_PF_FUSED_SM86"); 
         CHECK(nv_kq_fused_here(8, 6, 84) && nv_kq_fused_here(8, 6, 80) && nv_kq_fused_here(12, 0, 110) && nv_kq_fused_here(12, 0, 80));   // RTX A6000, RTX PRO 5000 class
         CHECK(nv_kq_fused_here(8, 0, 108) && nv_kq_fused_here(8, 9, 128));                                                                  // the sm_86 class
-        CHECK(nv_kq_fused_here(8, 6, 48) && nv_kq_fused_here(12, 0, 48));                                                                   // 40-79 SMs: the staged launches
-        CHECK(!nv_kq_fused_here(8, 6, 39) && !nv_kq_fused_here(12, 1, 48) && !nv_kq_fused_here(7, 5, 68) && !nv_kq_fused_here(8, 7, 16) && !nv_kq_fused_here(9, 0, 132));   // under 40 SMs, GB10, Turing, Orin, Hopper
+        CHECK(nv_kq_fused_here(8, 6, 48) && nv_kq_fused_here(12, 0, 48) && nv_kq_fused_here(12, 0, 36));                                     // 40-79 SMs (sm_86) and 36-79 SMs (sm_120 RTX 5060 Ti): the staged launches
+        CHECK(!nv_kq_fused_here(8, 6, 39) && !nv_kq_fused_here(12, 0, 35) && !nv_kq_fused_here(12, 1, 48) && !nv_kq_fused_here(7, 5, 68) && !nv_kq_fused_here(8, 7, 16) && !nv_kq_fused_here(9, 0, 132));   // under floor, GB10, Turing, Orin, Hopper
         put("STRATA_PF_FUSED_SM40", "0");
         CHECK(!nv_kq_fused_here(8, 6, 48) && nv_kq_fused_here(8, 6, 84));
         unset("STRATA_PF_FUSED_SM40");
@@ -348,9 +350,9 @@ int main() {
     // sm_120: STRATA_DF_PLE=1 is gated cleanly on CUDA 13.0+ (cudart_version >= 13000)
     {
 #ifdef STRATA_Q4_OPT
-        constexpr size_t kSm120PleBase = 17;
+        constexpr size_t kSm120PleBase = 18;
 #else
-        constexpr size_t kSm120PleBase = 12;
+        constexpr size_t kSm120PleBase = 13;
 #endif
         unset("STRATA_DF_PLE");
         const auto t0 = nv_default_env(12, 0, false, 32ull << 30, 0);

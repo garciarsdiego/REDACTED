@@ -32,6 +32,7 @@ struct Caps {
     bool bmi2 = false;
     bool avx512 = false;    ///< AVX-512 F, DQ, BW, VL with OS support
     bool avx512_vnni = false;
+    bool avx512_bf16 = false;   ///< AVX-512 BF16 (CPUID.(EAX=7,ECX=1):EAX[5], Zen 4/5 & Intel Sapphire/Granite Rapids)
     bool avx_vnni = false;
     bool neon = false;      ///< arm64
     bool dotprod = false;

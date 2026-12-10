@@ -73,16 +73,20 @@ Caps probe() {
     const bool fma = (ecx1 >> 12) & 1, f16c = (ecx1 >> 29) & 1;
     if (maxleaf >= 7) {
         cpuid(7, 0, r);
+        const unsigned maxsub7 = r[0];
         const unsigned ebx = r[1], ecx = r[2];
         c.avx2 = c.avx && fma && f16c && ((ebx >> 5) & 1);
         c.bmi2 = (ebx >> 8) & 1;
         c.avx512 = zmm && ((ebx >> 16) & 1) && ((ebx >> 17) & 1) && ((ebx >> 30) & 1) && ((ebx >> 31) & 1);   // F, DQ, BW, VL
         c.avx512_vnni = c.avx512 && ((ecx >> 11) & 1);
-        cpuid(7, 1, r);
-        c.avx_vnni = c.avx2 && ((r[0] >> 4) & 1);
+        if (maxsub7 >= 1) {
+            cpuid(7, 1, r);
+            c.avx_vnni = c.avx2 && ((r[0] >> 4) & 1);
+            c.avx512_bf16 = c.avx512 && ((r[0] >> 5) & 1);   // CPUID.(EAX=7,ECX=1):EAX[5] AVX512_BF16
+        }
     }
     const int cap = isa_cap();
-    if (cap < 3) c.avx512 = c.avx512_vnni = false;
+    if (cap < 3) c.avx512 = c.avx512_vnni = c.avx512_bf16 = false;
     if (cap < 2) c.avx2 = c.avx_vnni = c.bmi2 = false;
     if (cap < 1) c.avx = false;
 #elif defined(STRATA_QUANT_ARM64)

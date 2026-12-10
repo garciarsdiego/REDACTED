@@ -276,6 +276,14 @@ if(STRATA_WERROR)
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-Werror>
     $<$<COMPILE_LANGUAGE:HIP>:-Werror>)
 endif()
+# Desktop Blackwell sm_120-only build (STRATA_CUDA_SM120_ONLY=ON, STRATA_PORTABLE=OFF): compile host C++ with
+# /arch:AVX512 (Zen 5 / modern AVX-512 desktops) instead of SSE2/AVX2 fallback. Applied via strata_warnings (plus
+# non-tier host TUs in cpu.cmake) so AVX1/AVX2 runtime-tier files in strata_quant / strata_kernels_cpu stay clean.
+if(STRATA_CUDA_SM120_ONLY AND NOT STRATA_PORTABLE AND STRATA_CPU_X86 AND MSVC)
+  target_compile_options(strata_warnings INTERFACE
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/arch:AVX512>)
+  message(STATUS "Strata: host C++ compiled with /arch:AVX512 (STRATA_CUDA_SM120_ONLY=ON, STRATA_PORTABLE=OFF)")
+endif()
 
 # ---- strata_artifact -------------------------------------------------------
 # Header-only, and that is a deliberate property rather than an unfinished split: the GGUF reader and the

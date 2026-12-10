@@ -41,6 +41,7 @@ enum class BlackwellSku : uint8_t {
     RTX_5090_32GB = 3,
     RTX_PRO_6000_96GB = 4,
     UNPROVEN_SM120 = 5,
+    RTX_5060_TI_16GB = 6,
 };
 
 struct Q4Sm120Profile {
@@ -153,6 +154,10 @@ inline BlackwellSku bw_q4_match_card(
             sm_count == 70 && vram_bytes >= 14ULL * kBwGiB && vram_bytes <= 18ULL * kBwGiB) {
             return BlackwellSku::RTX_5070_TI_16GB;
         }
+        if (detail::bw_ascii_contains_ci(name, "RTX 5060 Ti") &&
+            sm_count >= 34 && sm_count <= 38 && vram_bytes >= 14ULL * kBwGiB && vram_bytes <= 18ULL * kBwGiB) {
+            return BlackwellSku::RTX_5060_TI_16GB;
+        }
     }
     if (allow_unproven) return BlackwellSku::UNPROVEN_SM120;
     return BlackwellSku::NONE;
@@ -207,6 +212,19 @@ constexpr Q4Sm120Profile bw_q4_profile_for_sku(BlackwellSku sku, int sm_count, u
                 /*prefill_chunk_tokens=*/8192,
                 /*verify_tree_width=*/16,
                 /*batch_max_slots=*/64};
+        case BlackwellSku::RTX_5060_TI_16GB: {
+            const int sms = sm_count > 0 ? sm_count : 36;
+            return Q4Sm120Profile{
+                BlackwellSku::RTX_5060_TI_16GB, "NVIDIA GeForce RTX 5060 Ti",
+                sms, vram_bytes > 0 ? vram_bytes : 16ULL * kBwGiB,
+                32u * 1048576u, 24u * 1048576u,
+                448.0, 28.8,
+                /*gdn_wy_tiles_per_head=*/2,     // 2 * 32 = 64 CTAs (89% fill of 2 CTAs/SM on 36 SMs)
+                /*persistent_gemm_ctas=*/2 * sms, // 72 CTAs on 36 SMs = 0% tail-wave waste
+                /*prefill_chunk_tokens=*/8192,
+                /*verify_tree_width=*/16,
+                /*batch_max_slots=*/64};
+        }
         case BlackwellSku::UNPROVEN_SM120: {
             const int sms = sm_count > 0 ? sm_count : 84;
             const int gdn_t = sms >= 176 ? 6 : (sms >= 150 ? 5 : 3);
@@ -231,8 +249,8 @@ constexpr FusedMoeTileChoice choose_qwen4_sm120_tile(int sm_count, double avg_to
         const int wn = (avg_tokens_per_expert >= 96.0 && sm_count <= 192) ? 2 : 1;
         return FusedMoeTileChoice{/*ww=*/2, wn, /*cp_async_weights=*/true};
     }
-    if (avg_tokens_per_expert >= 8.0 && sm_count >= 64) {
-        // Covers T = 256..768 chunks and batched speculative verify across 70 / 84 / 170 / 188 SMs.
+    if (avg_tokens_per_expert >= 8.0 && sm_count >= 36) {
+        // Covers T = 256..768 chunks and batched speculative verify across 36 / 70 / 84 / 170 / 188 SMs.
         return FusedMoeTileChoice{/*ww=*/2, /*wn=*/1, /*cp_async_weights=*/true};
     }
     return FusedMoeTileChoice{/*ww=*/4, /*wn=*/1, /*cp_async_weights=*/false};
@@ -286,7 +304,7 @@ inline bool bw_q4_probe_device(int dev) {
         if (cache.state[dev].compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) {
             std::fprintf(stderr,
                 "strata: STRATA_BW_Q4 refused on device %d (%s, sm_%d%d, %d SMs, %.1f GiB): "
-                "requires proven Blackwell sm_120 SKU (RTX PRO 6000 / RTX 5090 / RTX 5080 / RTX 5070 Ti); running unchanged stock path\n",
+                "requires proven Blackwell sm_120 SKU (RTX PRO 6000 / RTX 5090 / RTX 5080 / RTX 5070 Ti / RTX 5060 Ti); running unchanged stock path\n",
                 dev, props.name, props.major, props.minor, props.multiProcessorCount,
                 static_cast<double>(props.totalGlobalMem) / static_cast<double>(kBwGiB));
         }

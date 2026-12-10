@@ -20,6 +20,9 @@ macro(strata_cpu_kernels)
 add_library(strata_spec STATIC src/spec/suffix_drafter.cpp src/spec/pack_bpe_codec.cpp src/spec/controller.cpp src/spec/draft_policy.cpp
             src/spec/draft_source.cpp)
 target_include_directories(strata_spec PUBLIC include)
+if(STRATA_CUDA_SM120_ONLY AND NOT STRATA_PORTABLE AND STRATA_CPU_X86 AND MSVC)
+  target_compile_options(strata_spec PRIVATE $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/arch:AVX512>)
+endif()
 if(STRATA_BUILD_TESTS)
   add_executable(arch_defaults_test src/core/arch_defaults_test.cpp src/core/arch_defaults.cpp)
   target_include_directories(arch_defaults_test PRIVATE include)
@@ -278,6 +281,10 @@ endif()
 if(MSVC)
   set_source_files_properties(src/kernels/cpu/expert.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
   set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  if(STRATA_CUDA_SM120_ONLY AND NOT STRATA_PORTABLE AND STRATA_CPU_X86)
+    set_source_files_properties(src/kernels/cpu/pool.cpp src/kernels/cpu/expert_layout.cpp src/kernels/cpu/hadamard.cpp
+                                PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+  endif()
 else()
   # GCC/Clang spell it differently, and `-mavx512vnni` alone is not enough: VBMI is a separate feature bit.
   set_source_files_properties(src/kernels/cpu/expert.cpp
@@ -348,6 +355,10 @@ macro(strata_cpu_native_experts)
     set_source_files_properties(src/kernels/cpu/q2_avx1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
     # the older CPUs' i-quant expert rows (iq_avx1.hpp): 128-bit SSSE3/SSE2 integer, SSE2 float, no FMA/F16C
     set_source_files_properties(src/kernels/cpu/iq_avx1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
+    if(STRATA_CUDA_SM120_ONLY AND NOT STRATA_PORTABLE AND STRATA_CPU_X86)
+      set_source_files_properties(src/kernels/cpu/native_expert.cpp src/kernels/cpu/tq_cpu.cpp
+                                  PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    endif()
   else()
     set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx512vpopcntdq;-mbmi2;-mf16c;-mfma")
@@ -622,7 +633,7 @@ if(STRATA_BUILD_TESTS)
   # a wide-ISA file, not a weak / COMDAT copy and not a probe or helper that every CPU runs; (2) with -DSTRATA_SDE=<sde>
   # (Intel SDE) the CPU tests run on an emulated AVX2-only Haswell and on an Alder Lake (AVX-VNNI, no AVX-512): SDE stops
   # at the first instruction the chip does not have.
-  if(TARGET iq_avx2_parity)
+  if(TARGET iq_avx2_parity AND NOT (STRATA_CUDA_SM120_ONLY AND NOT STRATA_PORTABLE))
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
       if(MSVC)

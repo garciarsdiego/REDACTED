@@ -164,14 +164,15 @@ int main() {
     {
         using strata::prefill::fused_tile::takes_by_default;
         const Card a4000s{false, false, 48, true}, s86at39{false, false, 39, true}, s86at40{false, false, 40, true}, s86at79{false, false, 79, true}, s86at80{false, false, 80, true},
-            s120at48{true, false, 48, false}, s120at39{true, false, 39, false}, s89{false, false, 60, false}, gb10c{true, true, 48, false};
-        // a staged-gate pair (IQ3_S / IQ4_NL, IQ3_XXS / Q2_0, ...) on 48 SMs: on with the switch, today's behaviour (off) without it
+            s120at48{true, false, 48, false}, s120at36{true, false, 36, false}, s120at35{true, false, 35, false}, s89{false, false, 60, false}, gb10c{true, true, 48, false};
+        // a staged-gate pair (IQ3_S / IQ4_NL, IQ3_XXS / Q2_0, ...) on 48 SMs (and 36 SMs on sm_120 RTX 5060 Ti): on with the switch, today's behaviour (off) without it
         CHECK(takes_by_default(a4000s, true, true, true) && !takes_by_default(a4000s, false, true, true));
         CHECK(takes_by_default(s120at48, true, true, true) && !takes_by_default(s120at48, false, true, true));
+        CHECK(takes_by_default(s120at36, true, true, true) && !takes_by_default(s120at36, false, true, true));
         // IQ2_S / Q2_0 (gate/up not staged) and a down outside IQ4_NL / Q2_0: off, switch or not
         CHECK(!takes_by_default(a4000s, true, false, true) && !takes_by_default(a4000s, true, true, false) && !takes_by_default(a4000s, true, false, false));
-        // the bound: 39 SMs off, 40 and 79 on, 80 on without the switch
-        CHECK(!takes_by_default(s86at39, true, true, true) && !takes_by_default(s120at39, true, true, true));
+        // the bound: sm_86 39 SMs off / 40 on; sm_120 35 SMs off / 36 on (RTX 5060 Ti); 79 on, 80 on without the switch
+        CHECK(!takes_by_default(s86at39, true, true, true) && !takes_by_default(s120at35, true, true, true));
         CHECK(takes_by_default(s86at40, true, true, true) && takes_by_default(s86at79, true, true, true));
         CHECK(!takes_by_default(s86at79, false, true, true) && takes_by_default(s86at80, false, false, false));
         // other cards: sm_89 / sm_80 (neither flag) and an unknown SM count stay off with the switch; the s121 flag is not looked at by this rule (GB10 has its own tile rule only)
@@ -251,7 +252,8 @@ int main() {
                                             const Card c{s120 != 0, s121 != 0, sms, s86 != 0};
                                             const bool inlist = gu == 16 || gu == 17 || gu == 18 || gu == 21 || gu == 22 || gu == 23;
                                             const bool card = s120 || s86;
-                                            const bool want = env == -1 && inlist && card && (sms >= 80 || (sms >= 40 && sm40e != 0 && g != 0 && d != 0));
+                                            const int min_sms = s120 ? 36 : 40;
+                                            const bool want = env == -1 && inlist && card && (sms >= 80 || (sms >= min_sms && sm40e != 0 && g != 0 && d != 0));
                                             if (default_takes_env(env, c, sm40e, g != 0, d != 0, gu) != want) ++bad3;
                                             if (want && sms < 80) ++yes40;
                                             if (want && sms >= 80) ++yes80;
@@ -316,7 +318,8 @@ int main() {
                                         for (int gu : kTypes) {
                                             ++cmp;
                                             const bool inlist = gu == 16 || gu == 17 || gu == 18 || gu == 21 || gu == 22 || gu == 23;   // IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS
-                                            const bool want = env == -1 && inlist && flagged(cc, off != 0, perf != 0) && (sms >= 80 || (sms >= 40 && sm40e != 0 && g != 0 && d != 0));
+                                            const int min_sms = (cc.major == 12 && cc.minor == 0 && perf != 0) ? 36 : 40;
+                                            const bool want = env == -1 && inlist && flagged(cc, off != 0, perf != 0) && (sms >= 80 || (sms >= min_sms && sm40e != 0 && g != 0 && d != 0));
                                             const bool got = default_takes_env(env, card_for(cc, sms, off != 0, perf != 0), sm40e, g != 0, d != 0, gu);
                                             if (got != want) ++bad;
                                             if (want && (cc.minor == 0 || cc.minor == 9) && cc.major == 8) { if (sms >= 80) ++yes_hi; else ++yes_mid; ++yes_new; }
@@ -496,9 +499,10 @@ int main() {
                                             ++cmp;
                                             const Card c{s120 != 0, s121 != 0, sms, s86 != 0};
                                             const bool in_class = s120 || s86;
+                                            const int min_sms = s120 ? 36 : 40;
                                             bool want = false;
                                             if (cov != 0 && env == 1) want = true;
-                                            if (cov != 0 && env == -1) want = in_class && (sms >= 80 || (sms >= 40 && sm40e != 0 && g != 0 && d != 0));
+                                            if (cov != 0 && env == -1) want = in_class && (sms >= 80 || (sms >= min_sms && sm40e != 0 && g != 0 && d != 0));
                                             if (q36_takes(env, c, sm40e, g != 0, d != 0, cov != 0) != want) ++bad;
                                             if (want && env == -1) ++yes_def;
                                             if (want && env == 1) ++yes_opt;
@@ -668,8 +672,9 @@ int main() {
                             for (int sms = 0; sms <= 200; ++sms) {
                                 const Card c{s120 != 0, s121 != 0, sms, s86 != 0};
                                 bool want = false;
+                                const int min_sms = s120 ? 36 : 40;
                                 if (env == 1) want = true;
-                                if (env == -1) want = (s120 || s86) && (sms >= 80 || (sms >= 40 && sm40e != 0));
+                                if (env == -1) want = (s120 || s86) && (sms >= 80 || (sms >= min_sms && sm40e != 0));
                                 ++cmp;
                                 if (kq_takes(env, c, sm40e) != want) ++bad;
                                 if (want && env == -1) { ++yes_def; (sms >= 80 ? yes80 : yes40)++; }

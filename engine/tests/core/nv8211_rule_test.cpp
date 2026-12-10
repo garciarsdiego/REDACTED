@@ -5,6 +5,7 @@
 #endif
 #include <cassert>
 #include <cstdio>
+#include <initializer_list>
 
 using strata::Sm120Sku;
 using strata::nv8211_rule;
@@ -19,10 +20,13 @@ int main() {
     assert(sm120_sku(12, 0, "NVIDIA GeForce RTX 5070", 48, 11.9 * GiB, false) == Sm120Sku::Rtx5070Desktop);
     assert(sm120_sku(12, 0, "NVIDIA GeForce RTX 5070 Ti", 70, 15.5 * GiB, false) == Sm120Sku::Unmeasured);
     assert(sm120_sku(12, 0, "NVIDIA GeForce RTX 5090 Laptop GPU", 82, 23.5 * GiB, false) == Sm120Sku::Unmeasured);
-    assert(sm120_sku(12, 0, "NVIDIA GeForce RTX 5060 Ti", 36, 15.5 * GiB, false) == Sm120Sku::Unmeasured);
+    assert(sm120_sku(12, 0, "NVIDIA GeForce RTX 5060 Ti", 36, 15.5 * GiB, false) == Sm120Sku::Rtx5060TiDesktop);
+    assert(sm120_sku(12, 0, "NVIDIA GeForce RTX 5060 Ti", 36, 7.9 * GiB, false) == Sm120Sku::Unmeasured);
+    assert(sm120_sku(12, 0, "NVIDIA GeForce RTX 5060 Ti Laptop GPU", 36, 15.5 * GiB, false) == Sm120Sku::Unmeasured);
     assert(sm120_sku(8, 6, "NVIDIA GeForce RTX 3090", 82, 23.6 * GiB, false) == Sm120Sku::NotSm120);
 
-    const auto M = Sm120Sku::MeasuredDesktop, F = Sm120Sku::Rtx5070Desktop, U = Sm120Sku::Unmeasured, X = Sm120Sku::NotSm120;
+    const auto M = Sm120Sku::MeasuredDesktop, F = Sm120Sku::Rtx5070Desktop, U = Sm120Sku::Unmeasured, X = Sm120Sku::NotSm120,
+               T = Sm120Sku::Rtx5060TiDesktop;
     // nothing set: the released path on every card
     for (int cc : {60, 61, 70, 75, 80, 86, 89, 90, 120, 121}) {
         assert(!nv8211_rule(false, cc, cc == 120 ? M : X, nullptr, nullptr, nullptr, nullptr));
@@ -47,6 +51,12 @@ int main() {
     assert(nv8211_rule(false, 120, U, nullptr, nullptr, nullptr, "1"));
     assert(nv8211_rule(false, 120, F, nullptr, nullptr, nullptr, "1"));
     assert(!nv8211_rule(false, 120, F, nullptr, "0", "1", nullptr));
+    // RTX 5060 Ti 16 GB desktop: native default-ON without env override; STRATA_NV8211=0, STRATA_SM120_PERF=0, or HIP still disables it
+    assert(nv8211_rule(false, 120, T, nullptr, nullptr, nullptr, nullptr));
+    assert(nv8211_rule(false, 120, T, "", "", "", ""));
+    assert(!nv8211_rule(true, 120, T, nullptr, nullptr, nullptr, nullptr));
+    assert(!nv8211_rule(false, 120, T, "0", nullptr, nullptr, nullptr));
+    assert(!nv8211_rule(false, 120, T, nullptr, "0", nullptr, nullptr));
     std::printf("nv8211_rule_test: ok\n");
     return 0;
 }
