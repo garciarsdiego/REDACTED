@@ -10141,10 +10141,10 @@ int main(int argc, char** argv) {
         std::vector<std::pair<int32_t, int32_t>> pin_cand;   // the non-resident estimate, by decreasing rank, then the resident one
         size_t pin_nonres = 0;                               // (how many of them are the non-resident estimate)
         const char* pn_env = std::getenv("STRATA_PIN_BY_NEED");
-#if defined(_WIN32) && !defined(STRATA_GPU_METAL)
-        // Windows under WDDM (CUDA & HIP): enable pin-by-need by default on single-GPU discrete runs with a profile so
-        // ~10-15 GiB of WDDM's ~RAM/2 pinned-memory quota is not wasted on experts that already reside in VRAM.
-        // STRATA_PIN_BY_NEED=0 opts out back to prefix pinning.
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+        // Windows HIP under WDDM: enable pin-by-need by default on single-GPU discrete runs with a profile so ~10-15 GiB
+        // of WDDM's ~RAM/2 pinned-memory quota is not wasted on experts that already reside in VRAM.
+        // (CUDA WDDM keeps prefix pinning by default; STRATA_PIN_BY_NEED=1 opts in.)
         const bool pn_wddm_hip_default = (pn_env == nullptr || pn_env[0] == '\0') && under_wddm() && spill_discrete_gpu() &&
                                          !strata::qwen_defaults_026() && !profile.empty() && !multi_gpu && o.peer_device < 1 &&
                                          !std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; });

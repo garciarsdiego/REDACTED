@@ -72,6 +72,10 @@ int main() {
     CHECK(!adapt_fetch_default_card(9, 0, 16 * GiB));
     CHECK(!adapt_fetch_default_card(10, 0, 16 * GiB));
     CHECK(!adapt_fetch_default_card(6, 0, 16 * GiB));                    // P100 16 GB
+    CHECK(adapt_fetch_default_card(6, 1, 6 * GiB));                      // GTX 1060 6 GB
+    CHECK(adapt_fetch_default_card(6, 1, 8 * GiB));                      // GTX 1070 / 1080 8 GB
+    CHECK(adapt_fetch_default_card(6, 1, 12 * GiB));                     // Titan Xp 12 GB
+    CHECK(!adapt_fetch_default_card(6, 1, 16 * GiB));                    // > 13 GiB
 
     auto unset_sm120 = [] {
         for (const char* k : {
@@ -116,6 +120,8 @@ int main() {
     CHECK(lacks(nv_default_env(8, 9, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
     CHECK(lacks(nv_default_env(7, 0, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
     CHECK(lacks(nv_default_env(6, 0, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
+    CHECK(has(nv_default_env(6, 1, false, 6 * GiB), "STRATA_ADAPT_FETCH", "2"));
+    CHECK(lacks(nv_default_env(6, 1, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
     CHECK(nv_default_env(10, 0, false, 16 * GiB).empty());
 
     // apply_nv_defaults: sets the environment where the user has not
@@ -180,6 +186,26 @@ int main() {
         const auto s_user = apply_nv_defaults(12, 0, 32 * GiB, 13000);
         CHECK(!in(s_user, "STRATA_DF_PLE") && s_user.size() == kSm120Base + 1 && val("STRATA_DF_PLE") != nullptr &&
               std::string(val("STRATA_DF_PLE")) == "0");
+    }
+    {   // sm_61 with 6 GiB gets ADAPT_FETCH=2 and the 6 GB memory savings; 16 GiB sm_61 does not
+        auto unset_sm61 = [] {
+            for (const char* k : {
+                     "STRATA_ADAPT_LAG", "STRATA_SIDE_MIXER", "STRATA_FUSE_WAIT", "STRATA_B6_MMVQ_ROWS",
+                     "STRATA_FUSE_DECODE", "STRATA_GR_UP75", "STRATA_DEQUANT_SIDE", "STRATA_PLE_COMPACT",
+                     "STRATA_ADAPT_FETCH", "STRATA_SPEC_COST", "STRATA_MTP_SHORTLIST_SHARED",
+                     "STRATA_HC_SCRATCH_SHARED"}) {
+                unset(k);
+            }
+        };
+        unset_sm61();
+        const auto set6 = apply_nv_defaults(6, 1, 6 * GiB);
+        CHECK(in(set6, "STRATA_ADAPT_FETCH") && val("STRATA_ADAPT_FETCH") != nullptr &&
+              std::string(val("STRATA_ADAPT_FETCH")) == "2" && adapt_fetch_is_default());
+        CHECK(in(set6, "STRATA_SPEC_COST") && in(set6, "STRATA_MTP_SHORTLIST_SHARED") && in(set6, "STRATA_HC_SCRATCH_SHARED"));
+        unset_sm61();
+        const auto set16 = apply_nv_defaults(6, 1, 16 * GiB);
+        CHECK(!in(set16, "STRATA_ADAPT_FETCH") && val("STRATA_ADAPT_FETCH") == nullptr && !adapt_fetch_is_default());
+        unset_sm61();
     }
     unset_sm120();
     if (fails == 0) std::printf("adapt_fetch_default_test: ok\n");

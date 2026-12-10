@@ -248,6 +248,26 @@ int main() {
 #endif
         CHECK(find(p, "STRATA_ADAPT_NOWAIT") && *find(p, "STRATA_ADAPT_NOWAIT") == "1");
         CHECK(find(p, "STRATA_ADAPT_LAG") && *find(p, "STRATA_ADAPT_LAG") == "2");
+        // sm_61 (Pascal consumer, e.g. GTX 1060 6 GB): deterministic (no ADAPT_NOWAIT), 8 base switches, + ADAPT_FETCH and 6 GB savings when <= 6.5 GiB
+        const auto p61 = nv_default_env(6, 1, false), p61_026 = nv_default_env(6, 1, true);
+        CHECK(p61.size() == 8 && p61 == p61_026);
+        CHECK(!find(p61, "STRATA_ADAPT_NOWAIT"));
+        CHECK(find(p61, "STRATA_ADAPT_LAG") && *find(p61, "STRATA_ADAPT_LAG") == "2");
+        CHECK(find(p61, "STRATA_DEQUANT_SIDE") && *find(p61, "STRATA_DEQUANT_SIDE") == "1");
+        CHECK(find(p61, "STRATA_PLE_COMPACT") && *find(p61, "STRATA_PLE_COMPACT") == "1");
+        const auto p61_6 = nv_default_env(6, 1, false, 6ull << 30);
+        CHECK(p61_6.size() == 12);
+        CHECK(find(p61_6, "STRATA_ADAPT_FETCH") && *find(p61_6, "STRATA_ADAPT_FETCH") == "2");
+        CHECK(find(p61_6, "STRATA_SPEC_COST") && *find(p61_6, "STRATA_SPEC_COST") == "1");
+        CHECK(find(p61_6, "STRATA_MTP_SHORTLIST_SHARED") && *find(p61_6, "STRATA_MTP_SHORTLIST_SHARED") == "1");
+        CHECK(find(p61_6, "STRATA_HC_SCRATCH_SHARED") && *find(p61_6, "STRATA_HC_SCRATCH_SHARED") == "1");
+        CHECK(!find(p61_6, "STRATA_ADAPT_NOWAIT"));
+        CHECK(nv_default_env(6, 1, true, 6ull << 30).size() == 8);
+        const auto p61_8 = nv_default_env(6, 1, false, 8ull << 30);
+        CHECK(p61_8.size() == 9 && find(p61_8, "STRATA_ADAPT_FETCH") && !find(p61_8, "STRATA_SPEC_COST"));
+        put("STRATA_SM60_PERF", "0");
+        CHECK(nv_default_env(6, 1, false, 6ull << 30).empty());
+        unset("STRATA_SM60_PERF");
         // sm_86 <= 13 GiB (RTX 3060/3070/3080) gets ADAPT_FETCH=2 (not under 026); 16 GiB (A4000) gets neither; > 16 GiB (3090/A6000) gets VERIFY_DEVICE_HITS=1
         const auto a12 = nv_default_env(8, 6, false, 12ull << 30);
         const auto a16 = nv_default_env(8, 6, false, 16ull << 30);

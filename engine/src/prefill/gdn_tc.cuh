@@ -510,6 +510,7 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
         const int bv = SPLIT ? 0 : b;
         if (parts & 1) {
             const uint16_t* img = kqg + ((size_t) ch * HK + qhd) * 4 * GCH * S;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
             // keep kq staging rolled across the 4 images (kh/kl/qh/ql) so ptxas does not hoist 64-bit pointers across ch
             constexpr int kPerImg = GCH * S / 8 / NT;
             constexpr int kRowStep = NT / (S / 8);
@@ -527,6 +528,14 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
                     gdn_cp16(reinterpret_cast<float*>(dst_im + t * GTC_KP), reinterpret_cast<const float*>(src_im + t * S));
                 }
             }
+#else
+#pragma unroll
+            for (int m = 0; m < 4 * GCH * S / 8 / NT; ++m) {
+                const int pc = tid + NT * m, im = pc / (GCH * S / 8), t = (pc % (GCH * S / 8)) / (S / 8), r = (pc % (S / 8)) * 8;
+                uint16_t* dst = (im == 0 ? kh : im == 1 ? kl : im == 2 ? qh : ql) + (b * GCH + t) * GTC_KP + r;
+                gdn_cp16(reinterpret_cast<float*>(dst), reinterpret_cast<const float*>(img + (im * GCH + t) * S + r));
+            }
+#endif
             if (tid < GCH) gdn_cp16(reinterpret_cast<float*>(sc + b * GCH + tid), reinterpret_cast<const float*>(scg + ((int64_t) ch * HV + vh) * GCH + tid));
             if (tid == 0) gdn_cp4(ste + b, teg + (int64_t) ch * HV + vh);
         }

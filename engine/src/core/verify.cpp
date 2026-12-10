@@ -6644,6 +6644,7 @@ bool Verifier::commit_tree(const int32_t* path, int n_keep, std::string& err) {
         return false;
     }
     if (!capture_commit_tree(err)) return false;
+    // Note: run() already waits on cs_ and clears commit_pending_; this only guards back-to-back commits on h_tree_commit_/h_commit_.
     if (commit_pending_ && !wait_commit_self(err)) return false;
     const Clock::time_point t0 = Clock::now();
     h_tree_commit_[0] = n_keep;
@@ -6704,6 +6705,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
     if (!capture_commit(err)) return false;
+    // Note: run() already waits on cs_ and clears commit_pending_; this only guards back-to-back commits on h_commit_.
     if (commit_pending_ && !wait_commit_self(err)) return false;
     const Clock::time_point t0 = Clock::now();
     h_commit_[0] = n_keep;

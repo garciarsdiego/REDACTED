@@ -3363,12 +3363,7 @@ bool scores_halve_on() {
     return ok[dev] == 1;
 }
 
-bool scores_rows_on() {
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_QSA_ROWS");
-        return v ? (std::atoi(v) != 0 ? 1 : 0) : -1;
-    }();
-    if (env >= 0) return env != 0;
+bool scores_rows_is_blackwell() {
 #if !defined(__HIPCC__)
     static int ok[64] = {};   // 0 unknown, 1 yes, 2 no
     int dev = 0;
@@ -3385,11 +3380,23 @@ bool scores_rows_on() {
 #endif
 }
 
+bool scores_rows_on() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_QSA_ROWS");
+        return v ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    }();
+    if (env >= 0) return env != 0;
+    return scores_rows_is_blackwell();
+}
+
 template <typename KeyT>
 bool block_scores_rows_single_impl(const KeyT* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                                    int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores, void* stream) {
     if (nq <= 0) return true;
-    if (nq > 8 || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) return false;
+    // On non-Blackwell (cc_major < 12, e.g. sm_86 / sm_61), cap register-resident block_scores_rows_kernel to nq <= 4
+    // so T=5..8 falls through to 44-REG block_scores_multi_kernel; Blackwell cc_major >= 12 keeps full nq <= 8.
+    const int64_t max_nq = scores_rows_is_blackwell() ? 8 : 4;
+    if (nq > max_nq || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) return false;
     cudaStream_t st = (cudaStream_t) stream;
     const int n = (int) nq;
     switch (n) {

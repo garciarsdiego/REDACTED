@@ -1503,7 +1503,10 @@ bool PleTable::gather_raw_compact(const uint32_t* rows, size_t n_tokens, uint8_t
         }
     };
 
-    if (n_tokens >= 64) {
+    // When the PLE table is already resident in RAM (e.g. --ple-io ram) and the chunk is <= 2048 tokens,
+    // a direct sequential memcpy loop avoids building an 8K hash table and spawning/joining worker threads.
+    const bool ram_direct = (impl_->ram_buf != nullptr) && n_tokens <= 2048;
+    if (!ram_direct && n_tokens >= 64) {
         std::vector<uint32_t> unique_rows;
         unique_rows.reserve(n);
         std::vector<uint32_t> row_map(n);

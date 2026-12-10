@@ -50,7 +50,7 @@ bool adapt_fetch_default_card(int major, int minor, uint64_t vram_bytes) {
     const int cc = strata::cc_of(major, minor);
     if (vram_bytes == 0) return false;
     if ((cc / 10) == 12) return vram_bytes <= kAdaptFetchMaxVramBytes;
-    if (cc == 86 || cc == 89) return vram_bytes <= kAdaptFetchLowVramBytes;
+    if (cc == 86 || cc == 89 || cc == 61) return vram_bytes <= kAdaptFetchLowVramBytes;
     return false;
 }
 
@@ -248,6 +248,26 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_FUSE_DECODE", "1"},         // -1.3
             {"STRATA_GR_UP75", "1"},             // -1.2
         };
+    } else if (mj == 6 && mn == 1) {
+        if (off("STRATA_SM60_PERF")) return t;
+        t = {
+            // Pascal consumer (GTX 1060 6 GB, sm_61): deterministic subset of sm_60 (no STRATA_ADAPT_NOWAIT)
+            // plus bit-exact dequant-side & compact PLE streaming.
+            {"STRATA_ADAPT_LAG", "2"},
+            {"STRATA_SIDE_MIXER", "2"},
+            {"STRATA_FUSE_WAIT", "2"},
+            {"STRATA_B6_MMVQ_ROWS", "1"},
+            {"STRATA_FUSE_DECODE", "1"},
+            {"STRATA_GR_UP75", "1"},
+            {"STRATA_DEQUANT_SIDE", "1"},
+            {"STRATA_PLE_COMPACT", "1"},
+        };
+        if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
+        if (!defaults026 && main_vram_bytes > 0 && main_vram_bytes <= ((6ull << 30) + (512ull << 20))) {
+            t.push_back({"STRATA_SPEC_COST", "1"});
+            t.push_back({"STRATA_MTP_SHORTLIST_SHARED", "1"});
+            t.push_back({"STRATA_HC_SCRATCH_SHARED", "1"});
+        }
     } else if (mj == 12 && mn == 1) {
         // GB10 (NVIDIA DGX Spark, 48 SMs, unified memory): only what was measured on that part goes in.  New in 0.2.7.1, so
         // STRATA_DEFAULTS=026 (the master switch of everything since 0.2.6) leaves the table out, like STRATA_SM121_PERF=0.
