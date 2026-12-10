@@ -148,7 +148,8 @@ constexpr int kq_flash_kind(int gu_type, int d_type) {
 constexpr bool takes_by_default(const Card& c, bool sm40, bool gate_staged, bool down_ok) {
     if (!(c.s86 || c.s120)) return false;
     if (c.sms >= 80) return true;
-    return sm40 && gate_staged && down_ok && c.sms >= 40;
+    const int min_sms = c.s120 ? 36 : 40;
+    return sm40 && gate_staged && down_ok && c.sms >= min_sms;
 }
 
 // The gate/up formats native_supported's default rule (CUDA, STRATA_PF_FUSED unset) takes at all: IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, as ggml type ids (moe_fused_iq.cu static_asserts

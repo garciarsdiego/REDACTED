@@ -11,9 +11,10 @@
 //   STRATA_NV8211=1       every NVIDIA card, whatever its architecture or SKU ("0": none, whatever else is set)
 //   STRATA_SM120_PERF=1   compute capability 12.0, the measured desktop SKUs only (the way Engine B's q4lite/q4_bw.hpp matches a card: name,
 //                         SM count, memory, no "Laptop" / "Mobile"): RTX PRO 6000 Blackwell (176-192 SMs, 80+ GiB), RTX 5090 (168-172 SMs,
-//                         28-36 GiB), RTX 5080 (82-86 SMs, 14-18 GiB)
+//                         28-36 GiB), RTX 5080 (82-86 SMs, 14-18 GiB).  RTX 5060 Ti 16 GB desktop (34-38 SMs, 14-18 GiB, Rtx5060TiDesktop)
+//                         is promoted to first-class default-ON in Strata v5 (STRATA_NV8211=0 or STRATA_SM120_PERF=0 still disables it).
 //   STRATA_SM120_5070=1        the desktop RTX 5070 12 GB (46-50 SMs, 11-13 GiB)
-//   STRATA_SM120_UNMEASURED=1  any other 12.0 card (RTX 50 laptops, RTX 5070 Ti, 5060 / 5060 Ti, RTX PRO 4000-5000)
+//   STRATA_SM120_UNMEASURED=1  any other 12.0 card (RTX 50 laptops, RTX 5070 Ti, 5060 / 5060 Ti 8 GB, RTX PRO 4000-5000)
 //   STRATA_SM121_PERF=1   12.1 (GB10, DGX Spark)
 //   STRATA_SM89_PERF=1    8.9 (RTX 40 / Ada)
 //   STRATA_SM86_PERF=1    8.6 (RTX 30 / RTX A-series)
@@ -34,7 +35,7 @@
 
 namespace strata {
 
-enum class Sm120Sku : int { NotSm120 = 0, MeasuredDesktop = 1, Rtx5070Desktop = 2, Unmeasured = 3 };
+enum class Sm120Sku : int { NotSm120 = 0, MeasuredDesktop = 1, Rtx5070Desktop = 2, Unmeasured = 3, Rtx5060TiDesktop = 4 };
 
 inline bool nv8211_icontains(const char* hay, const char* needle) {
     if (hay == nullptr || needle == nullptr || needle[0] == '\0') return false;
@@ -62,6 +63,8 @@ inline Sm120Sku sm120_sku(int major, int minor, const char* name, int sms, doubl
     if (nv8211_icontains(name, "5080") && sms >= 82 && sms <= 86 && gib >= 14.0 && gib <= 18.0) return Sm120Sku::MeasuredDesktop;
     if (nv8211_icontains(name, "5070") && !nv8211_icontains(name, "5070 Ti") && sms >= 46 && sms <= 50 && gib >= 11.0 && gib <= 13.0)
         return Sm120Sku::Rtx5070Desktop;
+    if (nv8211_icontains(name, "5060 Ti") && sms >= 34 && sms <= 38 && gib >= 14.0 && gib <= 18.0)
+        return Sm120Sku::Rtx5060TiDesktop;
     return Sm120Sku::Unmeasured;
 }
 
@@ -79,6 +82,7 @@ inline bool nv8211_rule(bool hip, int cc, Sm120Sku sku, const char* all_env, con
     if (all == 0 || arch == 0) return false;
     if (all == 1) return true;
     if (cc == 120) {
+        if (sku == Sm120Sku::Rtx5060TiDesktop) return true;
         if (sku == Sm120Sku::MeasuredDesktop) return arch == 1;
         if (sku == Sm120Sku::Rtx5070Desktop) return nv8211_env_tri(env5070) == 1 || nv8211_env_tri(env_unm) == 1;
         return nv8211_env_tri(env_unm) == 1;

@@ -80,15 +80,15 @@ int main() {
                  "STRATA_QFUSE", "STRATA_LFUSE", "STRATA_PLE_COMPACT", "STRATA_PLE_COPY_STREAM",
                  "STRATA_PF_FUSED_KQ", "STRATA_HC_Q8", "STRATA_PREFILL_CPU_SHARE_NT", "STRATA_PREFILL_NVFP4",
                  "STRATA_GRAPH_PRIO", "STRATA_LFUSE_PAIR", "STRATA_BATCH_SIDE_MIXER", "STRATA_BATCH_QSA_STREAM_OPT",
-                 "STRATA_BATCH_SLOT_RUNS", "STRATA_DF_PLE"}) {
+                 "STRATA_BATCH_SLOT_RUNS", "STRATA_DF_PLE", "STRATA_L2_PERSIST"}) {
             unset(k);
         }
     };
 
 #ifdef STRATA_Q4_OPT
-    constexpr size_t kSm120Base = 17;
+    constexpr size_t kSm120Base = 18;
 #else
-    constexpr size_t kSm120Base = 12;
+    constexpr size_t kSm120Base = 13;
 #endif
     // the table: the sm_120 entries (kSm120Base, #6431: L2_PF opt-in), + ADAPT_FETCH for <= 16 GiB or + VERIFY_DEVICE_HITS for > 16 GiB
     {

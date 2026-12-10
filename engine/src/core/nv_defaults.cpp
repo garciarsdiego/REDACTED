@@ -181,6 +181,8 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PF_FUSED_KQ", "1"},
             {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
             {"STRATA_PREFILL_NVFP4", "w4a4"},
+            // v5 sm_120 (Desktop Blackwell, e.g. RTX 5060 Ti 32 MB L2): dynamic L2 persistence pinning (STRATA_NATIVE_WMMA_GEMM stays OFF on Blackwell).
+            {"STRATA_L2_PERSIST", "1"},
         };
 #ifdef STRATA_Q4_OPT
         // Qwen4-35B-A3B (q4_lite build only, RTX 5090 sm_120): keep the forked shared-expert stream low-priority

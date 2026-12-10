@@ -381,10 +381,11 @@ void* DeviceArena::alloc(uint64_t bytes, uint64_t align) {
     return (char*) base_ + start;
 }
 
-// ================================ GA106 / Ampere+ L2 Persistence Pinning ================================
+// ================================ Ampere / Blackwell L2 Persistence Pinning ================================
 //
 // STRATA_L2_PERSIST:
-//   - unset / empty: auto-enabled on sm_86 (cc == 86, e.g. RTX 3060 Laptop GA106, 3 MB L2) when supported
+//   - unset / empty: auto-enabled on sm_86 (cc == 86, e.g. RTX 3060 Laptop GA106, 3 MB L2) and
+//                    sm_120 (cc == 120, e.g. RTX 5060 Ti GB206, 32 MB L2) when supported
 //   - 0: disabled everywhere
 //   - 1 (non-zero): enabled on any CUDA GPU reporting cudaDevAttrMaxPersistingL2CacheSize > 0
 // STRATA_L2_PERSIST_MISS:
@@ -392,15 +393,29 @@ void* DeviceArena::alloc(uint64_t bytes, uint64_t align) {
 //   - normal / 0: cudaAccessPropertyNormal
 namespace {
 
-constexpr size_t kGa106PersistCapBytes = 2304u << 10;   // 2.25 MiB (75% of GA106 3 MiB L2 cache)
-
 int l2_persist_env_mode() {
     const char* v = std::getenv("STRATA_L2_PERSIST");
-    if (v == nullptr || v[0] == '\0') return -1;        // auto (enabled on cc == 86)
+    if (v == nullptr || v[0] == '\0') return -1;        // auto (enabled on cc == 86 or cc == 120)
     return std::atoi(v) != 0 ? 1 : 0;
 }
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+// Dynamic L2 persistence cap: queries cudaDevAttrMaxPersistingL2CacheSize and caps at 75% so dynamic L2
+// retains generous headroom for streaming weights and KV traffic.
+//   - RTX 3060 Laptop (GA106, 3 MiB L2, max_persist ~2.25-3 MiB): safely clamped at ~2.25 MiB.
+//   - RTX 5060 Ti (GB206, 32 MiB L2, max_persist 20 MiB): 75% = 15 MiB (driver grants 16 MiB, leaving 16 MiB dynamic).
+size_t l2_persist_cap_bytes(int dev) {
+    int max_persist = 0;
+    if (cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, dev) != cudaSuccess || max_persist <= 0) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    const size_t max_p = (size_t) max_persist;
+    constexpr size_t kSmallL2FloorBytes = 2304u << 10;   // 2.25 MiB (GA106 3 MiB L2 floor)
+    const size_t cap = (max_p * 3u) / 4u;
+    if (max_p <= (4u << 20)) return std::min<size_t>(max_p, std::max<size_t>(cap, kSmallL2FloorBytes));
+    return cap;
+}
 bool l2_persist_miss_streaming() {
     const char* v = std::getenv("STRATA_L2_PERSIST_MISS");
     if (v == nullptr || v[0] == '\0') return true;
@@ -502,7 +517,7 @@ L2DevState& ensure_device_locked(L2PersistRegistry& reg, int dev) {
     st.max_persist_bytes = max_persist > 0 ? (size_t) max_persist : 0;
     st.max_window_bytes = max_window > 0 ? (size_t) max_window : 0;
 
-    const bool auto_on = (major == 8 && minor == 6);
+    const bool auto_on = (major == 8 && minor == 6) || (major == 12 && minor == 0);
     const bool want_on = (mode == 1) || (mode < 0 && auto_on);
     if (!want_on || st.max_persist_bytes == 0 || st.max_window_bytes == 0) {
         st.state = 1;
@@ -510,8 +525,9 @@ L2DevState& ensure_device_locked(L2PersistRegistry& reg, int dev) {
         return st;
     }
 
-    const size_t want = std::min<size_t>(st.max_persist_bytes, kGa106PersistCapBytes);
-    if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, want) != cudaSuccess) {
+    const size_t cap_bytes = l2_persist_cap_bytes(dev);
+    const size_t want = std::min<size_t>(st.max_persist_bytes, cap_bytes);
+    if (want == 0 || cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, want) != cudaSuccess) {
         (void) cudaGetLastError();
         st.state = 1;
         st.set_aside_bytes = 0;
