@@ -58,13 +58,24 @@ struct LoopStep {
     bool save_anchor_after = false;    ///< true after prelude end (layer == core_start - 1)
     bool save_mprev_after = false;     ///< true after core_end - 1 on every pass
     bool run_workspace_entry = false;  ///< true before core_step == 0 on pass >= 1
-    bool run_cross_pass_mixer = false; ///< true before every core_step on pass >= 1
+    bool run_cross_pass_mixer = false; ///< true before core steps with an active CrossPassMixer on pass >= 1
     bool materialize_after = false;    ///< true if R must be materialized at end of this step
     bool pending_before = false;       ///< true if previous step left a deferred FFN write
+    bool is_core_exit = false;         ///< true when layer == core_end - 1 (L27 in Qwen4-35B-A3B)
+    bool ephemeral_kv = false;         ///< commit_p1: pass >= 1 reuses Pass-1 anchor KV/GDN slots ephemerally
+};
+
+/// Adaptive early-exit & 1x-cache (`commit_p1`) runtime configuration for `Adaptive-Looped-Qwen4-35B-A3B` v3.
+struct LoopAdaptiveConfig {
+    bool enabled = false;
+    float tau1 = 2.536153f;   ///< L27 4-stream HC syndrome threshold for Pass-1 early exit (T=1)
+    float tau2 = 2.607781f;   ///< L27 4-stream HC syndrome threshold for Pass-2 early exit (T=2, else T=3)
+    bool commit_p1 = true;    ///< 1x KV/GDN cache: commit only Pass-1 states, run Pass 2 & 3 ephemerally
 };
 
 struct LoopAdapter {
     bool is_loaded = false;
+    int version = 1;               ///< sidecar schema version (1/2 legacy core_steps.*, 3 = Adaptive-Looped-Qwen4)
     int num_passes = 1;            ///< T (1 = off, 2+ = looped)
     int core_start = 16;           ///< inclusive
     int core_end = 32;             ///< exclusive
@@ -84,6 +95,13 @@ struct LoopAdapter {
     int total_lora_hooks = 0;
     std::string mode = "gated_workspace";
     std::string ckpt_path;
+    // Version 3 (`rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B`) gated_workspace options:
+    bool delta_rms_match = false;           ///< tanh-gate gm/g/dk and RMS-match low-rank delta to reference stream
+    std::string s_hat_mode = "mul_ref_rms"; ///< "rms_match" (v3) or "mul_ref_rms" (legacy)
+    std::string mixer_source = "core_exit"; ///< "core_exit" (v3) or "layer_tap"
+    std::vector<int> mixer_layers;          ///< physical layer IDs with CrossPassMixers (e.g. {15, 19, 23, 27}); empty = all core
+    bool loop_kv_commit_p1 = false;         ///< true: 1x KV/GDN cache (loop_extra_*_slots return 0; Pass 2/3 ephemeral)
+    LoopAdaptiveConfig adaptive;            ///< adaptive early-exit thresholds & enabled flag
     // strata_dual_coda_loop_v1 (the owner's Qwen4-35B-A3B-Loop.safetensors), trainer 03_train_dual_coda_loop.py:
     bool dual_coda = false;        ///< true: mixer = anchor + sigmoid(gate) * up(silu(down(rms(exit - x)))), entry = the anchor,
                                    ///< LoRAs on the block outputs (scale 0.25), coda LoRA delta * (after </think> ? cd_omega[l] : 1)
@@ -93,6 +111,17 @@ struct LoopAdapter {
     bool loaded() const { return is_loaded && num_passes >= 2; }
     int core_len() const { return core_end - core_start; }
     int extra_passes() const { return loaded() ? (num_passes - 1) : 0; }
+    bool is_commit_p1() const { return loaded() && loop_kv_commit_p1; }
+    bool is_adaptive() const { return loaded() && adaptive.enabled && num_passes >= 3; }
+
+    /// True if physical layer `layer` inside `[core_start, core_end)` carries an active CrossPassMixer.
+    bool has_mixer(int64_t layer) const {
+        if (layer < core_start || layer >= core_end) return false;
+        if (mixer_layers.empty()) return true;
+        for (int lid : mixer_layers)
+            if ((int64_t) lid == layer) return true;
+        return false;
+    }
 
     /// Lookup pre-folded LoRA for `(pass, physical_layer, target)`. Returns null if absent.
     const LoopLoraPair* lora(int pass, int64_t layer, LoopTarget target) const;
@@ -126,6 +155,15 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
 /// strata_dual_coda_loop_v1 files only: which coda LoRA set to use ("universal" for Ultra / Balanced / GGUF quants,
 /// "compact" for the Compact tier). Call before loop_adapter_load. Default "universal".
 void loop_adapter_set_coda(const std::string& sel);
+
+/// Configure Adaptive-Looped-Qwen4 v3 early-exit thresholds and `commit_p1` 1x-cache mode.
+/// May be called before or after `loop_adapter_load`.
+void loop_adapter_set_adaptive(const LoopAdaptiveConfig& cfg);
+
+/// Toggle `commit_p1` 1x-cache mode (`true`: `loop_extra_*_slots` return 0 and Pass 2/3 reuse Pass-1 anchor slots
+/// ephemerally). May be called before or after `loop_adapter_load`. Defaults to `true` for v3 sidecars and `false`
+/// for legacy v1/v2/dual_coda checkpoints unless explicitly overridden.
+void loop_adapter_set_commit_p1(bool enabled);
 
 /// loop_lora_add for the dual-coda hooks (kAttn / kMlp): on a coda layer the LoRA delta of row t is scaled by
 /// `flag[t] > 0.5 ? cd_omega[layer - core_end] : 1` (flag = the after-</think> per-token vector, device, [n_tok]).
@@ -290,9 +328,85 @@ void loop_gdn_ab_epilogue(const float* alpha, const float* beta, const float* dt
 /// Optional ratio-preserving LoopCD-Hidden on `[n_tok, hc_dim]` when `omega != 0.0f`.
 void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float omega, int n_tok, void* stream);
 
+/// Extended conversation-cache compatibility key incorporating Adaptive-Looped v3 state (`adaptive`, `tau1`, `tau2`,
+/// `commit_p1`) on top of `loop_cache_key_for`.
+inline uint64_t loop_cache_key_for_v3(bool loaded, int active_passes, float cd_omega, bool cd_thinking,
+                                      int32_t think_start_id, int32_t think_end_id,
+                                      const LoopAdaptiveConfig& adaptive, bool commit_p1) {
+    uint64_t base = loop_cache_key_for(loaded, active_passes, cd_omega, cd_thinking, think_start_id, think_end_id);
+    if (base < 2 || (!adaptive.enabled && !commit_p1)) return base;
+    uint64_t h = base ^ 0x9e3779b97f4a7c15ull;
+    auto mix = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i) {
+            h ^= (v >> (i * 8)) & 0xffu;
+            h *= 1099511628211ull;
+        }
+    };
+    mix(commit_p1 ? 1ull : 0ull);
+    mix(adaptive.enabled ? 1ull : 0ull);
+    if (adaptive.enabled) {
+        uint32_t b1 = 0, b2 = 0;
+        std::memcpy(&b1, &adaptive.tau1, sizeof b1);
+        std::memcpy(&b2, &adaptive.tau2, sizeof b2);
+        mix((uint64_t) b1);
+        mix((uint64_t) b2);
+    }
+    return h < 2 ? h + 2 : h;
+}
+
 /// CUDA-graph-safe per-token ratio-preserving LoopCD-Hidden on `[n_tok, hc_dim]`.
 /// Reads `omega_per_tok[t]` from device memory; tokens with `omega == 0.0f` leave `R_out` bit-identical to `m_cur`.
 void loop_cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out, const float* omega_per_tok,
                             int n_tok, void* stream);
+
+// ---- Adaptive-Looped-Qwen4 v3: 4-stream HC Syndrome, Adaptive Early-Exit Blend & commit_p1 Scratch ----
+
+/// Caller-owned device/pinned scratch for adaptive early-exit at core exit (L27). Zero per-token allocations.
+struct LoopAdaptiveScratch {
+    float* d_out_adapt = nullptr;      ///< [max_tok, hc_dim] FP32 blended L27 output fed into Coda L28..39
+    float* d_syndrome = nullptr;       ///< [max_tok] FP32 per-token HC syndrome at L27
+    uint8_t* d_done_mask = nullptr;    ///< [max_tok] 0=active, 1=exited P1, 2=exited P2, 3=completed P3
+    int32_t* d_active_count = nullptr; ///< [1] device count of tokens still active (done_mask == 0)
+    int32_t* h_active_count = nullptr; ///< [1] pinned host mirror for optional async early-exit check
+    int max_tok = 0;
+    int64_t hc_dim = 0;
+};
+
+bool loop_adaptive_scratch_alloc(LoopAdaptiveScratch& sc, int max_tok, int64_t hc_dim, std::string& err);
+void loop_adaptive_scratch_free(LoopAdaptiveScratch& sc);
+
+/// Compute exact FP32 4-stream HC pairwise unit-residual syndrome at core exit (L27):
+///   u_a = x_a / (||x_a||_2 + 1e-8f);  s = float(hc) - ||sum_{a=0..hc-1} u_a||_2^2 / float(hc)  in [0, hc].
+/// `h_l27` is `[n_tok, hc * H]` FP32 on device; `out_syndrome` is `[n_tok]` FP32 on device.
+void loop_hc_syndrome_l27(const float* h_l27, int n_tok, int hc, int H, float* out_syndrome, void* stream);
+
+/// Per-token adaptive early-exit decision and L27 output state blend:
+///   * `pass_stage == 0` (after Pass 1): `out_adapt = h_l27`; `done_mask[t] = (syndrome[t] <= cfg.tau1) ? 1 : 0`.
+///   * `pass_stage == 1` (after Pass 2): if `done_mask[t]==0 && syndrome[t] <= cfg.tau2`, set `done_mask[t]=2`
+///                                       and copy `h_l27[t] -> out_adapt[t]`.
+///   * `pass_stage == 2` (after Pass 3): if `done_mask[t]==0`, set `done_mask[t]=3` and copy `h_l27[t] -> out_adapt[t]`.
+/// When `d_active_count != nullptr`, writes the count of tokens remaining active (`done_mask[t] == 0`) after this stage.
+/// If `*d_active_count == 0` after `pass_stage == 0` (or `1`), caller may skip Pass 2 & 3 (or Pass 3) completely.
+void loop_adaptive_blend(const float* h_l27, const float* syndrome, float* out_adapt, uint8_t* done_mask,
+                         int32_t* d_active_count, int pass_stage, const LoopAdaptiveConfig& cfg, int n_tok,
+                         int64_t hc_dim, void* stream);
+
+/// Convenience wrapper for core exit (L27): computes syndrome (stages 0 & 1), runs `loop_adaptive_blend` into `sc`,
+/// and optionally issues async D2H copy `sc.d_active_count -> sc.h_active_count` for host early-exit skip.
+void loop_adaptive_step_exit(const float* h_l27, int pass_stage, const LoopAdaptiveConfig& cfg,
+                             LoopAdaptiveScratch& sc, int n_tok, int hc, int H, void* stream,
+                             bool copy_active_to_host = false);
+
+/// Caller-owned ephemeral device scratch for `commit_p1` 1x-cache mode: snapshots core GDN recurrent + conv state
+/// after Pass 1 so Pass 2 & Pass 3 can execute ephemerally and restore the clean Pass-1 anchor state on exit.
+struct LoopCommitP1Scratch {
+    void* d_gdn_snapshot = nullptr;
+    size_t gdn_bytes = 0;
+};
+
+bool loop_commit_p1_alloc(LoopCommitP1Scratch& sc, size_t gdn_bytes, std::string& err);
+void loop_commit_p1_free(LoopCommitP1Scratch& sc);
+void loop_commit_p1_save(void* dst_snapshot, const void* src_gdn_state, size_t bytes, void* stream);
+void loop_commit_p1_restore(void* dst_gdn_state, const void* src_snapshot, size_t bytes, void* stream);
 
 }  // namespace strata::kernels

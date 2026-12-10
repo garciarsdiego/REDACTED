@@ -412,4 +412,31 @@ void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* strea
     ple_iq4nl_dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(raw, n, out);
 }
 
+namespace {
+// one thread a value: row r, block b (22 bytes: fp16 d, uint32 qh[4], uint8 qs[16]), element j of 32
+// (j < 16: low nibble of qs[j], else high nibble of qs[j - 16]; fifth bit is bit j of little-endian qh).
+// Matches CPU `strata::dequantize_q5_0` / `q5_0_dequant_row` bit for bit: `(float)(q5 - 16) * d`.
+__global__ void ple_q5_0_dequant_kernel(const uint8_t* __restrict__ raw, int64_t n, float* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int64_t r = i / PLE_HEAD_DIM;
+    const int e = (int) (i - r * PLE_HEAD_DIM);
+    const int b = e >> 5;
+    const int j = e & 31;
+    const uint8_t* blk = raw + r * PLE_ROW_BYTES_Q5_0 + b * 22;
+    const float d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+    const int qh_bit = (blk[2 + (j >> 3)] >> (j & 7)) & 1;
+    const uint8_t qs = blk[6 + (j & 15)];
+    const int nib = (j < 16) ? (qs & 15) : (qs >> 4);
+    const int q5 = nib | (qh_bit << 4);
+    out[i] = (float) (q5 - 16) * d;
+}
+}  // namespace
+
+void ple_q5_0_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream) {
+    const int64_t n = rows * PLE_HEAD_DIM;
+    if (n <= 0) return;
+    ple_q5_0_dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(raw, n, out);
+}
+
 }  // namespace strata::kernels

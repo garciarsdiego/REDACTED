@@ -230,6 +230,58 @@ static int cpu_numa_node_win(int cpu) {
     }();
     return cpu < (int) map.size() ? map[(size_t) cpu] : -1;
 }
+
+// Zen 5 / multi-CCD L3-aware affinity: map each Windows encoded logical CPU (group * 64 + bit) to its L3 cache
+// group (e.g. Ryzen 9 9950X: 2 CCDs x 8 cores / 16 threads, 32 MB L3 each) via RelationCache.
+static int cpu_l3_group_win(int cpu) {
+    if (cpu < 0) return -1;
+    static const std::vector<int> map = [] {
+        std::vector<int> m;
+        DWORD len = 0;
+        GetLogicalProcessorInformationEx(RelationCache, nullptr, &len);
+        if (len == 0) return m;
+        std::vector<char> buf(len);
+        if (!GetLogicalProcessorInformationEx(RelationCache,
+                                              reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
+                                              &len))
+            return m;
+        int l3_id = 0;
+        for (DWORD off = 0; off < len;) {
+            const auto* e = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
+            if (e->Size == 0 || off + e->Size > len) break;
+            if (e->Relationship == RelationCache && e->Cache.Level == 3) {
+                const GROUP_AFFINITY* base_mask = &e->Cache.GroupMask;
+                const uintptr_t mask_off =
+                    (uintptr_t) (reinterpret_cast<const char*>(base_mask) - reinterpret_cast<const char*>(e));
+                // Windows 11 / Server 2022 places GroupCount in the WORD immediately preceding GroupMask.
+                // Older SDKs leave those 2 bytes zeroed in Reserved, so 0 means 1 single GROUP_AFFINITY.
+                WORD gcnt = 0;
+                if (mask_off >= sizeof(WORD))
+                    std::memcpy(&gcnt, reinterpret_cast<const char*>(base_mask) - sizeof(WORD), sizeof(WORD));
+                if (gcnt == 0) gcnt = 1;
+                const size_t max_groups =
+                    e->Size > mask_off ? (size_t) (e->Size - mask_off) / sizeof(GROUP_AFFINITY) : 0;
+                if (gcnt > max_groups) gcnt = (WORD) max_groups;
+                bool any_set = false;
+                for (WORD gi = 0; gi < gcnt; ++gi) {
+                    const GROUP_AFFINITY& g = base_mask[gi];
+                    if (g.Mask == 0) continue;
+                    const int base = (int) g.Group * 64;
+                    if (base + 64 > (int) m.size()) m.resize((size_t) (base + 64), -1);
+                    for (int bit = 0; bit < 64; ++bit)
+                        if (g.Mask & (KAFFINITY(1) << bit)) {
+                            m[(size_t) (base + bit)] = l3_id;
+                            any_set = true;
+                        }
+                }
+                if (any_set) ++l3_id;
+            }
+            off += e->Size;
+        }
+        return m;
+    }();
+    return cpu < (int) map.size() ? map[(size_t) cpu] : -1;
+}
 #endif
 
 static void fill_plan_fields(CpuTopology& topo, bool skip_first) {
@@ -257,6 +309,49 @@ static void fill_plan_fields(CpuTopology& topo, bool skip_first) {
         for (size_t i : order) { cores.push_back(topo.worker_cores[i]); pkgs.push_back(topo.worker_package[i]); }
         topo.worker_cores = std::move(cores);
         topo.worker_package = std::move(pkgs);
+    }
+    // Multi-CCD L3-aware worker ordering (e.g. AMD Ryzen 9 9950X 2 CCDs x 8 cores, 32 MB L3 each):
+    // Group worker cores contiguously by L3 cache domain within each NUMA package, placing the host's L3 CCD first
+    // so small worker counts stay inside one L3 CCD and full-CPU row slices remain L3-local across CCDs.
+    // Hybrid CPUs (Intel P/E cores) and single-L3 CPUs (Tiger Lake, etc.) stay 100% untouched.
+    const char* l3_env = std::getenv("STRATA_L3_AFFINITY");
+    const bool l3_on = (l3_env == nullptr || l3_env[0] != '0');
+    if (l3_on && !topo.is_hybrid && topo.worker_cores.size() > 1) {
+        const int host_l3 = (skip_first && topo.host_core >= 0) ? cpu_l3_group_win(topo.host_core) : -1;
+        std::vector<int> wl3(topo.worker_cores.size(), -1);
+        bool all_l3 = true;
+        std::vector<int> distinct_l3;
+        if (host_l3 >= 0) distinct_l3.push_back(host_l3);
+        for (size_t i = 0; i < topo.worker_cores.size(); ++i) {
+            wl3[i] = cpu_l3_group_win(topo.worker_cores[i]);
+            if (wl3[i] < 0) { all_l3 = false; break; }
+            if (std::find(distinct_l3.begin(), distinct_l3.end(), wl3[i]) == distinct_l3.end())
+                distinct_l3.push_back(wl3[i]);
+        }
+        if (all_l3 && distinct_l3.size() >= 2) {
+            // Preserve NUMA package grouping order (host package first, then remaining packages in first-seen order),
+            // and inside each package group contiguously by L3 CCD (host L3 first, then remaining L3 groups).
+            std::vector<int> pkg_order;
+            for (int p : topo.worker_package)
+                if (std::find(pkg_order.begin(), pkg_order.end(), p) == pkg_order.end()) pkg_order.push_back(p);
+            auto rank_of = [](const std::vector<int>& v, int x) -> size_t {
+                return (size_t) (std::find(v.begin(), v.end(), x) - v.begin());
+            };
+            std::vector<size_t> order(topo.worker_cores.size());
+            for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                const size_t pa = rank_of(pkg_order, topo.worker_package[a]);
+                const size_t pb = rank_of(pkg_order, topo.worker_package[b]);
+                if (pa != pb) return pa < pb;
+                return rank_of(distinct_l3, wl3[a]) < rank_of(distinct_l3, wl3[b]);
+            });
+            std::vector<int> cores, pkgs;
+            cores.reserve(order.size());
+            pkgs.reserve(order.size());
+            for (size_t i : order) { cores.push_back(topo.worker_cores[i]); pkgs.push_back(topo.worker_package[i]); }
+            topo.worker_cores = std::move(cores);
+            topo.worker_package = std::move(pkgs);
+        }
     }
     return;
 #elif defined(__APPLE__)
