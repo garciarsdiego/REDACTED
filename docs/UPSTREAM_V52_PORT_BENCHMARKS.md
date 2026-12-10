@@ -91,6 +91,8 @@ To protect our 3-GPU parity, zero-spill CUDA budget, GGUF + DFlash 2 pipeline, a
 
 [🇧🇷 Ler esta seção em Português](#pt-desktop) · [↑ Top Menu](#top)
 
+![Strata v5.2 Selective Anti-Zebra Port A/B Gains](assets/capylabs/benchmarks/bench-03-v52-ab-gains.png)
+
 Measured live on **`qwen4-tunadao`** (`128K k8v4`, PP2 `K=20`, DFlash 2, `temperature=0`):
 
 | Configuration / Arm | `short` (`PP / dec`, `acc%`) | `code512` (`PP / dec`, `acc%`) | `prefill11k` (`11,209t`, `PP / dec`, `acc%`) | `prefill38k` (`38,587t`, `PP / dec`, `acc%`) | VRAM (GPU 0 / GPU 1) | Notes / Text Parity |
@@ -107,6 +109,8 @@ Measured live on **`qwen4-tunadao`** (`128K k8v4`, PP2 `K=20`, DFlash 2, `temper
 ## 5. Live 6 GB Laptop A/B Benchmarks — RTX 3060 (`sm_86`) & GTX 1060 (`sm_61`)
 
 [🇧🇷 Ler esta seção em Português](#pt-notebooks) · [↑ Top Menu](#top)
+
+![55B at 128K Context Across 3 NVIDIA Generations](assets/capylabs/benchmarks/bench-02-3gpu-matrix.png)
 
 ### 5.1 `nb-3060` — RTX 3060 Laptop 6 GB (`sm_86`, `GSQ-RCO-IQ3_XXS`, DFlash 2)
 

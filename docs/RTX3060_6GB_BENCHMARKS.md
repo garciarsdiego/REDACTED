@@ -46,6 +46,8 @@ This document records the complete engineering evolution of the **`garciarsdiego
 
 [🇧🇷 Ler esta seção em Português](#pt-evolucao) · [↑ Top Menu](#top)
 
+![RTX 3060 6 GB Evolution and Windows WDDM VRAM Recovery](assets/capylabs/benchmarks/bench-01-rtx3060-wddm.png)
+
 Every number below was measured **on the physical Laptop (RTX 3060 6 GB + i7-11800H + DDR4-3200)** with `temperature=0` (or `0.2` in v2 code) and `reasoning_effort="none"` (`--no-think`):
 
 | Version | Quant / Drafter | Context | VRAM Slots | ~1K Prefill (`tok/s`) | General / PT-BR Decode (`tok/s`) | Code Decode (`tok/s`) | `nvidia-smi` VRAM / RAM |

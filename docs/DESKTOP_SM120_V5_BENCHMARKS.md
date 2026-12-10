@@ -56,6 +56,8 @@ Before writing v5 code, we ran a controlled 3-arm baseline on `qwen4-tunadao` (`
 
 [🇧🇷 Ler esta seção em Português](#pt-suite-a) · [↑ Top Menu](#top)
 
+![55B at 128K Context Across 3 NVIDIA Generations](assets/capylabs/benchmarks/bench-02-3gpu-matrix.png)
+
 Verified live on `strata-sm120.exe` (`windows-sm120-only`, zero manual env vars, `temperature=0`, `reasoning_effort="none"`):
 
 - **Startup diagnostics confirmed automatically:** **19 speed switches ON** (vs. 12 in v4), `nv8211 sku=4` (`Rtx5060TiDesktop`) & `bw_q4 sku=6` (`RTX_5060_TI_16GB`, tile floor `64 → 36`) native, **dynamic L2 persistence `16.00 / max 20.00 MiB`** on both GPUs (**7.1×** vs. old `2.25 MiB` cap), `STRATA_SPLIT_OVERLAP=1`, `STRATA_HANDOFF_PIPE=4`, `PLE_COMPACT (Q5_0)` GPU dequant, **16 GiB** WDDM pin cap, **`+0 MiB`** draft-head reserve (fixed false `1,000 MiB` double-charge), **10,240 / 10,240** resident experts (`5,120 + 5,120`).
@@ -150,6 +152,8 @@ Integrated [`rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B`](https://huggingface.co/ra
 ## 6. AI Engineering Effort, Token Usage & Equivalent API Cost (`v5` & Cumulative `v1 → v5`)
 
 [🇧🇷 Ler esta seção em Português](#pt-custo) · [↑ Top Menu](#top)
+
+![1-Man-Lab Telemetry and Real 10-Turn Agent Session on RTX 3060 6 GB](assets/capylabs/benchmarks/bench-04-1manlab-session.png)
 
 Measured strictly from the local `transcript.jsonl` logs of all Strata-only agents (excluding sibling projects), using the same official **Gemini 4 Global API** pricing table as `v1 → v4` (`gemini-4-neon`: USD 3.00 / USD 0.15 / USD 15.00 per 1M tokens; `gemini-4-hydrogen`: USD 1.50 / USD 0.075 / USD 7.50 per 1M tokens).
 

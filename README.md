@@ -48,6 +48,8 @@
 
 [🇧🇷 Ler esta seção em Português](#pt-resultados) · [↑ Top Menu](#top)
 
+![55B at 128K Context Across 3 NVIDIA Generations](docs/assets/capylabs/benchmarks/bench-02-3gpu-matrix.png)
+
 ### 1A. Desktop — 2× RTX 5060 Ti 16 GB (`sm_120a`) + Ryzen 9 9950X + 64 GB DDR5 (`v5 / v5.1`, `128K k8v4`, PP2 `K=20`, DFlash 2)
 
 | Scenario (`strata-sm120.exe`, `temp=0`, `reasoning=none`) | v4 Baseline (`strata.exe`) | **v5 / v5.1 Default (`strata-sm120.exe`)** | Key Win / Notes |
@@ -60,6 +62,8 @@
 | **Pure `sm_120a` Binary / CUDA Spills** | `130.8 MiB` / `8` violations | **`51.89 MiB` / `0` violations** *(3,600 kernels)* | **62/62 `sm_120a` ELFs, 0 PTX**, 19 speed switches auto-ON |
 
 ### 1B. Ampere Laptop — RTX 3060 Laptop 6 GB (`sm_86`) + i7-11800H + 64 GB DDR4 (`v5.1` live head-to-head vs. `v4`)
+
+![RTX 3060 6 GB Evolution and Windows WDDM VRAM Recovery](docs/assets/capylabs/benchmarks/bench-01-rtx3060-wddm.png)
 
 | Scenario (`strata-rtx3060.exe`, `IQ3_XXS`, `--no-think`) | Upstream (`#9`) | v4 Same-Session Control | **v5.1 Default (`3a3996eaa`)** | `qwen4-bare` 4.1 | `llama.cpp` 6 GB *(doc.)* |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -86,6 +90,8 @@ Running `Qwen4-35B-A3B` (`GSQ-RCO-IQ3_XXS`) + 20B Engram + DFlash 2 + `MFlashKV`
 *(Out-of-the-box **`38.1 tok/s`** on a 2016 GTX 1060 6 GB with 12.1 GiB of free RAM remaining out of 32 GB!)*
 
 ### 1D. v5.2 Selective Upstream Port Highlights (`Niko1221/Strata @ 7db50583b` — Live 3-GPU A/B)
+
+![Strata v5.2 Selective Anti-Zebra Port A/B Gains](docs/assets/capylabs/benchmarks/bench-03-v52-ab-gains.png)
 
 | Host / GPU | Mode / Scenario | v5.1 Baseline | **v5.2 Ported (`feat/upstream-cherry-v5.2`)** | Delta / Notes |
 | :--- | :--- | :---: | :---: | :--- |
@@ -226,6 +232,8 @@ python ".\scripts\portable\export-session-log.py" ".\logs\session-YYYYMMDD-HHMMS
 
 [🇧🇷 Ler esta seção em Português](#pt-custo) · [↑ Top Menu](#top)
 
+![1-Man-Lab Telemetry and Real 10-Turn Agent Session on RTX 3060 6 GB](docs/assets/capylabs/benchmarks/bench-04-1manlab-session.png)
+
 Measured directly from local `transcript.jsonl` execution logs across all **44 Strata-only agents** (`+20,775 / -2,734` lines across 99 files vs. `upstream-main`):
 
 | Scope | Agents | LLM Calls | Active Wall-Clock | Agent-Hours | Total Tokens (Cache Hit) | Equiv. Gemini 4 API Cost | Without Caching |
@@ -267,6 +275,8 @@ Built on top of **[Niko1221/Strata](https://github.com/Niko1221/Strata)** (MIT L
 
 [🇺🇸 Read this section in English](#en-results) · [↑ Menu Principal](#top)
 
+![55B em 128K de Contexto em 3 Gerações NVIDIA](docs/assets/capylabs/benchmarks/bench-02-3gpu-matrix.png)
+
 ### 1A. Desktop — 2× RTX 5060 Ti 16 GB (`sm_120a`) + Ryzen 9 9950X + 64 GB DDR5 (`v5 / v5.1`, `128K k8v4`, PP2 `K=20`, DFlash 2)
 
 | Cenário (`strata-sm120.exe`, `temp=0`, `reasoning=none`) | Baseline v4 (`strata.exe`) | **v5 / v5.1 Padrão (`strata-sm120.exe`)** | Destaque / Observação |
@@ -279,6 +289,8 @@ Built on top of **[Niko1221/Strata](https://github.com/Niko1221/Strata)** (MIT L
 | **Binário `sm_120a` puro / Spills CUDA** | `130,8 MiB` / `8` violações | **`51,89 MiB` / `0` violações** *(3.600 kernels)* | **62/62 ELFs `sm_120a`, 0 PTX**, 19 speed switches auto-ON |
 
 ### 1B. Notebook Ampere — RTX 3060 Laptop 6 GB (`sm_86`) + i7-11800H + 64 GB DDR4 (`v5.1` ao vivo vs. `v4`)
+
+![Evolução na RTX 3060 6 GB e Raio-X WDDM](docs/assets/capylabs/benchmarks/bench-01-rtx3060-wddm.png)
 
 | Cenário (`strata-rtx3060.exe`, `IQ3_XXS`, `--no-think`) | Upstream (`#9`) | v4 Controle (mesma sessão) | **v5.1 Padrão (`3a3996eaa`)** | `qwen4-bare` 4.1 | `llama.cpp` 6 GB *(doc.)* |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -305,6 +317,8 @@ Rodando `Qwen4-35B-A3B` (`GSQ-RCO-IQ3_XXS`) + 20B Engram + DFlash 2 + `MFlashKV`
 *(**`38,1 tok/s`** out-of-the-box numa GTX 1060 de 2016 — superando o `qwen4-bare` na RTX 3060 — ainda deixando `12,1 GiB` livres de 32 GB de RAM!)*
 
 ### 1D. Destaques do Port Seletivo Upstream v5.2 (`Niko1221/Strata @ 7db50583b` — A/B 3-GPU ao Vivo)
+
+![Ganhos A/B Reais da Strata v5.2 nas 3 GPUs](docs/assets/capylabs/benchmarks/bench-03-v52-ab-gains.png)
 
 | Host / GPU | Modo / Cenário | Baseline v5.1 | **v5.2 Portado (`feat/upstream-cherry-v5.2`)** | Delta / Notas |
 | :--- | :--- | :---: | :---: | :--- |
@@ -444,6 +458,8 @@ python ".\scripts\portable\export-session-log.py" ".\logs\session-YYYYMMDD-HHMMS
 ## 6. Esforço de Engenharia IA, Uso de Tokens e Custo Equivalente na API (`v1 → v5.1`)
 
 [🇺🇸 Read this section in English](#en-cost) · [↑ Menu Principal](#top)
+
+![Telemetria 1-Man-Lab e Sessão Real de 10 Turnos na RTX 3060 6 GB](docs/assets/capylabs/benchmarks/bench-04-1manlab-session.png)
 
 Medido diretamente nos logs locais (`transcript.jsonl`) de todos os **44 agentes exclusivos do fork Strata** (`+20.775 / -2.734` linhas em 99 arquivos vs. `upstream-main`):
 
